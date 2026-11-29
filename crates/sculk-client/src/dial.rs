@@ -61,9 +61,9 @@ impl DirectTcp {
                 .collect();
             if addresses.is_empty()
                 || addresses.len() > 16
-                || addresses.iter().any(|address| {
-                    !matches!(address.ip(), std::net::IpAddr::V4(ip) if public_ipv4(ip))
-                })
+                || addresses.iter().any(
+                    |address| !matches!(address.ip(), std::net::IpAddr::V4(ip) if public_ipv4(ip)),
+                )
             {
                 return Err(io::ErrorKind::PermissionDenied.into());
             }
@@ -189,7 +189,6 @@ impl ConnectProxy {
         }
     }
 }
-
 
 #[cfg(test)]
 mod tests {

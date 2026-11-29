@@ -78,12 +78,10 @@ impl Route {
                 ConnectProxy::new(host.clone(), port, endpoints.to_vec(), timeout)
                     .map_err(|_| fail("invalid CONNECT proxy settings"))?,
             )),
-            (ConnectionMode::Direct, None, None) => {
-                Ok(Self::Direct(
-                    DirectTcp::new(endpoints.to_vec(), timeout)?,
-                    config.follow_assigned_endpoints,
-                ))
-            }
+            (ConnectionMode::Direct, None, None) => Ok(Self::Direct(
+                DirectTcp::new(endpoints.to_vec(), timeout)?,
+                config.follow_assigned_endpoints,
+            )),
             _ => Err(fail("connection mode and proxy settings disagree")),
         }
     }
@@ -369,7 +367,9 @@ impl Prepared {
                 .as_ref()
                 .is_ok_and(|routes| routes.iter().any(|route| route.port() == port))
             {
-                issues.push("enable automatic assigned endpoints or approve a chat endpoint on port 10009");
+                issues.push(
+                    "enable automatic assigned endpoints or approve a chat endpoint on port 10009",
+                );
             }
         }
         if config
