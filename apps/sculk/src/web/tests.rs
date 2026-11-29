@@ -376,13 +376,14 @@ async fn profile_browser_keeps_exact_ids_and_requires_independent_pin_and_owner_
     let policy = fixture
         .http(
             "/api/runtime/policy",
-            Some(json!({"writes":true,"prefixes":["봇아 "],"confirm":true})),
+            Some(json!({"writes":true,"member_directory":true,"prefixes":["봇아 "],"confirm":true})),
             &headers,
         )
         .await;
     assert_eq!(policy.code, 200);
     let host = fixture.state.runtime_config().unwrap();
     assert!(host.live.enable_write);
+    assert!(host.live.member_directory);
     assert!(host
         .rooms
         .iter()
