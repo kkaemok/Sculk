@@ -39,7 +39,7 @@ const text = (en, korean) => language.current === "ko" ? korean : en;
 const local = key => (language.current === "ko" && ko[key]) || original.get(key) || key;
 let csrf = null, setupRequired = false, view = "overview", editor = { name:null, version:null, dirty:false }, review = null;
 let profile = null, status = null, accountView = null, timer = null, polling = false, noticeTimer = null;
-let chosenRooms = new Set();
+let chosenRooms = new Set(), selectionInitialized = false;
 
 function notify(message) {
   q("notice").textContent = message;
@@ -112,7 +112,7 @@ async function showGate() {
   status = null;
   profile = null;
   accountView = null;
-  chosenRooms.clear();
+  chosenRooms.clear(); selectionInitialized = false;
   dropReview();
   clearTimeout(timer);
   q("login").reset();
@@ -281,7 +281,7 @@ function draw() {
         if (discovery) {
           if (!ask("Authorize this room for the current session? " + id,"현재 세션에서 이 채팅방의 확인을 승인할까요? " + id)) return;
           await api("/api/rooms/select",{room:id,confirm:true});
-          chosenRooms = new Set([id]);
+          chosenRooms = new Set([id]); selectionInitialized = true;
           await poll();
         } else if (operation?.running) {
           if (!ask("Change this approved room's runtime state?","이 승인된 채팅방의 실행 상태를 변경할까요?")) return;
@@ -318,6 +318,10 @@ async function poll() {
     }
     if (operation?.phase === "ready" && accountView?.selected?.id && profile?.test_room_id !== accountView.selected.id) {
       await loadProfile();
+    }
+    if (!selectionInitialized && operation?.owner && accountView?.selected?.id) {
+      chosenRooms = new Set([String(accountView.selected.id)]);
+      selectionInitialized = true;
     }
     draw();
   } finally {
@@ -487,7 +491,7 @@ on("account",async () => {
     account_approved:e.account_approved.checked,room_approved:Boolean(room)};
   e.password.value = ""; e.account_approved.checked = false;
   dropReview(); accountView = null;
-  chosenRooms = new Set(room ? [room] : []);
+  chosenRooms = new Set(room ? [room] : []); selectionInitialized = Boolean(room);
   await api("/api/account/start",fields); await poll();
 },"submit");
 for (const [id,path] of [
