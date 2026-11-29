@@ -7,10 +7,10 @@ const ko = {
   validation:"호환성 검증 단계", account:"카카오톡 계정 연결",
   advancedConnection:"고급 연결 설정", connectionSettings:"연결 설정", connectionLocation:"인증 화면에서 계정과 고급 연결 설정을 함께 관리합니다.",
   trustHelp:"선택적인 수동 설정입니다. 일반 로그인에서는 별도 동의를 받아 공개 소스의 고정 키와 기본 프로필을 사용합니다. 현재 서버 호환성은 미검증 상태입니다.",
-  resetRoom:"다음 로그인에서 다른 채팅방 선택", enableWritePolicy:"호스트에서 스크립트 전송 허용",
+  resetRoom:"기존 호환성 테스트 대상 초기화", enableWritePolicy:"호스트에서 스크립트 전송 허용",
   compatibilityTests:"고급 진단", compatibilityHelp:"선택 사항입니다. 봇을 시작하는 데 필요한 테스트가 아닙니다.",
   accountExplanation:"본인 계정과 명시적으로 승인한 채팅방만 사용하세요. 비밀번호는 현재 실행에서만 사용합니다.",
-  email:"계정 이메일", accountPassword:"카카오톡 비밀번호", selectedRoom:"승인한 채팅방 ID", optionalRoom:"채팅방 ID (선택, 로그인 후 선택 가능)", profile:"프로토콜 프로필",
+  email:"계정 이메일", accountPassword:"카카오톡 비밀번호", selectedRoom:"전송 대상 채팅방 ID", optionalRoom:"채팅방 ID (선택, 로그인 후 선택 가능)", profile:"프로토콜 프로필",
   approveAccount:"설정한 본인 계정에 접근하도록 승인합니다.", approveRoom:"표시된 채팅방의 확인을 승인합니다.",
   connect:"인증 시작", stop:"인증 해제", registerTitle:"기기 등록",
   registerInfo:"승인한 기기인지 확인하세요. 코드가 표시되면 공식 카카오톡 앱에서 등록을 완료하세요.",
@@ -20,7 +20,7 @@ const ko = {
   startRuntime:"봇 시작", stopRuntime:"봇 중지", loadedScripts:"로드된 스크립트", manageScripts:"스크립트 관리", messageText:"메시지", members:"멤버 조회",
   listRooms:"채팅방 새로고침", roomScope:"운영할 채팅방을 최대 16개 선택하고 개요에서 봇을 시작하세요. 실행 중 승인한 방은 개별적으로 켜거나 끌 수 있습니다.",
   roomIds:"운영 채팅방 ID (선택, 한 줄에 하나)", saveRooms:"채팅방 저장", testTarget:"전송 대상 채팅방", roomSearch:"채팅방 검색",
-  listing:"채팅방 목록", files:"스크립트 파일", open:"열기", create:"새 파일", rename:"이름 변경", delete:"삭제",
+  operatingRooms:"운영 채팅방", manageRooms:"채팅방 관리", listing:"채팅방 목록", files:"스크립트 파일", open:"열기", create:"새 파일", rename:"이름 변경", delete:"삭제",
   filename:"파일명", find:"다음 찾기", save:"저장", validate:"검증", reload:"실행 중인 스크립트 다시 로드",
   accountId:"확인된 계정 ID", appVersion:"앱 버전", osVersion:"OS 버전", apiLevel:"API 레벨", deviceName:"기기 이름",
   mode:"연결 방식", proxyHost:"프록시 호스트", proxyPort:"프록시 포트", publicKey:"독립적으로 신뢰한 RSA 공개키 (PKCS#1 DER)",
@@ -40,7 +40,7 @@ const text = (en, korean) => language.current === "ko" ? korean : en;
 const local = key => (language.current === "ko" && ko[key]) || original.get(key) || key;
 let csrf = null, setupRequired = false, view = "overview", editor = { name:null, version:null, dirty:false }, review = null;
 let profile = null, status = null, accountView = null, timer = null, polling = false, noticeTimer = null;
-let chosenRooms = new Set(), selectionInitialized = false, savedRooms = [];
+let chosenRooms = new Set(), selectionInitialized = false, savedRooms = [], roomUpdating = false;
 
 function notify(message) {
   q("notice").textContent = message;
@@ -113,7 +113,7 @@ async function showGate() {
   status = null;
   profile = null;
   accountView = null;
-  chosenRooms.clear(); selectionInitialized = false;
+  chosenRooms.clear(); selectionInitialized = false; roomUpdating = false;
   dropReview();
   clearTimeout(timer);
   q("login").reset();
@@ -180,7 +180,7 @@ const phases = {
   "awaiting-authorization":["Awaiting authorization","승인 대기"], authenticating:["Authenticating","인증 중"],
   "awaiting-device-approval":["Device approval","기기 승인 대기"], connecting:["Connecting","연결 중"],
   "listing-rooms":["Listing account rooms","채팅방 조회 중"], "awaiting-room-selection":["Choose a room","채팅방 선택 대기"],
-  ready:["Selected room verified","선택한 방 확인됨"], running:["Bot active","봇 실행 중"],
+  ready:["Account connected","계정 연결 완료"], running:["Bot active","봇 실행 중"],
   "controlled-command":["Command validation active","명령어 검증 중"],
   disconnected:["Disconnected","연결 종료"], failed:["Failed","실패"], "reauthorization-required":["Reauthorization required","재인증 필요"],
   reconnecting:["Reconnecting","재연결 중"], lagged:["Recovering after queue lag","큐 지연 복구 중"],
@@ -236,7 +236,7 @@ function draw() {
   q("members").disabled = operation?.phase !== "ready" || operation.busy;
   q("list-rooms").disabled = !["ready","awaiting-room-selection"].includes(operation?.phase) || operation.busy;
   q("send-review").querySelector("button").disabled = !["ready","running"].includes(operation?.phase) || operation.busy || status.unresolved_test_write;
-  q("activate").querySelector('button[type="submit"]').disabled = !ready || status.unresolved_test_write;
+  q("activate").querySelector('button[type="submit"]').disabled = !ready || !chosenRooms.size || roomUpdating || status.unresolved_test_write;
   q("attest").disabled = !operation?.milestones?.write_acknowledged || !operation?.milestones?.controlled_message || operation.busy;
   const actionNames = {"bot-start":text("Bot start","봇 시작"),"bot-stop":text("Bot stop","봇 중지"),send:text("Test message","메시지 전송 테스트"),receive:text("Receive test","수신 테스트")};
   const outcomeNames = {passed:text("Success","성공"),acknowledged:text("Sent","전송 완료"),stopped:text("Stopped","중지됨"),"script-compilation-failed":text("Script error. Check Scripts.","스크립트 오류. 스크립트 메뉴에서 검증하세요."),"room-sync-schema-unsupported":text("Room synchronization format unsupported","채팅방 동기화 응답 형식 미지원"),"checkpoint-directory-unavailable":text("Checkpoint directory unavailable","체크포인트 폴더 접근 실패"),"bot-setup-or-runtime-failed":text("Bot failed to start or run. See diagnostics.","봇 실행 실패. 진단 메뉴를 확인하세요.")};
@@ -245,19 +245,80 @@ function draw() {
   q("reload-script").disabled = !operation?.running;
   const room = accountView?.selected, listing = accountView?.rooms, runtimeRooms = accountView?.runtime_rooms || [];
   const listed = new Map((listing?.rooms || []).map(item => [String(item.id), item]));
-  if (room?.id) listed.set(String(room.id), {...listed.get(String(room.id)), ...room});
+  if (room?.id) {
+    const id = String(room.id), listedRoom = listed.get(id) || {};
+    listed.set(id,{...listedRoom,...room,name:room.name || listedRoom.name});
+  }
   for (const entry of runtimeRooms) if (!listed.has(entry.id)) listed.set(entry.id, entry);
   for (const id of savedRooms) if (!listed.has(id)) listed.set(id,{id,unverified:true});
   const labelFor = item => item.name || text("Room ","채팅방 ") + item.id;
-  const activeIds = operation?.running ? runtimeRooms.filter(item => item.active).map(item => item.id) : [...chosenRooms];
-  q("operating-rooms").replaceChildren();
-  for (const id of activeIds) {
-    const item = listed.get(id) || {id};
-    const line = document.createElement("li");
-    fill(line, labelFor(item) + (item.name ? " · " + id : ""));
-    q("operating-rooms").append(line);
+  const operatingIds = new Set(running ? runtimeRooms.map(item => String(item.id)) : chosenRooms);
+  const runtimeById = new Map(runtimeRooms.map(item => [String(item.id),item]));
+  const enabledCount = running ? runtimeRooms.filter(item => item.enabled).length : chosenRooms.size;
+  const activeCount = runtimeRooms.filter(item => item.active).length;
+  const counts = running
+    ? text("Running ","실행 중 ") + activeCount + " / " + enabledCount + text(" enabled","개 활성화")
+    : text("Selected ","선택 ") + enabledCount + " / 16";
+  fill(q("overview-room-count"),counts);
+  fill(q("room-selection-count"),counts);
+  const selectedFor = id => running ? Boolean(runtimeById.get(id)?.enabled) : chosenRooms.has(id);
+  const sorted = [...listed.values()].sort((a,b) => Number(selectedFor(String(b.id))) - Number(selectedFor(String(a.id))) || labelFor(a).localeCompare(labelFor(b),language.current) || String(a.id).localeCompare(String(b.id)));
+  function renderRooms(container, items, emptyText) {
+    container.replaceChildren();
+    for (const item of items) {
+      const id = String(item.id), current = runtimeById.get(id);
+      const discovery = operation?.phase === "awaiting-room-selection";
+      const selected = selectedFor(id);
+      const entry = document.createElement("div"), info = document.createElement("div"), title = document.createElement("strong"), meta = document.createElement("div");
+      const controls = document.createElement("div"), state = document.createElement("span"), toggle = document.createElement("input");
+      entry.className = "room-row";
+      info.className = "room-info";
+      meta.className = "muted room-meta";
+      controls.className = "room-controls";
+      state.className = "room-state";
+      fill(title,labelFor(item));
+      fill(meta,[id,item.type,item.member_count == null ? null : item.member_count + text(" members","명")].filter(value => value != null).join(" · "));
+      fill(state,item.unverified ? text("Not verified","미확인") : running
+        ? (current?.active ? text("Running","실행 중") : current?.enabled ? text("Starting","시작 중") : current ? text("Off","꺼짐") : text("Next start","다음 시작 시 선택 가능"))
+        : selected ? text("Selected","선택됨") : text("Off","꺼짐"));
+      state.dataset.active = String(Boolean(current?.active));
+      toggle.type = "checkbox"; toggle.className = "room-switch"; toggle.checked = selected;
+      toggle.setAttribute("role","switch"); toggle.setAttribute("aria-label",labelFor(item));
+      toggle.disabled = roomUpdating || !operation?.owner || Boolean(operation?.busy) || (running ? !current : item.unverified || !["ready","awaiting-room-selection"].includes(operation?.phase));
+      toggle.addEventListener("change",run(async () => {
+        const enabled = toggle.checked, next = new Set(chosenRooms);
+        if (roomUpdating) { draw(); return; }
+        if (!running && enabled && !next.has(id) && next.size >= 16) { draw(); throw new Error(describe("invalid-room-scope")); }
+        if (enabled) next.add(id); else next.delete(id);
+        roomUpdating = true;
+        draw();
+        try {
+          if (discovery) {
+            if (!enabled || !ask("Verify this room? " + labelFor(item),"이 채팅방을 확인할까요? " + labelFor(item))) return;
+            await api("/api/rooms/select",{room:id,confirm:true});
+          } else if (running) {
+            await api("/api/runtime/room",{room:id,enabled,confirm:true});
+          }
+          chosenRooms = next;
+          selectionInitialized = true;
+          if (!running) {
+            await api("/api/rooms/preferences",{rooms:[...next]});
+            savedRooms = [...next];
+          }
+          await poll();
+        } finally {
+          roomUpdating = false;
+          draw();
+        }
+      }));
+      info.append(title,meta); controls.append(state,toggle); entry.append(info,controls); container.append(entry);
+    }
+    if (!container.children.length) {
+      const empty = document.createElement("p"); empty.className="muted room-empty";
+      fill(empty,emptyText); container.append(empty);
+    }
   }
-  q("operating-rooms").hidden = !activeIds.length;
+  renderRooms(q("operating-rooms"),sorted.filter(item => operatingIds.has(String(item.id))),text("No operating rooms selected. Open room management to select rooms.","선택한 운영 채팅방이 없습니다. 채팅방 관리에서 선택하세요."));
   const target = q("send-review").elements.room;
   const previousTarget = target.value;
   const targets = [...listed.values()].filter(item => operation?.running
@@ -271,61 +332,13 @@ function draw() {
     target.append(option);
   }
   if (targets.some(item => String(item.id) === previousTarget)) target.value = previousTarget;
-  else if (room?.id && targets.some(item => String(item.id) === String(room.id))) target.value = String(room.id);
+
   target.disabled = !targets.length || Boolean(operation?.busy);
   q("send-review").querySelector("button").disabled ||= !targets.length;
   fill(q("listing-status"),listing ? (listing.complete ? text("Complete listing","전체 목록") : text("Partial listing","부분 목록")) : text("Connect to load your rooms.","로그인하면 채팅방 목록을 불러옵니다."));
   if (view === "rooms") {
     const query = q("room-search").value.trim().toLowerCase();
-    q("room-list").replaceChildren();
-    fill(q("room-selection-count"),operation?.running
-      ? text("Active rooms: ","활성 채팅방: ") + runtimeRooms.filter(item => item.active).length + " / " + runtimeRooms.length
-      : text("Selected rooms: ","선택한 채팅방: ") + chosenRooms.size + " / 16");
-    const sorted = [...listed.values()].sort((a,b) => labelFor(a).localeCompare(labelFor(b),language.current));
-    for (const item of sorted) {
-      const id = String(item.id);
-      if (query && ![item.name,id,item.type].some(value => String(value || "").toLowerCase().includes(query))) continue;
-      const current = runtimeRooms.find(entry => entry.id === id);
-      const discovery = operation?.phase === "awaiting-room-selection";
-      const selected = operation?.running ? Boolean(current?.enabled) : chosenRooms.has(id);
-      const entry = document.createElement("div"), info = document.createElement("div"), title = document.createElement("strong"), meta = document.createElement("div");
-      const controls = document.createElement("div"), state = document.createElement("span"), toggle = document.createElement("input");
-      entry.className = "room-row";
-      info.className = "room-info";
-      meta.className = "muted room-meta";
-      controls.className = "room-controls";
-      state.className = "room-state";
-      fill(title,labelFor(item));
-      fill(meta,[id,item.type,item.member_count == null ? null : item.member_count + text(" members","명")].filter(value => value != null).join(" · "));
-      fill(state,item.unverified ? text("Not verified","미확인") : operation?.running
-        ? (current?.active ? text("Running","실행 중") : current?.enabled ? text("Starting","시작 중") : text("Off","꺼짐"))
-        : selected ? text("Selected","선택됨") : text("Off","꺼짐"));
-      toggle.type = "checkbox"; toggle.className = "room-switch"; toggle.checked = selected;
-      toggle.setAttribute("role","switch"); toggle.setAttribute("aria-label",labelFor(item));
-      toggle.disabled = operation?.running ? !current : item.unverified || !["ready","awaiting-room-selection"].includes(operation?.phase) || Boolean(operation?.busy);
-      toggle.addEventListener("change",run(async () => {
-        if (discovery) {
-          if (!ask("Verify this room? " + id,"이 채팅방을 확인할까요? " + id)) {draw();return;}
-          await api("/api/rooms/select",{room:id,confirm:true});
-          chosenRooms.add(id); selectionInitialized = true;
-          await poll();
-        } else if (operation?.running) {
-          await api("/api/runtime/room",{room:id,enabled:toggle.checked,confirm:true});
-          await poll();
-        } else {
-          if (!toggle.checked) chosenRooms.delete(id);
-          else if (chosenRooms.size < 16) chosenRooms.add(id);
-          else { draw(); throw new Error(describe("invalid-room-scope")); }
-          draw();
-        }
-      }));
-      info.append(title,meta); controls.append(state,toggle); entry.append(info,controls); q("room-list").append(entry);
-    }
-    if (!q("room-list").children.length) {
-      const empty = document.createElement("p"); empty.className="muted";
-      fill(empty,query ? text("No matching rooms.","검색 결과 없음") : text("No rooms loaded.","불러온 채팅방 없음"));
-      q("room-list").append(empty);
-    }
+    renderRooms(q("room-list"),sorted.filter(item => !query || [item.name,item.id,item.type].some(value => String(value || "").toLowerCase().includes(query))),query ? text("No matching rooms.","검색 결과 없음") : text("No rooms loaded.","불러온 채팅방 없음"));
   }
 }
 async function poll() {
@@ -349,11 +362,14 @@ async function poll() {
     if (operation?.phase === "ready" && accountView?.selected?.id && profile?.test_room_id !== accountView.selected.id) {
       await loadProfile();
     }
-    if (!selectionInitialized && operation?.owner && accountView?.selected?.id) {
-      chosenRooms = new Set(savedRooms.length ? savedRooms : [String(accountView.selected.id)]);
+    if (!selectionInitialized && operation?.owner && accountView?.rooms) {
+      chosenRooms = new Set(savedRooms);
       selectionInitialized = true;
     }
-    if (operation?.phase === "ready" && accountView?.rooms) {
+    if (operation?.running && accountView?.runtime_rooms && !roomUpdating) {
+      chosenRooms = new Set(accountView.runtime_rooms.filter(item => item.enabled).map(item => String(item.id)));
+    }
+    if (operation?.phase === "ready" && accountView?.rooms && !roomUpdating) {
       const available = new Set((accountView.rooms.rooms || []).map(item => String(item.id)));
       if (accountView.selected?.id) available.add(String(accountView.selected.id));
       // Keep configured IDs visible even if a partial listing does not include them.
@@ -525,12 +541,12 @@ on("account",async () => {
     if (!q("settings").reportValidity() || !await saveConnection()) return;
   }
   const room = profile?.test_room_id || "";
-  if (room && !ask("Authorize the saved room for this session? " + room,"저장된 채팅방에서 이번 세션을 진행할까요? " + room)) return;
+  // Legacy test-room metadata does not select operating rooms.
   const fields = {email:e.email.value.trim(),password:e.password.value,room,
     account_approved:e.account_approved.checked,room_approved:Boolean(room)};
   e.password.value = ""; e.account_approved.checked = false;
   dropReview(); accountView = null;
-  chosenRooms = new Set(savedRooms.length ? savedRooms : room ? [room] : []); selectionInitialized = Boolean(room);
+  chosenRooms = new Set(savedRooms); selectionInitialized = true;
   await api("/api/account/start",fields); await poll();
 },"submit");
 for (const [id,path] of [
@@ -626,6 +642,7 @@ async function saveConnection() {
 }
 on("settings",saveConnection,"submit");
 q("room-search").addEventListener("input",draw);
+on("manage-rooms",async () => selectView("rooms"));
 on("room-preferences",async () => {
   const rooms = [...new Set(q("room-ids").value.split(/[\s,]+/).filter(Boolean))];
   if (rooms.length > 16 || rooms.some(id => !/^[1-9][0-9]{0,18}$/.test(id))) throw new Error(describe("invalid-room-scope"));
