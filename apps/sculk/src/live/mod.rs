@@ -340,6 +340,7 @@ impl RunSetup {
         runner.directory = self.directory;
         runner.observe = observe;
         runner.start_at_current = start_at_current;
+        runner.best_effort_live = start_at_current;
         runner.health.handlers = self.handlers;
         runner.health.commands = self.commands;
         runner.health.scripts = self.scripts;
@@ -460,6 +461,7 @@ struct Runner<'a> {
     directory_refresh: Option<Instant>,
     observe: Option<Arc<std::sync::Mutex<RuntimeStatus>>>,
     start_at_current: bool,
+    best_effort_live: bool,
 }
 
 pub(super) struct Reload {
@@ -517,6 +519,7 @@ impl<'a> Runner<'a> {
             directory_refresh: None,
             observe: None,
             start_at_current: false,
+            best_effort_live: false,
         }
     }
 
@@ -848,6 +851,11 @@ impl<'a> Runner<'a> {
             };
             let message = match event {
                 Ok(Incoming::Message(message)) if message.room == self.room.room_id() => message,
+                Ok(Incoming::Malformed(_)) if self.best_effort_live => {
+                    self.health.suppressed = self.health.suppressed.saturating_add(1);
+                    self.health("malformed-message-skipped");
+                    continue;
+                }
                 Ok(Incoming::Malformed(_)) => {
                     self.room.tracker_mut().suspect_gap();
                     if let Some(step) = self.reconcile().await? {
@@ -887,7 +895,13 @@ impl<'a> Runner<'a> {
                 Err(error) => return Err(error.into()),
             };
             let mut observation = self.room.tracker().observe(&message)?;
-            if observation == Observation::New
+            if self.best_effort_live
+                && observation == Observation::New
+                && self.room.tracker().gap() == Gap::None
+                && message.previous_id() != Some(self.room.cursor().get())
+            {
+                self.health("live-predecessor-unverified");
+            } else if observation == Observation::New
                 && (self.room.tracker().gap() != Gap::None
                     || message.previous_id() != Some(self.room.cursor().get()))
             {
@@ -1080,9 +1094,15 @@ impl<'a> Runner<'a> {
     }
 
     async fn acknowledge(&mut self, message: &Message, save_counters: bool) -> Result<()> {
-        self.room
-            .tracker_mut()
-            .acknowledge_live(message, &mut self.state.staged)?;
+        if self.best_effort_live {
+            self.room
+                .tracker_mut()
+                .acknowledge_observed_live(message, &mut self.state.staged)?;
+        } else {
+            self.room
+                .tracker_mut()
+                .acknowledge_live(message, &mut self.state.staged)?;
+        }
         if self.room.cursor().get() != message.id.get() {
             return Err(RuntimeError::Continuity.into());
         }

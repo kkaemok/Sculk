@@ -486,6 +486,29 @@ impl Tracker {
         self.seen.insert(id);
         self.order.push_back(id);
     }
+    /// Acknowledge a validated, newly observed message for a best-effort live
+    /// consumer. This does not prove historical continuity. The caller must
+    /// finish application processing and enforce its durable write fence first.
+    pub fn acknowledge_observed_live(
+        &mut self,
+        message: &Message,
+        store: &mut impl CheckpointStore,
+    ) -> Result<(), Error> {
+        if self.active.is_some() || self.gap != Gap::None {
+            return Err(Error::Boundary);
+        }
+        if self.observe(message)? != Observation::New {
+            return Err(Error::Boundary);
+        }
+        let next = Cursor(message.id.get());
+        store
+            .commit(self.room, self.cursor, next)
+            .map_err(|_| Error::Storage)?;
+        self.cursor = next;
+        self.remember(message.id);
+        Ok(())
+    }
+
     /// Call only AFTER application processing succeeds. Live gaps freeze the safe
     /// checkpoint, while remembering processed IDs for subsequent history dedup.
     /// Side effects and this commit are not an exactly-once transaction.

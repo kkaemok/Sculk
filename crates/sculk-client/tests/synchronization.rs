@@ -323,3 +323,40 @@ fn explicit_live_start_advances_existing_boundary_without_replaying_history() {
         .is_err());
     assert_eq!(store.load(room()).unwrap(), cursor(ID + 11));
 }
+
+#[test]
+fn best_effort_live_acknowledges_observed_ids_without_a_predecessor() {
+    let mut store = MemoryStore::new(room(), cursor(ID));
+    let mut tracker = Tracker::new(room(), 4, &store).unwrap();
+    tracker
+        .align_watermark(Some(MessageId::new(ID).unwrap()), false, &mut store)
+        .unwrap();
+    let mut body = log(ID + 10, ID);
+    body.remove("prevId");
+    let message = Message::from_packet(
+        Packet::from_document(
+            0,
+            Command::new("MSG").unwrap(),
+            &doc! {"chatId":ID,"chatLog":body},
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(message.previous_id(), None);
+    tracker
+        .acknowledge_observed_live(&message, &mut store)
+        .unwrap();
+    assert_eq!(store.load(room()).unwrap(), cursor(ID + 10));
+    assert!(tracker
+        .acknowledge_observed_live(&message, &mut store)
+        .is_err());
+    let next = live(ID + 30, ID + 20);
+    tracker
+        .acknowledge_observed_live(&next, &mut store)
+        .unwrap();
+    assert_eq!(store.load(room()).unwrap(), cursor(ID + 30));
+    tracker.suspect_gap();
+    assert!(tracker
+        .acknowledge_observed_live(&live(ID + 40, ID + 30), &mut store)
+        .is_err());
+}

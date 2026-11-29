@@ -858,6 +858,7 @@ async fn explicit_web_start_skips_old_history_and_dispatches_new_command() {
         Some(Duration::from_secs(1)),
     );
     runner.start_at_current = true;
+    runner.best_effort_live = true;
     let mut session = Some(session);
     let (result, ()) = tokio::time::timeout(Duration::from_secs(4), async {
         tokio::join!(
@@ -865,7 +866,22 @@ async fn explicit_web_start_skips_old_history_and_dispatches_new_command() {
             async {
                 watermark(&mut peer, 20).await;
                 wait_boundary(&path, 20).await;
-                push(&mut peer, 21, 20).await;
+                peer.send(packet(
+                    0,
+                    "MSG",
+                    doc! {"chatId":ROOM,"chatLog":{}},
+                ))
+                .await
+                .unwrap();
+                let mut message = log(21, 20);
+                message.remove("prevId");
+                peer.send(packet(
+                    0,
+                    "MSG",
+                    doc! {"chatId":ROOM,"chatLog":message},
+                ))
+                .await
+                .unwrap();
                 let write = receive(&mut peer, "WRITE").await;
                 assert_eq!(write.document().unwrap().get_str("msg").unwrap(), "Pong!");
                 peer.send(packet(
@@ -876,6 +892,18 @@ async fn explicit_web_start_skips_old_history_and_dispatches_new_command() {
                 .await
                 .unwrap();
                 wait_boundary(&path, 21).await;
+                push(&mut peer, 21, 20).await;
+                push(&mut peer, 24, 23).await;
+                let write = receive(&mut peer, "WRITE").await;
+                assert_eq!(write.document().unwrap().get_str("msg").unwrap(), "Pong!");
+                peer.send(packet(
+                    write.id,
+                    "WRITE",
+                    doc! {"chatId":ROOM,"logId":25_i64,"sendAt":1_i64},
+                ))
+                .await
+                .unwrap();
+                wait_boundary(&path, 24).await;
                 stop.send_replace(true);
                 assert!(peer.next().await.is_none());
             }
