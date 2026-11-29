@@ -229,3 +229,55 @@ fn diagnostics_preserve_typed_route_failure_without_peer_data() {
     assert!(report["server_status"].is_null());
     assert_eq!(job.status(7)["outcome"], report["outcome"]);
 }
+
+#[tokio::test]
+async fn probe_sends_ping_before_activation() {
+    let (settings, acceptor) = tls_support::tls_pair();
+    let (client, peer) = tokio::io::duplex(8192);
+    let (_stop, cancel) = watch::channel(false);
+    let (session, peer) = tokio::join!(
+        Session::establish(
+            client,
+            "localhost",
+            &settings,
+            Duration::from_secs(2),
+            sculk_client::Config::default(),
+            cancel.clone()
+        ),
+        acceptor.accept(peer),
+    );
+    let mut session = session.unwrap();
+    session
+        .authenticate_with(
+            AccessToken::new(
+                "synthetic-only".into(),
+                42,
+                tokio::time::Instant::now() + Duration::from_secs(60),
+            )
+            .unwrap(),
+            Duration::from_secs(2),
+            cancel,
+            |_, _| async {
+                Ok(Grant {
+                    user_id: 42,
+                    valid_for: Duration::from_secs(60),
+                })
+            },
+        )
+        .await
+        .unwrap();
+    let mut peer = Framed::new(peer.unwrap(), LocoCodec::default());
+    {
+        let heartbeat = Job::probe_keepalive(&session);
+        tokio::pin!(heartbeat);
+        tokio::select! {
+            _ = &mut heartbeat => panic!("heartbeat ended"),
+            packet = peer.next() => {
+                let ping = packet.unwrap().unwrap();
+                assert_eq!(ping.command.as_str(), "PING");
+                peer.send(Packet::from_document(ping.id, Command::new("PING").unwrap(), &bson::doc! {}).unwrap()).await.unwrap();
+            }
+        }
+    }
+    session.disconnect_checked().await.unwrap();
+}

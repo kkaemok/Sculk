@@ -29,6 +29,7 @@ use zeroize::Zeroizing;
 pub const PROFILE: &str = "auth.json";
 const WRITE_LEDGER: &str = "web-test-write.json";
 const AUTH_DELAY: Duration = Duration::from_secs(30);
+const PROBE_HEARTBEAT: Duration = Duration::from_secs(20);
 
 #[derive(Default)]
 pub struct Coordinator {
@@ -235,9 +236,7 @@ impl Job {
     async fn watch_owner(&self, admin: &Admin) {
         loop {
             tokio::time::sleep(Duration::from_secs(1)).await;
-            if !self.active.load(Ordering::Acquire)
-                && (self.started.elapsed() >= Duration::from_secs(600) || !admin.active(self.owner))
-            {
+            if !self.active.load(Ordering::Acquire) && !admin.active(self.owner) {
                 return;
             }
         }
@@ -552,6 +551,29 @@ impl Job {
         Ok(())
     }
 
+    async fn probe_keepalive(session: &Session) {
+        let mut tick = tokio::time::interval(PROBE_HEARTBEAT);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            let packet = sculk_protocol::Packet::from_document(
+                0,
+                sculk_protocol::Command::new("PING").expect("constant command"),
+                &bson::doc! {},
+            )
+            .expect("constant packet");
+            if let Err(error) = session.request(packet).await {
+                let error: sculk_auth_client::Failure = Box::new(error);
+                eprintln!(
+                    "probe-heartbeat outcome={}",
+                    sculk_auth_client::failure_category(&error)
+                );
+                // The probe observes terminal session state independently. Do
+                // not abandon an in-flight WRITE just because PING timed out.
+            }
+        }
+    }
+
     async fn probe(
         &self,
         state: Arc<State>,
@@ -561,7 +583,8 @@ impl Job {
         mut cancel: watch::Receiver<bool>,
     ) -> Result<()> {
         let mut session_state = session.subscribe();
-        let outcome = async {
+        let outcome = tokio::select! {
+            result = async {
             if let Some(room) = self.room() {
                 let details = self.verify_room(&session, room, cancel.clone()).await?;
                 self.progress.completed(Stage::RoomSelection);
@@ -577,16 +600,16 @@ impl Job {
                     _ = crate::live::wait_cancel(&mut cancel) => return Ok(None),
                     change = session_state.changed() => {
                         if change.is_err() {
-                            return Ok(None);
+                            return Err(sculk_client::session::AuthError::Interrupted.into());
                         }
                         match &*session_state.borrow() {
                             SessionState::Authenticated => continue,
-                            SessionState::Closed => return Ok(None),
+                            SessionState::Closed => return Err(sculk_client::session::AuthError::Interrupted.into()),
                             SessionState::Failed(sculk_client::session::AuthError::Expired) => {
                                 return Err(RuntimeError::Intervention.into());
                             }
                             SessionState::Failed(error) => return Err(error.clone().into()),
-                            _ => return Err("selected-room session lost authentication".into()),
+                            _ => return Err(sculk_client::session::AuthError::State.into()),
                         }
                     },
                     request = requests.recv() => match request { Some(value) => value, None => return Ok(None) },
@@ -643,7 +666,9 @@ impl Job {
                     }
                 }
             }
-        }.await;
+            } => result,
+            _ = Self::probe_keepalive(&session) => unreachable!("heartbeat loop does not return"),
+        };
         let (writes, trigger) = match outcome {
             Ok(Some(action)) => action,
             other => {
