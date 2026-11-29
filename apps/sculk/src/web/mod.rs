@@ -593,7 +593,9 @@ async fn route(state: Arc<State>, request: Request) -> Api<Response> {
                 return Err(ApiError::conflict("profile-attestation-required"));
             }
             if input.writes
-                && (!state.runtime_config().is_ok_and(|config| config.live.enable_write)
+                && (!state
+                    .runtime_config()
+                    .is_ok_and(|config| config.live.enable_write)
                     || session::pending_test(&state.files).unwrap_or(true))
             {
                 return Err(ApiError::conflict("operator-write-policy-denied"));
