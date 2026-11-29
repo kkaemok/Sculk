@@ -836,6 +836,128 @@ async fn live_directory_requires_a_complete_read_only_snapshot_before_structured
     assert!(progress.milestones().write_acknowledged);
 }
 
+#[tokio::test]
+async fn explicit_web_start_skips_old_history_and_dispatches_new_command() {
+    let (stop, cancel) = watch::channel(false);
+    let (session, mut peer) = connect_pair(cancel.clone(), Duration::from_secs(15)).await;
+    let id = RoomId::new(ROOM).unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("state");
+    let mut state = State::open(id, &path, true, 1, None).unwrap();
+    state
+        .staged
+        .commit(id, Cursor::default(), Cursor::new(10).unwrap())
+        .unwrap();
+    state.flush(false).await.unwrap();
+    let room = Room::new(id, 32, managed::Budget::default(), &state.staged).unwrap();
+    let progress = Progress::default();
+    let mut runner = Runner::new(
+        program(1000),
+        room,
+        state,
+        &progress,
+        cancel,
+        None,
+        Some(Duration::from_secs(1)),
+    );
+    runner.best_effort_live = true;
+    let mut session = Some(session);
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(12), async {
+        tokio::join!(
+            runner.run(|| std::future::ready(Ok(session.take().expect("single session")))),
+            async {
+                watermark(&mut peer, 20).await;
+                wait_boundary(&path, 20).await;
+                peer.send(packet(0, "MSG", doc! {"chatId":ROOM,"chatLog":{}}))
+                    .await
+                    .unwrap();
+                let mut message = log(21, 20);
+                message.remove("prevId");
+                let incoming = packet(0, "MSG", doc! {"chatId":ROOM,"chatLog":message});
+                assert!(Message::from_packet(incoming.clone()).is_ok());
+                peer.send(incoming).await.unwrap();
+                let write =
+                    tokio::time::timeout(Duration::from_secs(3), receive(&mut peer, "WRITE"))
+                        .await
+                        .expect("first command must write without SYNCMSG");
+                assert_eq!(write.document().unwrap().get_str("msg").unwrap(), "Pong!");
+                peer.send(packet(
+                    write.id,
+                    "WRITE",
+                    doc! {"chatId":ROOM,"logId":22_i64,"sendAt":1_i64},
+                ))
+                .await
+                .unwrap();
+                wait_boundary(&path, 21).await;
+                push(&mut peer, 21, 20).await;
+                // The production outbound adapter deliberately rejects writes
+                // inside its one-second pacing window.
+                tokio::time::sleep(Duration::from_millis(1100)).await;
+                push(&mut peer, 24, 23).await;
+                let write =
+                    tokio::time::timeout(Duration::from_secs(3), receive(&mut peer, "WRITE"))
+                        .await
+                        .expect("second command must write without SYNCMSG");
+                assert_eq!(write.document().unwrap().get_str("msg").unwrap(), "Pong!");
+                peer.send(packet(
+                    write.id,
+                    "WRITE",
+                    doc! {"chatId":ROOM,"logId":25_i64,"sendAt":1_i64},
+                ))
+                .await
+                .unwrap();
+                wait_boundary(&path, 24).await;
+                stop.send_replace(true);
+                assert!(peer.next().await.is_none());
+            }
+        )
+    })
+    .await
+    .unwrap();
+    result.unwrap();
+    assert!(progress.milestones().write_acknowledged);
+}
+
+#[tokio::test]
+async fn live_activity_survives_sqlite_restart_without_counting_history() {
+    let (_stop, cancel) = watch::channel(false);
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("state");
+    let database = root.path().join("data").join("sculk.db");
+    let id = RoomId::new(ROOM).unwrap();
+    let member = sculk_bot::RoomMemberId::new(2).unwrap();
+    let activity = Arc::new(sculk_bot::Activity::new(&[id], 32, 540).unwrap());
+    {
+        let mut state = State::open(id, &path, false, 1, Some(&database)).unwrap();
+        state.attach_activity(activity.clone()).unwrap();
+        let room = Room::new(id, 32, managed::Budget::default(), &state.staged).unwrap();
+        let progress = Progress::default();
+        let mut bot = program(1000);
+        bot.activity(activity.clone());
+        let mut runner = Runner::new(bot, room, state, &progress, cancel, None, None);
+        runner.best_effort_live = true;
+        runner
+            .room
+            .tracker_mut()
+            .resume_live_at(Some(MessageId::new(10).unwrap()), &mut runner.state.staged)
+            .unwrap();
+        runner.persist(false).await.unwrap();
+        let incoming =
+            Message::from_packet(packet(0, "MSG", doc! {"chatId":ROOM,"chatLog":log(11,10)}))
+                .unwrap();
+        runner.dispatch(&incoming, None).await.unwrap();
+        assert_eq!(activity.member(id, member).unwrap().messages, 1);
+    }
+    let restored = Arc::new(sculk_bot::Activity::new(&[id], 32, 540).unwrap());
+    let mut state = State::open(id, &path, false, 1, Some(&database)).unwrap();
+    state.attach_activity(restored.clone()).unwrap();
+    let saved = restored.member(id, member).unwrap();
+    assert_eq!(saved.messages, 1);
+    assert_eq!(saved.messages_today, 1);
+    assert_eq!(saved.commands, 1);
+    assert_eq!(state.committed.get(), 11);
+}
+
 #[test]
 fn room_directories_keep_legacy_checkpoint_and_isolate_new_rooms() {
     let temp = tempfile::tempdir().unwrap();

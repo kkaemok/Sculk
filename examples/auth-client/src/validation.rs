@@ -61,18 +61,32 @@ pub async fn receive_one(
     println!("READY: send one controlled text in the authorized room using the official client. No content or identifiers will be printed.");
     let deadline = tokio::time::Instant::now() + timeout;
     let receive_cancel = cancel.clone();
+    let mut invalid_text = false;
+    let mut malformed_msg = false;
     loop {
         tokio::select! {biased;
             _=ui::cancelled(&mut cancel)=>return Err(Error::Cancelled),
-            _=tokio::time::sleep_until(deadline)=>return Err(Error::Timeout),
+            _=tokio::time::sleep_until(deadline)=>return Err(if invalid_text {
+                Error::InvalidMessage
+            } else if malformed_msg {
+                Error::UnsupportedEvent
+            } else {
+                Error::Timeout
+            }),
             event=events.recv(receive_cancel.clone())=>match event.map_err(Error::Receive)?{
-                Event::Message(message) if message.room==room=>{
+                Event::Message(message) if message.room==room && message.kind==MessageType::Text=>{
                     let now=SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_|Error::Clock)?.as_secs();
-                    if !valid_controlled_message(&message,room,now){return Err(Error::InvalidMessage)}
+                    if !valid_controlled_message(&message,room,now){
+                        invalid_text = true;
+                        continue;
+                    }
                     progress.completed(Stage::MessageReception);
                     println!("Controlled receive passed: selected room, log/sender IDs, timestamp and text type validated. No content or identities recorded.");return Ok(())
                 },
-                Event::Message(_)=>{},Event::Unknown(_)|Event::Malformed(_)=>return Err(Error::UnsupportedEvent),
+                // Unrelated pushes (including membership/read notifications) and
+                // non-text messages are not evidence of a controlled text receive.
+                Event::Message(_)|Event::Unknown(_)=>{},
+                Event::Malformed(_)=>malformed_msg = true,
             }
         }
     }
@@ -215,6 +229,15 @@ mod tests {
                 room.get()
             );
             peer.send(room_reply(query.id, room)).await.unwrap();
+            let mut empty = fixture().document().unwrap();
+            empty.clear();
+            for command in ["NEWMEM", "MSG"] {
+                peer.send(
+                    Packet::from_document(0, Command::new(command).unwrap(), &empty).unwrap(),
+                )
+                .await
+                .unwrap();
+            }
             peer.send(fresh_message()).await.unwrap();
             assert!(peer.next().await.is_none());
         });

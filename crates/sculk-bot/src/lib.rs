@@ -26,7 +26,7 @@ mod schedule;
 mod session;
 mod source;
 
-pub use activity::{Activity, MemberActivity, RoomActivity};
+pub use activity::{Activity, ActivitySnapshot, MemberActivity, RoomActivity};
 pub use blocklist::Blocklist;
 pub use command::valid_name as valid_command_name;
 use command::Invocation;

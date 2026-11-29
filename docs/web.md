@@ -84,14 +84,13 @@ receive, send and command dispatch have independent results. The room metadata
 check validates the selected room ID and read response. The protocol evidence
 does not establish server management roles. The browser can retrieve a bounded
 account room listing and a partial or complete member snapshot for the selected
-room. The test room remains fixed for the controlled receive/send/command
-checks. For regular bot operation, list rooms in the authenticated console,
-select up to 16 room IDs, then explicitly approve that exact scope when
-starting. One authenticated LOCO session drives all approved rooms.
-In the room list, disable or re-enable approved rooms without reconnecting.
-New, unapproved rooms require a new explicitly authorized run. Disabled
-rooms never dispatch messages; re-enabling reconciles their history read-only
-before resuming live processing.
+room. The test room can be selected after login without entering an ID.
+For normal web bot operation, explicitly select up to 16 listed rooms and
+approve that scope before starting. The account session is shared, with
+independent room checkpoints and write fences. Approved rooms can be enabled
+or disabled while running. Re-enabling starts at the current live watermark
+under the live-only policy; no old messages are replayed into scripts.
+Controlled command checks remain bound to the selected test room.
 
 One-shot send review freezes the exact destination and text behind an expiring
 one-use ticket. The write ledger stores only its room and outcome and is
@@ -148,6 +147,28 @@ Native Linux CI builds the web feature on x86-64 and AArch64. Panel deployment,
 actual KakaoTalk compatibility and an Oracle soak require their own tests.
 [Ubuntu and SSH](ubuntu.md) · [Hydrodactyl/Pterodactyl Egg](../deploy/hydrodactyl/README.md)
 
-### Room checkpoint layout
+### First-use room discovery
 
-New rooms use `live.checkpoint_dir/room-<id>` for durable checkpoints and write fences. The existing flat checkpoint stays in place for its original room. Never delete old recovery or write-attempt state. Invalid legacy state, stale locks, and ambiguous unbound write directories require operator inspection. The web bot processes up to 16 explicitly approved rooms with independent checkpoints and a shared SQLite state and account-wide rate limit. CLI and controlled command validation remain single-room.
+The web profile may leave the selected room ID blank. After explicit account consent and the existing exact account identity and secure route checks, the browser lists the account's rooms without enabling writes, script dispatch, member snapshots, receive tests or attestation. Select an observed room and explicitly approve it. The current session checks CHATINFO for that exact room, persists its decimal ID without floating-point conversion, and only then enters the selected-room test workflow. The bounded list may be partial; optional names are obtained from a limited number of read-only CHATINFO requests. No automatic join or activation occurs. Existing profiles with a room and CLI workflows retain their behavior. The exact account ID, trusted public key and authorized endpoints are still required.
+
+### First-use account discovery
+
+The web onboarding form no longer requires a manually entered numeric account ID. The fixed HTTPS provider requires a positive exact userId on a successful first owner-authorized login. The existing CHECKIN/LOGINLIST identity checks use that identity, and only after LOGINLIST succeeds is the private profile pinned to it. Subsequent logins must match it. CLI and service profiles still require an explicit positive account ID. Account discovery is forbidden with a preselected room or prior live attestation. No password or token is persisted. Basic login and advanced connection settings share one email field. Saving settings validates them. The independently trusted production key and exact route allowlist must still be provisioned by the operator; no fixture or unverified route is promoted to production trust. Documented profile metadata is prefilled, not live-verified.
+
+New browser Tablet/Direct TCP profiles default to the authenticated assigned-route policy (explicit approval on save); only `booking-loco.kakao.com:443` is required in the fixed route list. No guessed chat hostname or port entry is required. An operator-supplied trusted key remains necessary. See authentication.md for restrictions and live verification status.
+
+### Reference preset and activation
+
+A fresh browser profile can use the bundled public-source RSA reference key, pinned to SHA-256 `c64be379ff4333c91346e7d8685ab11c0ab15cf46183f5316853eb9ae4f1d3ed`, with the documented Android Tablet metadata and authenticated assigned direct routes. The preset requires separate explicit operator consent and never replaces an existing profile. The key's source is Agent Messenger/OpenKakao (see THIRD_PARTY_NOTICES.md); its current real-server validity and independent production provenance remain unverified. Advanced manual configuration is retained. The key is checked against its pinned digest and the protocol's existing authentication remains in place. No live login is implied by saving a preset. Read-only continuous activation needs verified account and selected room, not a test write. Write-enabled continuous activation still requires the existing successful receive and acknowledged-send checks, owner attestation, enabled host policy, no unresolved test write, and explicit run authorization. Host policy changes are read from disk without a panel restart. Disconnect and clear the selected room to choose a new one on the next login without changing account or key.
+
+Connection failures are included in sanitized diagnostics and the overview, with typed route denial categories, denied port and numeric server/HTTP status when available. No peer body, address, password or token is exported. CHECKIN uses the actual verified Booking-advertised port (443/995 or unprivileged ports), not a guessed fixed port; the chat port remains 10009. Mixed DNS answers are filtered to eligible public IPv4 addresses before dialing.
+
+Before activation the authenticated probe sends PING immediately and every 20 seconds, including while awaiting room selection or running compatibility checks. The previous fixed ten-minute probe deadline is removed; the management session must still be valid, and actual credential expiration, explicit cancellation or terminal transport failures are honored. Continuous activation retains its existing heartbeat and bounded reconnect policy. The receive test ignores unrelated pushes and non-text messages while requiring a validated fresh text message in the selected room. No unknown write is automatically retried.
+
+The overview provides Start/Stop bot, selected-room reply consent, active script filenames and optional test sends. Web activation does not require a manual compatibility attestation; CLI validation policy is unchanged. A failed startup preparation returns to the connected probe. Stopping a runner or a runtime failure returns to the selected room using the existing in-memory authorized account, without a new password login when its credential remains valid. The durable write fence and unresolved test-send protections remain. The runner's TCP connection is closed before a new probe connection is opened; this is not a claim of permanent login or live-tested reconnection.
+
+An explicit web Start begins at the selected room's current authenticated CHATINFO watermark if the durable write-attempt boundary is already covered by the committed cursor. Messages received while the bot was stopped are not replayed. Pending write attempts still require strict recovery, and reconnects within the running bot retain the existing history reconciliation. This policy is superseded by the live-only default described below. Failed SYNCMSG parsing reports only known BSON field types, without message text or identifiers.
+
+Web live message dispatch is best-effort: a valid, newly observed message may be dispatched even if its predecessor is absent or differs from the last processed ID. Malformed messages are skipped with a diagnostic rather than causing history requests. Older and duplicate IDs remain suppressed, room binding and write fences remain enforced, and actual reconnect/queue-lag handling now follows the live-only default described below. This mode does not promise gap-free delivery or replay of unobserved messages. The CLI also uses the live-only policy.
+
+Normal live runs (web and CLI) no longer automatically request SYNCMSG, including reconnects and queue lag. They resume from the authenticated room watermark after reconnect and process retained queued pushes after lag; no offline commands are replayed. The monotonic cursor and durable attempted-write fence still suppress old or already attempted events. The explicit SDK synchronization API remains available independently. When both statistics and storage are enabled, live statistics are restored from and saved to the SQLite state database (schema version 3). A bounded room snapshot is saved after completed message dispatch; no message bodies are stored. Older releases cannot open a version 3 state database without migration or a backup.

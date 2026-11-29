@@ -1850,6 +1850,7 @@ dependencies = [
  "rcgen",
  "sculk-client",
  "sculk-protocol",
+ "serde",
  "thiserror",
  "time",
  "tokio",

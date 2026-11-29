@@ -40,6 +40,35 @@
     <section id="overview" class="view">
       <h1 data-i="overview">Overview</h1>
       <div class="summary" id="runtime"></div>
+      <section class="surface" id="controlled-tests">
+        <h2 data-i="controlledTests">Bot</h2>
+        <p id="activation-note" class="muted"></p>
+        <form id="activate">
+          <label class="check"><input type="checkbox" name="writes" checked><span data-i="approveWrites">Allow bot replies in the selected room</span></label>
+          <div class="actions"><button class="primary" type="submit" data-i="startRuntime">Start bot</button><button type="button" id="stop-runtime" data-i="stopRuntime">Stop bot</button></div>
+        </form>
+        <p id="last-action" role="status"></p>
+        <h3 data-i="loadedScripts">Loaded scripts</h3>
+        <p id="loaded-scripts" class="muted"></p>
+        <p id="available-scripts" class="muted"></p>
+        <div class="actions"><button type="button" id="bot-scripts" data-i="manageScripts">Manage scripts</button><button type="button" id="bot-reload" data-i="reload">Reload active scripts</button></div>
+        <h3 data-i="testMessage">Test message</h3>
+        <form id="send-review">
+          <label><span data-i="messageText">Message</span><textarea name="text" rows="2" required maxlength="4096"></textarea></label>
+          <button type="submit" data-i="review">Send test message</button>
+        </form>
+        <div id="review" class="review" hidden>
+          <p><span data-i="selectedRoom">Authorized room ID</span> <strong id="review-room"></strong></p>
+          <pre id="review-text"></pre>
+          <div class="actions"><button class="primary" id="submit-write" data-i="sendOnce">Send once</button><button id="dismiss-review" data-i="decline">Decline</button></div>
+        </div>
+        <div class="actions"><button id="resolve-write" hidden data-i="resolveWrite">Resolve uncertain test send</button></div>
+        <details id="compatibility-tests" class="advanced">
+          <summary data-i="compatibilityTests">Advanced diagnostics</summary>
+          <p class="muted" data-i="compatibilityHelp">Optional tests. They are not required to start the bot.</p>
+          <div class="actions"><button id="receive" data-i="receive">Test message reception</button><button id="attest" data-i="attest">Record test results</button></div>
+        </details>
+      </section>
       <section class="surface">
         <h2 data-i="validation">Compatibility progress</h2>
         <dl id="stages" class="status-list"></dl>
@@ -51,43 +80,49 @@
         <h2 data-i="account">KakaoTalk account access</h2>
         <p class="muted" data-i="accountExplanation">Use only an account you own and a room for which you have explicit authorization. The password is used for this run.</p>
         <form id="account">
-          <div class="fields">
-            <label><span data-i="email">Account email</span><input name="email" type="email" required maxlength="320" autocomplete="off"></label>
-            <label><span data-i="accountPassword">KakaoTalk password</span><input name="password" type="password" required maxlength="1024" autocomplete="off"></label>
-            <label><span data-i="selectedRoom">Authorized room ID</span><input name="room" inputmode="numeric" pattern="[0-9]+" required maxlength="19"></label>
-            <div><div class="caption" data-i="profile">Protocol profile</div><div class="value" id="selected-profile">—</div></div>
+          <div class="account-fields">
+            <label><span data-i="email">Account email</span><input name="email" type="email" required maxlength="320" autocomplete="username"></label>
+            <label><span data-i="accountPassword">KakaoTalk password</span><input name="password" type="password" required maxlength="1024" autocomplete="current-password"></label>
           </div>
           <label class="check"><input name="account_approved" type="checkbox" required><span data-i="approveAccount">I authorize access to my configured account.</span></label>
-          <label class="check"><input name="room_approved" type="checkbox" required><span data-i="approveRoom">I authorize verification of the displayed room.</span></label>
+          <p class="muted" id="account-room-note"></p>
+          <p class="muted" id="connection-note"></p>
+          <button type="button" id="reset-room" hidden data-i="resetRoom">Choose a different room on next login</button>
           <div class="actions"><button class="primary" type="submit" data-i="connect">Authenticate</button><button type="button" id="cancel" data-i="stop">Stop session</button></div>
         </form>
       </div>
+      <details class="surface advanced" id="advanced-connection">
+        <summary data-i="advancedConnection">Advanced connection settings</summary>
+        <p class="muted" data-i="trustHelp">Optional manual configuration. Basic login offers a pinned public-source reference preset with separate consent. Its current live validity is unverified. Use custom settings only if needed.</p>
+        <p id="device-status" class="muted"></p>
+        <form id="settings">
+          <div class="fields">
+            <label><span data-i="profile">Protocol profile</span><select name="protocol_profile"><option value="android-legacy">Android Legacy</option><option value="android-tablet">Android Tablet</option></select></label>
+            <div><div class="caption" data-i="accountId">Verified account ID</div><div class="value" id="verified-account-id">—</div></div>
+            <label><span data-i="optionalRoom">Room ID (optional, choose after login)</span><input name="test_room_id" inputmode="numeric" pattern="[0-9]+" maxlength="19"></label>
+            <label><span data-i="appVersion">App version</span><input name="app_version" required maxlength="64"></label>
+            <label><span data-i="osVersion">OS version</span><input name="os_version" required maxlength="64"></label>
+            <label><span data-i="apiLevel">API level</span><input name="api_level" required maxlength="16"></label>
+            <label><span data-i="deviceName">Device name</span><input name="device_name" required maxlength="128"></label>
+            <label><span data-i="mode">Connection mode</span><select name="connection_mode"><option value="direct">Direct TCP</option><option value="proxy">HTTP CONNECT</option></select></label>
+            <label><span data-i="proxyHost">Proxy host</span><input name="tcp_proxy_host" maxlength="253"></label>
+            <label><span data-i="proxyPort">Proxy port</span><input name="tcp_proxy_port" type="number" min="1" max="65535"></label>
+            <label><span data-i="publicKey">Trusted RSA public key (PKCS#1 DER)</span><input name="key" type="file" accept=".der,application/octet-stream"></label>
+          </div>
+          <label><span data-i="fingerprint">Independently verified SHA-256 fingerprint</span><input name="server_key_sha256" required pattern="[a-fA-F0-9]{64}" maxlength="64" spellcheck="false"></label>
+          <label class="check"><input name="follow_assigned_endpoints" type="checkbox"><span data-i="followAssigned">Follow authenticated server assignments (Android Tablet / Direct TCP; public IPv4 only)</span></label>
+          <label><span data-i="endpoints">Approved fixed endpoints, one host:port per line</span><textarea name="allowed_endpoints" rows="4" required spellcheck="false"></textarea></label>
+          <p class="muted" data-i="assignedHelp">With automatic assignment enabled, only the Booking address must be specified. CHECKIN and chat destinations come from the authenticated preceding stage; the key and TLS identity checks remain mandatory.</p>
+          <label class="check"><input name="trust_approved" type="checkbox" required><span data-i="approveTrust">I verified the key and authorize the selected connection policy.</span></label>
+          <div class="actions"><button class="primary" type="submit" data-i="saveProfile">Save validated configuration</button><button type="button" id="preflight" data-i="preflight">Run network preflight</button></div>
+        </form>
+        <div id="profile-result" class="muted"></div>
+      </details>
       <section class="surface" id="registration" hidden>
         <h2 data-i="registerTitle">Device registration</h2>
         <p data-i="registerInfo">Confirm only for your authorized device. Enter the code in the official KakaoTalk app when prompted.</p>
         <div class="actions" id="registration-actions"><button class="primary" id="register-yes" data-i="register">Authorize registration</button><button id="register-no" data-i="decline">Decline</button></div>
         <output id="challenge" class="code" hidden></output>
-      </section>
-      <section class="surface">
-        <h2 data-i="controlledTests">Controlled tests and activation</h2>
-        <div class="actions"><button id="receive" data-i="receive">Receive one message</button><button id="attest" data-i="attest">Record validated profile</button></div>
-        <p id="last-action" class="muted"></p>
-        <form id="send-review">
-          <label><span data-i="testMessage">Test message</span><textarea name="text" rows="2" required maxlength="4096"></textarea></label>
-          <button type="submit" data-i="review">Review test send</button>
-        </form>
-        <div id="review" class="review" hidden>
-          <p><span data-i="selectedRoom">Authorized room ID</span> <strong id="review-room"></strong></p>
-          <pre id="review-text"></pre>
-          <div class="actions"><button class="primary" id="submit-write" data-i="sendOnce">Send exactly once</button><button id="dismiss-review" data-i="decline">Decline</button></div>
-        </div>
-        <div class="actions"><button id="resolve-write" hidden data-i="resolveWrite">Resolve uncertain test send</button></div>
-        <hr>
-        <form id="activate">
-          <label class="check"><input type="checkbox" name="writes"><span data-i="approveWrites">Authorize loaded scripts to send in this selected room during this run.</span></label>
-          <label><span data-i="command">Controlled command (optional)</span><input name="trigger" maxlength="4096" autocomplete="off"></label>
-          <div class="actions"><button class="primary" type="submit" data-i="startRuntime">Start bot or run command test</button></div>
-        </form>
       </section>
     </section>
     <section id="rooms" class="view" hidden>
@@ -95,7 +130,7 @@
       <div class="surface">
         <h2 data-i="selectedRoom">Authorized room ID</h2><dl id="room-details" class="status-list"></dl>
         <div class="actions"><button id="members" data-i="members">Read member snapshot</button><button id="list-rooms" data-i="listRooms">List account rooms</button></div>
-        <p class="muted" data-i="roomScope">Select up to 16 rooms, then start the bot under Authentication. Approved rooms can be enabled or disabled during the run.</p>
+        <p class="muted" data-i="roomScope">Select the test room first, then choose up to 16 rooms and start the bot in Overview. Approved rooms can be enabled or disabled during the run.</p>
         <p id="snapshot-status" class="muted"></p>
       </div>
       <div class="surface"><h2 data-i="listing">Room listing</h2><p id="listing-status" class="muted"></p><p id="room-selection-count" class="muted"></p><div id="room-list"></div></div>
@@ -120,29 +155,9 @@
     <section id="configuration" class="view" hidden>
       <h1 data-i="configuration">Configuration</h1>
       <div class="surface">
-        <h2 data-i="profile">Protocol profile</h2>
-        <p id="device-status" class="muted"></p>
-        <form id="settings">
-          <div class="fields">
-            <label><span data-i="profile">Protocol profile</span><select name="protocol_profile"><option value="android-legacy">Android Legacy</option><option value="android-tablet">Android Tablet</option></select></label>
-            <label><span data-i="email">Account email</span><input name="email" type="email" required maxlength="320"></label>
-            <label><span data-i="accountId">Exact account ID</span><input name="expected_user_id" inputmode="numeric" pattern="[0-9]+" required maxlength="19"></label>
-            <label><span data-i="selectedRoom">Authorized room ID</span><input name="test_room_id" inputmode="numeric" pattern="[0-9]+" required maxlength="19"></label>
-            <label><span data-i="appVersion">App version</span><input name="app_version" required maxlength="64"></label>
-            <label><span data-i="osVersion">OS version</span><input name="os_version" required maxlength="64"></label>
-            <label><span data-i="apiLevel">API level</span><input name="api_level" required maxlength="16"></label>
-            <label><span data-i="deviceName">Device name</span><input name="device_name" required maxlength="128"></label>
-            <label><span data-i="mode">Connection mode</span><select name="connection_mode"><option value="direct">Direct TCP</option><option value="proxy">HTTP CONNECT</option></select></label>
-            <label><span data-i="proxyHost">Proxy host</span><input name="tcp_proxy_host" maxlength="253"></label>
-            <label><span data-i="proxyPort">Proxy port</span><input name="tcp_proxy_port" type="number" min="1" max="65535"></label>
-            <label><span data-i="publicKey">Trusted RSA public key (PKCS#1 DER)</span><input name="key" type="file" accept=".der,application/octet-stream"></label>
-          </div>
-          <label><span data-i="fingerprint">Independently verified SHA-256 fingerprint</span><input name="server_key_sha256" required pattern="[a-fA-F0-9]{64}" maxlength="64" spellcheck="false"></label>
-          <label><span data-i="endpoints">Approved endpoints, one host:port per line</span><textarea name="allowed_endpoints" rows="4" required spellcheck="false"></textarea></label>
-          <label class="check"><input name="trust_approved" type="checkbox" required><span data-i="approveTrust">I independently verified this key and authorized every endpoint.</span></label>
-          <div class="actions"><button class="primary" type="submit" data-i="saveProfile">Save validated configuration</button><button type="button" id="validate-config" data-i="validate">Validate</button><button type="button" id="preflight" data-i="preflight">Run network preflight</button></div>
-        </form>
-        <div id="profile-result" class="muted"></div>
+        <h2 data-i="connectionSettings">Connection settings</h2>
+        <p class="muted" data-i="connectionLocation">Account and advanced connection settings are managed on the authentication page.</p>
+        <button type="button" id="open-connection" data-i="advancedConnection">Advanced connection settings</button>
       </div>
       <div class="surface">
         <h2 data-i="runtimePolicy">Runtime policy</h2>

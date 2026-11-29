@@ -312,6 +312,59 @@ async fn profile_browser_keeps_exact_ids_and_requires_independent_pin_and_owner_
         .await;
     assert_eq!(saved.code, 200);
     assert_eq!(saved.value["ok"], true);
+    let mut no_room = profile.clone();
+    no_room["test_room_id"] = "".into();
+    no_room["expected_user_id"] = "".into();
+    let discovery = fixture
+        .http(
+            "/api/profile/save",
+            Some(json!({"settings":no_room,"key":null,"trust_approved":true})),
+            &headers,
+        )
+        .await;
+    assert_eq!(discovery.code, 200);
+    assert_eq!(discovery.value["ok"], true);
+    let viewed = fixture.http("/api/profile", None, &headers).await;
+    assert!(viewed.value["profile"]["test_room_id"].is_null());
+    assert!(viewed.value["profile"]["expected_user_id"].is_null());
+    assert!(Prepared::load(
+        &fixture.state.files.private_path.join(PROFILE),
+        &Progress::default(),
+        false,
+    )
+    .is_err());
+    let mut tablet = no_room.clone();
+    tablet["protocol_profile"] = "android-tablet".into();
+    tablet["app_version"] = "25.9.2".into();
+    tablet["device_name"] = "SM-T870".into();
+    tablet["follow_assigned_endpoints"] = true.into();
+    let automatic = fixture
+        .http(
+            "/api/profile/save",
+            Some(json!({"settings":tablet,"key":null,"trust_approved":true})),
+            &headers,
+        )
+        .await;
+    assert_eq!(automatic.code, 200);
+    assert_eq!(automatic.value["ok"], true);
+    let mut strict = tablet.clone();
+    strict["follow_assigned_endpoints"] = false.into();
+    let rejected = fixture
+        .http(
+            "/api/profile/save",
+            Some(json!({"settings":strict,"key":null,"trust_approved":true})),
+            &headers,
+        )
+        .await;
+    assert_eq!(rejected.value["ok"], false);
+    let restored = fixture
+        .http(
+            "/api/profile/save",
+            Some(json!({"settings":profile,"key":null,"trust_approved":true})),
+            &headers,
+        )
+        .await;
+    assert_eq!(restored.value["ok"], true);
     let legacy_device = fixture.state.files.private_path.join("legacy-device");
     sculk_client::auth::DeviceIdentity::load_or_create(&legacy_device).unwrap();
     let legacy_key = fixture.state.files.private_path.join("operator-public.der");
@@ -421,4 +474,64 @@ fn panel_egg_matches_install_script_and_has_no_credential_variables() {
         let name = variable["env_variable"].as_str().unwrap();
         !name.contains("PASSWORD") && !name.contains("SECRET") && !name.contains("TOKEN")
     }));
+}
+
+#[tokio::test]
+async fn reference_preset_requires_explicit_consent_and_does_not_replace_profile() {
+    let fixture = Fixture::open().await;
+    let (cookie, csrf, origin) = fixture.setup().await;
+    let headers = [
+        ("Origin", origin.as_str()),
+        ("Cookie", cookie.as_str()),
+        ("X-Sculk-CSRF", csrf.as_str()),
+    ];
+    assert_eq!(version(REFERENCE_KEY), REFERENCE_PIN);
+    let denied = fixture
+        .http(
+            "/api/profile/reference",
+            Some(json!({"email":"fixture@example.invalid","confirm":false})),
+            &headers,
+        )
+        .await;
+    assert_eq!(denied.code, 400);
+    assert!(!fixture.state.files.private.exists(PROFILE).unwrap());
+    let saved = fixture
+        .http(
+            "/api/profile/reference",
+            Some(json!({"email":"fixture@example.invalid","confirm":true})),
+            &headers,
+        )
+        .await;
+    assert_eq!(saved.code, 200);
+    assert_eq!(saved.value["ok"], true);
+    let viewed = fixture.http("/api/profile", None, &headers).await;
+    let profile = &viewed.value["profile"];
+    assert!(profile["expected_user_id"].is_null());
+    assert!(profile["test_room_id"].is_null());
+    assert_eq!(profile["follow_assigned_endpoints"], true);
+    assert_eq!(profile["server_key_sha256"], REFERENCE_PIN);
+    assert_eq!(profile["protocol_profile"], "android-tablet");
+    assert_eq!(profile["connection_mode"], "direct");
+    assert_eq!(profile["allowed_endpoints"].as_array().unwrap().len(), 1);
+    assert!(!fixture.state.coordinator.pending());
+    let replacement = fixture
+        .http(
+            "/api/profile/reference",
+            Some(json!({"email":"other@example.invalid","confirm":true})),
+            &headers,
+        )
+        .await;
+    assert_eq!(replacement.code, 409);
+    let reset = fixture
+        .http(
+            "/api/profile/room/reset",
+            Some(json!({"confirm":true})),
+            &headers,
+        )
+        .await;
+    assert_eq!(reset.code, 200);
+    let viewed = fixture.http("/api/profile", None, &headers).await;
+    assert_eq!(viewed.value["profile"]["email"], "fixture@example.invalid");
+    assert_eq!(viewed.value["profile"]["server_key_sha256"], REFERENCE_PIN);
+    fixture.finish().await;
 }

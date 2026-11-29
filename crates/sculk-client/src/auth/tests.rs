@@ -805,3 +805,49 @@ async fn expired_registration_response_stops_without_another_poll() {
     );
     assert_eq!(task.await.unwrap().len(), 3);
 }
+
+#[tokio::test]
+async fn first_login_discovery_pins_account_and_rejects_refresh_mismatch() {
+    let (base, task) = server(vec![
+        response(0),
+        r#"{"status":0,"userId":42,"access_token":"other"}"#.to_owned(),
+    ])
+    .await;
+    let mut p = provider(base);
+    p.expected = 0;
+    let (_tx, cancel) = watch::channel(false);
+    let credentials = p
+        .login(
+            "owner@example.invalid",
+            "synthetic-password",
+            cancel.clone(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(credentials.user_id(), USER);
+    assert_eq!(p.expected, USER);
+    assert_eq!(
+        p.refresh(&credentials, cancel).await.err(),
+        Some(Error::AccountMismatch)
+    );
+    task.await.unwrap();
+    for reply in [
+        r#"{"status":0,"access_token":"synthetic"}"#.to_owned(),
+        response(0).replace(&USER.to_string(), "0"),
+        response(0).replace(&USER.to_string(), "9223372036854775808"),
+    ] {
+        let (base, task) = server(vec![reply]).await;
+        let mut p = provider(base);
+        p.expected = 0;
+        let (_tx, cancel) = watch::channel(false);
+        assert_eq!(
+            p.login("owner@example.invalid", "synthetic-password", cancel)
+                .await
+                .err(),
+            Some(Error::AccountMismatch)
+        );
+        assert_eq!(p.expected, 0);
+        task.await.unwrap();
+    }
+}

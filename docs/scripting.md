@@ -567,7 +567,11 @@ bounded room and member counters, observation timestamps and a recent duplicate
 window in memory. It counts admitted live messages, excluding recovered history.
 Commands are counted when admitted by the command dispatcher, after prefix, permission and cooldown checks. A handler can still fail. The collection start is
 available through `activity-start(current-room)`. The configured UTC offset
-controls day, Monday-to-Sunday week and month boundaries. Restart clears counts.
+controls day, Monday-to-Sunday week and month boundaries. In live runs, enabling
+both `[storage]` and `[statistics]` persists room-scoped totals, time windows and
+recent message IDs in SQLite; restarting restores them. Without storage, or in
+offline simulations, activity remains in memory. Only observed live messages
+are counted; missing messages are not backfilled.
 At capacity, ranking and active-member totals are unavailable. The Rust host can
 clear a room through `Activity::clear_room`. There is no nickname history or raw
 message archive.

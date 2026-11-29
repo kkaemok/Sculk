@@ -167,7 +167,7 @@ fn execute(
                 .await?;
             setup
                 .run(
-                    authorized,
+                    &authorized,
                     None,
                     RunControl {
                         progress,
@@ -175,6 +175,7 @@ fn execute(
                         trigger,
                         reload,
                         observe: None,
+                        best_effort_live: true,
                     },
                 )
                 .await
@@ -196,6 +197,7 @@ pub(super) struct RunSetup {
     directory: Option<Arc<sculk_bot::Directory>>,
     handlers: usize,
     commands: usize,
+    scripts: Vec<String>,
 }
 
 pub(super) struct RunPolicy {
@@ -210,6 +212,7 @@ pub(super) struct RunControl<'a> {
     pub trigger: Option<&'a str>,
     pub reload: Option<Reload>,
     pub observe: Option<Arc<std::sync::Mutex<RuntimeStatus>>>,
+    pub best_effort_live: bool,
 }
 
 impl RunSetup {
@@ -281,7 +284,7 @@ impl RunSetup {
         host: &Host<'_>,
         room: RoomId,
         writes: bool,
-        state: State,
+        mut state: State,
         progress: &Progress,
         compile: impl FnOnce(
             Arc<sculk_script::GlobalCounters>,
@@ -297,6 +300,7 @@ impl RunSetup {
             .open(&[room])
             .map_err(|_| SetupError::Activity)?;
         if let Some(activity) = &activity {
+            state.attach_activity(activity.clone())?;
             bot.activity(activity.clone());
         }
         let directory = if live.member_directory {
@@ -323,12 +327,13 @@ impl RunSetup {
             directory,
             handlers,
             commands,
+            scripts: script_names(&program),
         })
     }
 
     pub async fn run(
         self,
-        authorized: Authorized,
+        authorized: &Authorized,
         initial: Option<Session>,
         control: RunControl<'_>,
     ) -> Result<()> {
@@ -338,6 +343,7 @@ impl RunSetup {
             trigger,
             reload,
             observe,
+            best_effort_live,
         } = control;
         let manager = Room::new(
             self.room,
@@ -358,14 +364,15 @@ impl RunSetup {
         runner.activity = self.activity;
         runner.directory = self.directory;
         runner.observe = observe;
+        runner.best_effort_live = best_effort_live;
         runner.health.handlers = self.handlers;
         runner.health.commands = self.commands;
+        runner.health.scripts = self.scripts;
         let mut initial = initial;
         runner
             .run(|| {
                 let session = initial.take();
                 let cancel = cancel.clone();
-                let authorized = &authorized;
                 async move {
                     if let Some(session) = session {
                         Ok(session)
@@ -468,6 +475,7 @@ struct Health {
     writes: u64,
     handlers: usize,
     commands: usize,
+    scripts: Vec<String>,
 }
 
 #[derive(Clone, Default, serde::Serialize)]
@@ -481,6 +489,7 @@ pub(super) struct RuntimeStatus {
     handlers: usize,
     commands: usize,
     reload_result: Option<&'static str>,
+    scripts: Vec<String>,
 }
 
 struct Runner<'a> {
@@ -498,6 +507,7 @@ struct Runner<'a> {
     directory: Option<Arc<sculk_bot::Directory>>,
     directory_refresh: Option<Instant>,
     observe: Option<Arc<std::sync::Mutex<RuntimeStatus>>>,
+    best_effort_live: bool,
 }
 
 pub(super) struct Reload {
@@ -554,6 +564,7 @@ impl<'a> Runner<'a> {
             directory: None,
             directory_refresh: None,
             observe: None,
+            best_effort_live: false,
         }
     }
 
@@ -578,6 +589,7 @@ impl<'a> Runner<'a> {
                     handlers: self.health.handlers,
                     commands: self.health.commands,
                     reload_result,
+                    scripts: self.health.scripts.clone(),
                 };
             }
         }
@@ -750,13 +762,19 @@ impl<'a> Runner<'a> {
         self.progress.stage.set(Stage::Synchronization);
         let value = through.map_or(0, MessageId::get);
         let current = self.room.cursor().get();
-        if value < current {
+        if self.best_effort_live {
+            // Never replay messages that arrived while disconnected. A durable
+            // attempted event remains fenced even if its delivery was unknown.
+            self.room
+                .tracker_mut()
+                .resume_live_at(through, &mut self.state.staged)?;
+            self.persist(false).await?;
+            self.health("live-start-boundary");
+        } else if value < current {
             return Err(RuntimeError::Continuity.into());
-        }
-        if value < self.state.attempted.get() {
+        } else if value < self.state.attempted.get() {
             return Err(RuntimeError::UnreconciledWrite.into());
-        }
-        if value == current || !self.state.initialized {
+        } else if value == current || !self.state.initialized {
             self.room.tracker_mut().align_watermark(
                 through,
                 !self.state.initialized,
@@ -877,6 +895,11 @@ impl<'a> Runner<'a> {
             };
             let message = match event {
                 Ok(Incoming::Message(message)) if message.room == self.room.room_id() => message,
+                Ok(Incoming::Malformed(_)) if self.best_effort_live => {
+                    self.health.suppressed = self.health.suppressed.saturating_add(1);
+                    self.health("malformed-message-skipped");
+                    continue;
+                }
                 Ok(Incoming::Malformed(_)) => {
                     self.room.tracker_mut().suspect_gap();
                     if let Some(step) = self.reconcile().await? {
@@ -907,6 +930,11 @@ impl<'a> Runner<'a> {
                     }
                     self.health("lagged");
                     self.notify(Event::Lagged(count)).await?;
+                    if self.best_effort_live {
+                        // The receiver can resume at its oldest retained push.
+                        // Do not discard it by jumping to the room watermark.
+                        continue;
+                    }
                     if let Some(step) = self.reconcile().await? {
                         return Ok(step);
                     }
@@ -916,7 +944,8 @@ impl<'a> Runner<'a> {
                 Err(error) => return Err(error.into()),
             };
             let mut observation = self.room.tracker().observe(&message)?;
-            if observation == Observation::New
+            if !self.best_effort_live
+                && observation == Observation::New
                 && (self.room.tracker().gap() != Gap::None
                     || message.previous_id() != Some(self.room.cursor().get()))
             {
@@ -954,16 +983,30 @@ impl<'a> Runner<'a> {
             #[cfg(feature = "web")]
             if let Some(scripts) = scripts {
                 return crate::web::installed_snapshot(&host, &scripts, counters).map(
-                    |(bot, program)| (bot, program.handlers().len(), program.commands().count()),
+                    |(bot, program)| {
+                        (
+                            bot,
+                            program.handlers().len(),
+                            program.commands().count(),
+                            script_names(&program),
+                        )
+                    },
                 );
             }
-            host.compile(counters)
-                .map(|(bot, program)| (bot, program.handlers().len(), program.commands().count()))
+            host.compile(counters).map(|(bot, program)| {
+                (
+                    bot,
+                    program.handlers().len(),
+                    program.commands().count(),
+                    script_names(&program),
+                )
+            })
         })
         .await;
-        if let Ok(Ok((mut bot, handlers, commands))) = replacement {
+        if let Ok(Ok((mut bot, handlers, commands, scripts))) = replacement {
             self.health.handlers = handlers;
             self.health.commands = commands;
+            self.health.scripts = scripts;
             if let Some(activity) = &self.activity {
                 bot.activity(activity.clone());
             }
@@ -1095,9 +1138,15 @@ impl<'a> Runner<'a> {
     }
 
     async fn acknowledge(&mut self, message: &Message, save_counters: bool) -> Result<()> {
-        self.room
-            .tracker_mut()
-            .acknowledge_live(message, &mut self.state.staged)?;
+        if self.best_effort_live {
+            self.room
+                .tracker_mut()
+                .acknowledge_observed_live(message, &mut self.state.staged)?;
+        } else {
+            self.room
+                .tracker_mut()
+                .acknowledge_live(message, &mut self.state.staged)?;
+        }
         if self.room.cursor().get() != message.id.get() {
             return Err(RuntimeError::Continuity.into());
         }
@@ -1121,6 +1170,16 @@ impl<'a> Runner<'a> {
         self.progress.stage.set(stage);
         Ok(())
     }
+}
+
+fn script_names(program: &sculk_script::CompiledScripts) -> Vec<String> {
+    let mut names: Vec<_> = program
+        .handlers()
+        .map(|handler| handler.filename.to_owned())
+        .collect();
+    names.sort();
+    names.dedup();
+    names
 }
 
 fn recoverable(error: &managed::Error) -> bool {

@@ -259,6 +259,12 @@ struct Confirm {
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct SelectRoom {
+    room: String,
+    confirm: bool,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Activate {
     writes: bool,
     confirm: bool,
@@ -325,6 +331,20 @@ struct Profile {
     key: Option<String>,
     trust_approved: bool,
 }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReferenceProfile {
+    email: String,
+    confirm: bool,
+}
+
+// The public-source key is an explicit, version-pinned reference preset, not
+// an independently authenticated current production key. Never auto-accept
+// it without the operator's separate approval.
+const REFERENCE_KEY: &[u8] =
+    include_bytes!("../../../../tests/fixtures/documented-server-public.der");
+const REFERENCE_PIN: &str = "c64be379ff4333c91346e7d8685ab11c0ab15cf46183f5316853eb9ae4f1d3ed";
 
 fn asset(kind: &'static str, text: &'static str) -> Response {
     ([(header::CONTENT_TYPE, kind)], text).into_response()
@@ -482,6 +502,17 @@ async fn route(state: Arc<State>, request: Request) -> Api<Response> {
                 .await
                 .map_err(|_| ApiError::internal())??
         }
+        "/api/profile/reference" => {
+            let input: ReferenceProfile = parse(request).await?;
+            let state = state.clone();
+            tokio::task::spawn_blocking(move || save_reference_profile(&state, input))
+                .await
+                .map_err(|_| ApiError::internal())??
+        }
+        "/api/profile/room/reset" => {
+            confirm(parse(request).await?)?;
+            reset_profile_room(&state)?
+        }
         "/api/preflight" => {
             confirm(parse(request).await?)?;
             preflight(state.clone())?;
@@ -489,7 +520,7 @@ async fn route(state: Arc<State>, request: Request) -> Api<Response> {
         }
         "/api/account/start" => {
             let input: StartBody = parse(request).await?;
-            if !input.account_approved || !input.room_approved {
+            if !input.account_approved || (!input.room.is_empty() && !input.room_approved) {
                 return Err(ApiError::bad("account-and-room-consent-required"));
             }
             if state
@@ -500,21 +531,31 @@ async fn route(state: Arc<State>, request: Request) -> Api<Response> {
             {
                 return Err(ApiError::conflict("preflight-in-progress"));
             }
-            let room = RoomId::new(
-                input
-                    .room
-                    .parse()
+            let room = if input.room.is_empty() {
+                None
+            } else {
+                Some(
+                    RoomId::new(
+                        input
+                            .room
+                            .parse()
+                            .map_err(|_| ApiError::bad("invalid-room-id"))?,
+                    )
                     .map_err(|_| ApiError::bad("invalid-room-id"))?,
-            )
-            .map_err(|_| ApiError::bad("invalid-room-id"))?;
+                )
+            };
             let bytes = state
                 .files
                 .private
                 .read(PROFILE, 16_384)
                 .map_err(|_| ApiError::unavailable("profile-not-configured"))?;
             let progress = Progress::default();
-            let prepared = Prepared::load(&state.files.private_path.join(PROFILE), &progress, true)
-                .map_err(|_| ApiError::unavailable("profile-validation-required"))?;
+            let prepared = Prepared::load_web(
+                &state.files.private_path.join(PROFILE),
+                &progress,
+                room.is_some(),
+            )
+            .map_err(|_| ApiError::unavailable("profile-validation-required"))?;
             let approved = prepared
                 .permit_confirmed_browser(&input.email, input.password, room)
                 .map_err(|_| ApiError::denied())?;
@@ -552,6 +593,21 @@ async fn route(state: Arc<State>, request: Request) -> Api<Response> {
                 _ => Operation::Receive,
             };
             job(&state)?.enqueue(user.epoch, operation)?;
+            json!({"started":true})
+        }
+        "/api/rooms/select" => {
+            let input: SelectRoom = parse(request).await?;
+            if !input.confirm {
+                return Err(ApiError::bad("explicit-room-consent-required"));
+            }
+            let room = RoomId::new(
+                input
+                    .room
+                    .parse()
+                    .map_err(|_| ApiError::bad("invalid-room-id"))?,
+            )
+            .map_err(|_| ApiError::bad("invalid-room-id"))?;
+            job(&state)?.enqueue(user.epoch, Operation::Select(room))?;
             json!({"started":true})
         }
         "/api/test/review" => {
@@ -597,9 +653,6 @@ async fn route(state: Arc<State>, request: Request) -> Api<Response> {
                 return Err(ApiError::bad("invalid-controlled-command"));
             }
             let job = job(&state)?;
-            if !job.attested.load(std::sync::atomic::Ordering::Acquire) && input.trigger.is_none() {
-                return Err(ApiError::conflict("profile-attestation-required"));
-            }
             if input.writes
                 && (!state
                     .runtime_config()
@@ -619,7 +672,9 @@ async fn route(state: Arc<State>, request: Request) -> Api<Response> {
                     })
                     .collect::<Api<Vec<_>>>()?,
                 Some(_) => return Err(ApiError::bad("invalid-room-scope")),
-                None => vec![job.room],
+                None => vec![job
+                    .room()
+                    .ok_or_else(|| ApiError::conflict("configure-a-selected-room-first"))?],
             };
             job.enqueue(
                 user.epoch,
@@ -644,6 +699,11 @@ async fn route(state: Arc<State>, request: Request) -> Api<Response> {
                 .ok_or_else(|| ApiError::bad("invalid-room-scope"))?;
             job(&state)?.toggle_room(user.epoch, room, input.enabled)?;
             json!({"requested":true})
+        }
+        "/api/runtime/stop" => {
+            confirm(parse(request).await?)?;
+            job(&state)?.stop_runtime(user.epoch)?;
+            json!({"stopping":true})
         }
         "/api/scripts/open" => {
             let input: OpenScript = parse(request).await?;
@@ -720,6 +780,42 @@ async fn route(state: Arc<State>, request: Request) -> Api<Response> {
         _ => return Err(ApiError(StatusCode::NOT_FOUND, "not-found")),
     };
     Ok(Json(result).into_response())
+}
+
+fn runtime_failure(error: &sculk_auth_client::Failure) -> &'static str {
+    use sculk_client::{managed, synchronization};
+    if let Some(error) = error.downcast_ref::<crate::live::SetupError>() {
+        return error.code();
+    }
+    if let Some(error) = error.downcast_ref::<crate::live::RuntimeError>() {
+        return error.diagnostic().0;
+    }
+    if let Some(error) = error.downcast_ref::<managed::Error>() {
+        return match error {
+            managed::Error::Sync(synchronization::Error::UnsupportedSchema) => {
+                "room-sync-schema-unsupported"
+            }
+            managed::Error::Sync(synchronization::Error::InvalidResponse) => {
+                "room-sync-response-invalid"
+            }
+            managed::Error::Sync(synchronization::Error::Storage) => "checkpoint-storage-failed",
+            _ => "room-runtime-connection-failed",
+        };
+    }
+    match error.to_string().as_str() {
+        "script compilation failed" => "script-compilation-failed",
+        "live.checkpoint_dir is required" => "checkpoint-directory-not-configured",
+        "cannot create private live state directory" => "checkpoint-directory-unavailable",
+        "operator-write-policy-denied" => "operator-write-policy-denied",
+        _ => {
+            let category = sculk_auth_client::failure_category(error);
+            if category == "local-validation-or-operation" {
+                "bot-setup-or-runtime-failed"
+            } else {
+                category
+            }
+        }
+    }
 }
 
 fn job(state: &State) -> Api<Arc<session::Job>> {
@@ -873,13 +969,13 @@ fn profile_view(state: &State) -> Api {
     let path = state.files.private_path.join(PROFILE);
     let profile = sculk_auth_client::browser_profile(&path)
         .map_err(|_| ApiError::unavailable("private-profile-unavailable"))?;
-    let identity = Prepared::load(&path, &Progress::default(), true)
+    let identity = Prepared::load_web(&path, &Progress::default(), false)
         .is_ok_and(|prepared| prepared.has_device_identity());
     Ok(json!({"profile":profile,"device_identity_present":identity}))
 }
 fn validate_profile(state: &State) -> Value {
     let progress = Progress::default();
-    let configured = Prepared::load(&state.files.private_path.join(PROFILE), &progress, true);
+    let configured = Prepared::load_web(&state.files.private_path.join(PROFILE), &progress, false);
     match configured {
         Ok(_) => json!({"ok":true,"milestones":progress.milestones()}),
         Err(error) => json!({
@@ -887,6 +983,72 @@ fn validate_profile(state: &State) -> Value {
             "reason":sculk_auth_client::failure_category(&error),"milestones":progress.milestones()
         }),
     }
+}
+
+fn save_reference_profile(state: &State, input: ReferenceProfile) -> Api {
+    if !input.confirm {
+        return Err(ApiError::bad("reference-key-consent-required"));
+    }
+    if state
+        .files
+        .private
+        .exists(PROFILE)
+        .map_err(|_| ApiError::internal())?
+    {
+        return Err(ApiError::conflict("reference-preset-only-for-first-setup"));
+    }
+    if version(REFERENCE_KEY) != REFERENCE_PIN {
+        return Err(ApiError::internal());
+    }
+    save_profile(
+        state,
+        Profile {
+            settings: json!({
+                "email":input.email,
+                "protocol_profile":"android-tablet",
+                "app_version":"25.9.2",
+                "os_version":"13",
+                "api_level":"33",
+                "device_name":"SM-T870",
+                "connection_mode":"direct",
+                "follow_assigned_endpoints":true,
+                "allowed_endpoints":[{"host":"booking-loco.kakao.com","port":443}],
+                "server_key_sha256":REFERENCE_PIN
+            }),
+            key: Some(STANDARD.encode(REFERENCE_KEY)),
+            trust_approved: true,
+        },
+    )
+}
+
+fn reset_profile_room(state: &State) -> Api {
+    if state.coordinator.pending()
+        || state
+            .preflight
+            .lock()
+            .map_err(|_| ApiError::internal())?
+            .running
+    {
+        return Err(ApiError::conflict(
+            "stop-network-operation-before-editing-profile",
+        ));
+    }
+    let bytes = state
+        .files
+        .private
+        .read(PROFILE, 16_384)
+        .map_err(|_| ApiError::unavailable("private-profile-unavailable"))?;
+    let mut profile: Value = serde_json::from_slice(&bytes).map_err(|_| ApiError::internal())?;
+    profile["test_room_id"] = Value::Null;
+    profile["profile_validated"] = Value::Bool(false);
+    profile["validated_protocol_profile"] = Value::Null;
+    let replacement = serde_json::to_vec_pretty(&profile).map_err(|_| ApiError::internal())?;
+    state
+        .files
+        .private
+        .atomic(PROFILE, &replacement, true)
+        .map_err(|_| ApiError::internal())?;
+    Ok(json!({"ok":true}))
 }
 
 fn save_profile(state: &State, input: Profile) -> Api {
@@ -911,8 +1073,19 @@ fn save_profile(state: &State, input: Profile) -> Api {
         .as_object_mut()
         .ok_or_else(|| ApiError::bad("invalid-profile-fields"))?;
     for key in ["expected_user_id", "test_room_id"] {
-        let number = fields
-            .get(key)
+        let field = fields.get(key);
+        if field.is_none_or(Value::is_null) || field.and_then(Value::as_str) == Some("") {
+            fields.insert(
+                key.to_owned(),
+                if key == "expected_user_id" {
+                    Value::from(0)
+                } else {
+                    Value::Null
+                },
+            );
+            continue;
+        }
+        let number = field
             .and_then(Value::as_str)
             .and_then(|value| value.parse::<i64>().ok())
             .filter(|number| *number > 0)
@@ -1039,7 +1212,8 @@ fn save_profile(state: &State, input: Profile) -> Api {
             .atomic(&candidate, &config, false)
             .map_err(|_| ApiError::internal())?;
         let progress = Progress::default();
-        let validated = Prepared::load(&state.files.private_path.join(&candidate), &progress, true);
+        let validated =
+            Prepared::load_web(&state.files.private_path.join(&candidate), &progress, false);
         state
             .files
             .private

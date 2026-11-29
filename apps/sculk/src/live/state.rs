@@ -29,6 +29,7 @@ pub(super) struct State {
     pub attempted: Cursor,
     pub initialized: bool,
     pub counters: Arc<GlobalCounters>,
+    activity: Option<Arc<sculk_bot::Activity>>,
     disk: Option<Arc<Mutex<Disk>>>,
     max_writes: u8,
 }
@@ -161,6 +162,7 @@ impl State {
             attempted,
             initialized,
             counters,
+            activity: None,
             max_writes,
             disk: Some(Arc::new(Mutex::new(Disk {
                 checkpoint,
@@ -200,9 +202,24 @@ impl State {
             attempted: Cursor::default(),
             initialized: false,
             counters: Arc::default(),
+            activity: None,
             disk: None,
             max_writes: 1,
         }
+    }
+
+    pub fn attach_activity(&mut self, activity: Arc<sculk_bot::Activity>) -> Result<()> {
+        if let Some(disk) = &self.disk {
+            let disk = disk.lock().map_err(|_| "private state lock failed")?;
+            if let Some(storage) = &disk.storage {
+                storage
+                    .lock()
+                    .map_err(|_| "shared storage lock failed")?
+                    .load_activity(self.room, &activity)?;
+            }
+        }
+        self.activity = Some(activity);
+        Ok(())
     }
 
     /// Record the upper bound of live messages allowed to attempt a WRITE
@@ -243,15 +260,21 @@ impl State {
             let (room, expected) = (self.room, self.committed);
             let initialize = !self.initialized;
             let counters = self.counters.clone();
+            let activity = self.activity.clone();
             tokio::task::spawn_blocking(move || {
                 let mut disk = disk.lock().map_err(|_| "private state lock failed")?;
                 if save_counters {
                     if let Some(storage) = &disk.storage {
+                        let mut storage =
+                            storage.lock().map_err(|_| "shared storage lock failed")?;
                         storage
-                            .lock()
-                            .map_err(|_| "shared storage lock failed")?
                             .save(&counters)
                             .map_err(|_| "live counter commit failed")?;
+                        if let Some(activity) = &activity {
+                            storage
+                                .save_activity(room, activity)
+                                .map_err(|_| "live activity commit failed")?;
+                        }
                     }
                 }
                 if initialize || next != expected {

@@ -150,7 +150,8 @@ struct Report {
 }
 // Extract only documented status fields from known typed errors; never format
 // a source chain or serialize account IDs, raw HTTP/BSON or arbitrary errors.
-fn status_codes(error: &Failure) -> (Option<i64>, Option<u16>) {
+/// Extract only numeric, typed server and HTTP status codes for diagnostics.
+pub fn status_codes(error: &Failure) -> (Option<i64>, Option<u16>) {
     use sculk_client::{
         connect::Error as Connect,
         read_only::Error as Read,
@@ -242,9 +243,45 @@ pub fn failure_category(error: &Failure) -> &'static str {
             _ => "authentication-state-or-configuration",
         };
     }
+    if let Some(error) = error.downcast_ref::<sculk_client::session::AuthError>() {
+        use sculk_client::session::AuthError;
+        return match error {
+            AuthError::Interrupted => "session-connection-interrupted",
+            AuthError::Expired => "session-expired",
+            AuthError::Rejected(_) => "session-rejected",
+            AuthError::Cancelled => "cancelled",
+            AuthError::Timeout => "session-timeout",
+            _ => "session-authentication-state",
+        };
+    }
+    if let Some(error) = error.downcast_ref::<sculk_client::session::RequestError>() {
+        use sculk_client::{session::RequestError, Error};
+        return match error {
+            RequestError::Expired => "session-expired",
+            RequestError::Unauthenticated | RequestError::Transport(Error::Closed) => {
+                "session-connection-interrupted"
+            }
+            RequestError::Transport(Error::Timeout) => "request-timeout",
+            RequestError::Transport(Error::Rejected(_)) => "server-rejected",
+            _ => "request-failed",
+        };
+    }
+    if let Some(error) = error.downcast_ref::<sculk_client::read_only::Error>() {
+        use sculk_client::read_only::Error;
+        return match error {
+            Error::Rejected(_) => "room-query-rejected",
+            Error::InvalidResponse => "room-response-invalid",
+            Error::Cancelled => "cancelled",
+            Error::Session(sculk_client::session::RequestError::Transport(
+                sculk_client::Error::Closed,
+            )) => "session-connection-interrupted",
+            _ => "room-query-failed",
+        };
+    }
     if let Some(error) = error.downcast_ref::<sculk_client::connect::Error>() {
         use sculk_client::connect::Error::*;
         return match error {
+            AssignedRoute(_, reason) => reason.category(),
             DialIo(_, io::ErrorKind::PermissionDenied) => "dial-permission-denied",
             DialIo(_, io::ErrorKind::ConnectionRefused) => "dial-connection-refused",
             DialIo(_, io::ErrorKind::ConnectionReset) => "dial-connection-reset",

@@ -11,6 +11,7 @@ sculk-client = { workspace = true, features = ["synchronization"] }
 tokio.workspace = true
 thiserror.workspace = true
 time = "0.3"
+serde = { version = "1", features = ["derive"] }
 
 [features]
 default = []

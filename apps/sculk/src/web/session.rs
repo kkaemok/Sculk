@@ -21,7 +21,7 @@ use std::{
     pin::Pin,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
     },
     time::{Duration, Instant},
 };
@@ -31,6 +31,7 @@ use zeroize::Zeroizing;
 pub const PROFILE: &str = "auth.json";
 const WRITE_LEDGER: &str = "web-test-write.json";
 const AUTH_DELAY: Duration = Duration::from_secs(30);
+const PROBE_HEARTBEAT: Duration = Duration::from_secs(20);
 
 #[derive(Default)]
 pub struct Coordinator {
@@ -39,6 +40,7 @@ pub struct Coordinator {
 
 pub enum Request {
     Rooms,
+    Select(RoomId),
     Members,
     Receive,
     Send(Zeroizing<String>),
@@ -59,6 +61,9 @@ struct Details {
     phase: &'static str,
     action: &'static str,
     outcome: &'static str,
+    server_status: Option<i64>,
+    http_status: Option<u16>,
+    denied_port: Option<u16>,
     busy: bool,
     registration: Option<oneshot::Sender<bool>>,
     challenge: Option<Zeroizing<String>>,
@@ -75,6 +80,9 @@ impl Default for Details {
             phase: "awaiting-authorization",
             action: "none",
             outcome: "not-run",
+            server_status: None,
+            http_status: None,
+            denied_port: None,
             busy: false,
             registration: None,
             challenge: None,
@@ -89,13 +97,16 @@ impl Default for Details {
 
 pub struct Job {
     pub owner: u64,
-    pub room: RoomId,
+    room: OnceLock<RoomId>,
     started: Instant,
     pub profile_stamp: [u8; 32],
+    account_profile_stamp: OnceLock<[u8; 32]>,
+    selected_profile_stamp: OnceLock<[u8; 32]>,
     pub attested: AtomicBool,
     active: AtomicBool,
     pub done: AtomicBool,
     stop: watch::Sender<bool>,
+    runtime_stop: watch::Sender<bool>,
     reload: watch::Sender<u64>,
     requests: mpsc::Sender<Request>,
     details: Mutex<Details>,
@@ -107,7 +118,7 @@ pub struct Job {
 
 pub struct Start {
     pub owner: u64,
-    pub room: RoomId,
+    pub room: Option<RoomId>,
     pub prepared: Prepared,
     pub approval: Approved,
     pub profile_stamp: [u8; 32],
@@ -150,18 +161,24 @@ impl Coordinator {
         }
         let (stop, cancel) = watch::channel(false);
         let (reload, _) = watch::channel(0);
+        let (runtime_stop, _) = watch::channel(false);
         let (requests, receiver) = mpsc::channel(1);
         let monitor = Monitor::new(128).map_err(|_| ApiError::internal())?;
         prepared.monitor(monitor.clone());
         let job = Arc::new(Job {
             owner,
-            room,
+            room: room.map_or_else(OnceLock::new, OnceLock::from),
             started: Instant::now(),
             profile_stamp,
-            attested: AtomicBool::new(prepared.require_validated_profile().is_ok()),
+            account_profile_stamp: OnceLock::new(),
+            selected_profile_stamp: OnceLock::new(),
+            attested: AtomicBool::new(
+                room.is_some() && prepared.require_validated_profile().is_ok(),
+            ),
             active: AtomicBool::new(false),
             done: AtomicBool::new(false),
             stop,
+            runtime_stop,
             reload,
             requests,
             details: Mutex::new(Details::default()),
@@ -197,6 +214,18 @@ impl Drop for Completion {
 }
 
 impl Job {
+    pub(super) fn room(&self) -> Option<RoomId> {
+        self.room.get().copied()
+    }
+
+    fn current_profile_stamp(&self) -> [u8; 32] {
+        self.selected_profile_stamp
+            .get()
+            .or_else(|| self.account_profile_stamp.get())
+            .copied()
+            .unwrap_or(self.profile_stamp)
+    }
+
     pub fn cancel(&self) {
         self.stop.send_replace(true);
         self.clear_challenge();
@@ -215,9 +244,7 @@ impl Job {
     async fn watch_owner(&self, admin: &Admin) {
         loop {
             tokio::time::sleep(Duration::from_secs(1)).await;
-            if !self.active.load(Ordering::Acquire)
-                && (self.started.elapsed() >= Duration::from_secs(600) || !admin.active(self.owner))
-            {
+            if !self.active.load(Ordering::Acquire) && !admin.active(self.owner) {
                 return;
             }
         }
@@ -231,6 +258,15 @@ impl Job {
 
     pub fn running(&self) -> bool {
         self.active.load(Ordering::Acquire) && !self.done.load(Ordering::Acquire)
+    }
+
+    pub fn stop_runtime(&self, epoch: u64) -> std::result::Result<(), ApiError> {
+        self.check_owner(epoch)?;
+        if !self.running() {
+            return Err(ApiError::conflict("runtime-is-not-active"));
+        }
+        self.runtime_stop.send_replace(true);
+        Ok(())
     }
 
     pub fn reload(&self) -> std::result::Result<(), ApiError> {
@@ -264,7 +300,24 @@ impl Job {
     pub fn enqueue(&self, epoch: u64, request: Request) -> std::result::Result<(), ApiError> {
         self.check_owner(epoch)?;
         let mut details = self.details.lock().map_err(|_| ApiError::internal())?;
-        if details.phase != "ready" || details.busy {
+        let allowed = match &request {
+            Request::Rooms => matches!(details.phase, "ready" | "awaiting-room-selection"),
+            Request::Select(room) => {
+                details.phase == "awaiting-room-selection"
+                    && self.room().is_none()
+                    && details
+                        .rooms
+                        .as_ref()
+                        .and_then(|listing| listing["rooms"].as_array())
+                        .is_some_and(|rooms| {
+                            rooms.iter().any(|item| {
+                                item["id"].as_str() == Some(room.get().to_string().as_str())
+                            })
+                        })
+            }
+            _ => details.phase == "ready" && self.room().is_some(),
+        };
+        if !allowed || details.busy {
             return Err(ApiError::conflict("selected-room-probe-is-not-idle"));
         }
         if let Request::Activate { rooms, trigger, .. } = &request {
@@ -274,9 +327,9 @@ impl Job {
                     .iter()
                     .enumerate()
                     .any(|(index, id)| rooms[..index].contains(id))
-                || (trigger.is_some() && rooms.as_slice() != [self.room])
+                || (trigger.is_some() && self.room().is_none_or(|room| rooms.as_slice() != [room]))
                 || rooms.iter().any(|id| {
-                    *id != self.room
+                    Some(*id) != self.room()
                         && !details
                             .rooms
                             .as_ref()
@@ -330,7 +383,10 @@ impl Job {
             return Err(ApiError::conflict("test-send-unavailable"));
         }
         let token = Zeroizing::new(super::security::token().map_err(|_| ApiError::internal())?);
-        let preview = json!({"room": self.room.get().to_string(),"text":&*text,"ticket":&*token});
+        let room = self
+            .room()
+            .ok_or_else(|| ApiError::conflict("select-a-room-first"))?;
+        let preview = json!({"room": room.get().to_string(),"text":&*text,"ticket":&*token});
         details.review = Some(Review {
             token,
             text,
@@ -365,7 +421,8 @@ impl Job {
     pub fn can_attest(&self, epoch: u64, hash: [u8; 32]) -> bool {
         let milestones = self.progress.milestones();
         self.check_owner(epoch).is_ok()
-            && hash == self.profile_stamp
+            && self.room().is_some()
+            && hash == self.current_profile_stamp()
             && milestones.https_authentication
             && milestones.loginlist
             && milestones.selected_room
@@ -384,6 +441,8 @@ impl Job {
         json!({
             "phase": details.phase, "stage": stage, "milestones": self.progress.milestones(),
             "action": details.action, "outcome": details.outcome, "busy": details.busy,
+            "server_status": details.server_status, "http_status": details.http_status,
+            "denied_port": details.denied_port,
             "owner": epoch == self.owner, "registration": epoch == self.owner && details.registration.is_some(),
             "challenge_available": epoch == self.owner && details.challenge.is_some(),
             "running": self.active.load(Ordering::Acquire) && !self.done.load(Ordering::Acquire),
@@ -398,12 +457,13 @@ impl Job {
         Ok(json!({
             "challenge":details.challenge.as_deref().map(String::as_str),
             "selected":details.selected, "rooms": details.rooms, "snapshot": details.snapshot,
-            "room_id": self.room.get().to_string(),
+            "room_id": self.room().map(|room| room.get().to_string()),
             "runtime_rooms": self.room_control.lock().map_err(|_| ApiError::internal())?.as_ref().map(multi::Rooms::status),
         }))
     }
 
     pub fn diagnostics(&self, filter: Option<&str>) -> Value {
+        let details = self.details.lock().unwrap_or_else(|err| err.into_inner());
         let (stats, recent) = self.monitor.snapshot();
         let entries: Vec<_> = recent.into_iter().filter(|entry| filter.is_none_or(|filter| entry.command == filter))
             .map(|entry| json!({
@@ -417,10 +477,11 @@ impl Job {
                 "bytes":entry.packet_bytes, "elapsed_ms":entry.elapsed.map(|d|d.as_millis()),
                 "pending":entry.pending,"queued":entry.queued,
             })).collect();
-        let status = self.status(self.owner);
         json!({
             "stage": self.progress.stage.get(), "milestones": self.progress.milestones(),
-            "phase": status["phase"], "outcome": status["outcome"],
+            "phase": details.phase, "outcome": details.outcome,
+            "server_status": details.server_status, "http_status": details.http_status,
+            "denied_port": details.denied_port,
             "requests": stats.requests, "acknowledgments": stats.acknowledgments, "rejections":stats.rejections,
             "events":stats.events, "generations":stats.generations, "pending_peak":stats.pending_peak,
             "queued_peak":stats.queued_peak, "dropped":stats.dropped,"overwritten":stats.overwritten,
@@ -461,6 +522,14 @@ impl Job {
             _ => "disconnected",
         };
         if let Err(error) = &result {
+            (details.server_status, details.http_status) = sculk_auth_client::status_codes(error);
+            if let Some(sculk_client::connect::Error::AssignedRoute(
+                _,
+                sculk_client::dial::AssignedRouteError::Port(port),
+            )) = error.downcast_ref::<sculk_client::connect::Error>()
+            {
+                details.denied_port = Some(*port);
+            }
             details.outcome = if let Some(runtime) = error.downcast_ref::<RuntimeError>() {
                 match runtime {
                     RuntimeError::UnknownDelivery => "delivery-unknown",
@@ -472,14 +541,16 @@ impl Job {
             } else if let Some(setup) = error.downcast_ref::<SetupError>() {
                 setup.code()
             } else {
-                match error.to_string().as_str() {
-                    "invalid-host-configuration" => "invalid-host-configuration",
-                    "owner-profile-attestation-required" => "profile-attestation-required",
-                    "operator-write-policy-denied" => "operator-write-policy-denied",
-                    "runtime setup worker failed" => "runtime-setup-worker-failed",
-                    _ => sculk_auth_client::failure_category(error),
-                }
+                sculk_auth_client::failure_category(error)
             };
+            eprintln!(
+                "protocol-failure stage={} outcome={} denied-port={:?} server-status={:?} http-status={:?}",
+                self.progress.stage.get().label(),
+                details.outcome,
+                details.denied_port,
+                details.server_status,
+                details.http_status
+            );
         }
     }
 
@@ -499,9 +570,70 @@ impl Job {
             .authorize_with(approval, false, &self.progress, cancel.clone(), self)
             .await?;
         self.phase("connecting");
-        let session = authorized.connect(&self.progress, cancel.clone()).await?;
+        let mut session = authorized.connect(&self.progress, cancel.clone()).await?;
+        if let Err(error) = self.pin_verified_account(&state, authorized.user_id(), &cancel) {
+            let _ =
+                tokio::time::timeout(Duration::from_secs(6), session.disconnect_checked()).await;
+            return Err(error);
+        }
         self.probe(state, authorized, session, receiver, cancel)
             .await
+    }
+
+    fn pin_verified_account(
+        &self,
+        state: &State,
+        user_id: u64,
+        cancel: &watch::Receiver<bool>,
+    ) -> Result<()> {
+        if *cancel.borrow() || !state.admin.active(self.owner) {
+            return Err("account selection cancelled".into());
+        }
+        if !(1..=i64::MAX as u64).contains(&user_id) {
+            return Err("invalid verified account identity".into());
+        }
+        let bytes = state.files.private.read(PROFILE, 16_384)?;
+        if stamp(&bytes) != self.profile_stamp {
+            return Err("profile changed externally".into());
+        }
+        let mut profile: Value = serde_json::from_slice(&bytes)?;
+        match profile["expected_user_id"].as_u64() {
+            Some(id) if id == user_id => return Ok(()),
+            Some(0) if profile["test_room_id"].is_null() => {}
+            _ => return Err("verified account does not match the configured identity".into()),
+        }
+        profile["expected_user_id"] = json!(user_id);
+        profile["profile_validated"] = Value::Bool(false);
+        profile["validated_protocol_profile"] = Value::Null;
+        let replacement = serde_json::to_vec_pretty(&profile)?;
+        state.files.private.atomic(PROFILE, &replacement, true)?;
+        self.account_profile_stamp
+            .set(stamp(&replacement))
+            .map_err(|_| "account identity already pinned")?;
+        Ok(())
+    }
+
+    async fn probe_keepalive(session: &Session) {
+        let mut tick = tokio::time::interval(PROBE_HEARTBEAT);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            let packet = sculk_protocol::Packet::from_document(
+                0,
+                sculk_protocol::Command::new("PING").expect("constant command"),
+                &bson::doc! {},
+            )
+            .expect("constant packet");
+            if let Err(error) = session.request(packet).await {
+                let error: sculk_auth_client::Failure = Box::new(error);
+                eprintln!(
+                    "probe-heartbeat outcome={}",
+                    sculk_auth_client::failure_category(&error)
+                );
+                // The probe observes terminal session state independently. Do
+                // not abandon an in-flight WRITE just because PING timed out.
+            }
+        }
     }
 
     async fn probe(
@@ -512,143 +644,163 @@ impl Job {
         mut requests: mpsc::Receiver<Request>,
         mut cancel: watch::Receiver<bool>,
     ) -> Result<()> {
-        let mut session_state = session.subscribe();
-        let outcome = async {
-            self.progress.stage.set(Stage::RoomSelection);
-            let details = tokio::select! {biased;
-                _ = crate::live::wait_cancel(&mut cancel) => return Ok(None),
-                details = session.room_details(self.room) => details?,
-            };
-            self.progress.completed(Stage::RoomSelection);
-            {
-                let mut shared = self.details.lock().map_err(|_| "room status unavailable")?;
-                shared.selected = Some(json!({
-                    "id":details.info.id.get().to_string(),
-                    "name":details.name,
-                    "type":details.kind.map(|kind|match kind {RoomKind::Named(name)=>Value::from(name),RoomKind::Numeric(code)=>Value::from(code)}),
-                    "member_count":details.info.active_members,
-                    "role":Value::Null,
-                }));
-            }
-            self.phase("ready");
-            loop {
-                let request = tokio::select! { biased;
-                    _ = crate::live::wait_cancel(&mut cancel) => return Ok(None),
-                    change = session_state.changed() => {
-                        if change.is_err() {
-                            return Ok(None);
-                        }
-                        match &*session_state.borrow() {
-                            SessionState::Authenticated => continue,
-                            SessionState::Closed => return Ok(None),
-                            SessionState::Failed(sculk_client::session::AuthError::Expired) => {
-                                return Err(RuntimeError::Intervention.into());
+        loop {
+            let mut session_state = session.subscribe();
+            let outcome = tokio::select! {
+                result = async {
+                if let Some(room) = self.room() {
+                    let details = self.verify_room(&session, room, cancel.clone()).await?;
+                    self.progress.completed(Stage::RoomSelection);
+                    self.details.lock().map_err(|_| "room status unavailable")?.selected = Some(details);
+                    self.phase("ready");
+                } else {
+                    self.phase("listing-rooms");
+                    self.list_rooms(&session, cancel.clone()).await;
+                    self.phase("awaiting-room-selection");
+                }
+                loop {
+                    let request = tokio::select! { biased;
+                        _ = crate::live::wait_cancel(&mut cancel) => return Ok(None),
+                        change = session_state.changed() => {
+                            if change.is_err() {
+                                return Err(sculk_client::session::AuthError::Interrupted.into());
                             }
-                            SessionState::Failed(error) => return Err(error.clone().into()),
-                            _ => return Err("selected-room session lost authentication".into()),
+                            match &*session_state.borrow() {
+                                SessionState::Authenticated => continue,
+                                SessionState::Closed => return Err(sculk_client::session::AuthError::Interrupted.into()),
+                                SessionState::Failed(sculk_client::session::AuthError::Expired) => {
+                                    return Err(RuntimeError::Intervention.into());
+                                }
+                                SessionState::Failed(error) => return Err(error.clone().into()),
+                                _ => return Err(sculk_client::session::AuthError::State.into()),
+                            }
+                        },
+                        request = requests.recv() => match request { Some(value) => value, None => return Ok(None) },
+                    };
+                    if !state.admin.active(self.owner) { return Ok(None); }
+                    match request {
+                        Request::Rooms => self.list_rooms(&session, cancel.clone()).await,
+                        Request::Select(room) => {
+                            let result = self.select_room(&state, &session, room, cancel.clone()).await;
+                            self.complete_action("room-selection", if result.is_ok() { "passed" } else { "read-failed" });
+                            if result.is_ok() {
+                                self.phase("ready");
+                            } else if self.room().is_some() {
+                                return Err("room selection could not be completed safely".into());
+                            }
                         }
-                    },
-                    request = requests.recv() => match request { Some(value) => value, None => return Ok(None) },
-                };
-                if !state.admin.active(self.owner) { return Ok(None); }
-                match request {
-                    Request::Rooms => {
-                        self.progress.stage.set(Stage::RoomPage);
-                        let listing = tokio::time::timeout(Duration::from_secs(25), session.list_rooms(4, 128, cancel.clone())).await;
-                        let status = match listing {
-                            Ok(Ok(listing)) => {
-                                let rooms: Vec<_> = listing.rooms.into_iter().map(|room| json!({
-                                    "id":room.id.get().to_string(), "type":room.kind, "member_count":room.active_members,
-                                })).collect();
-                                if let Ok(mut details) = self.details.lock() {
-                                    details.rooms = Some(json!({
-                                        "rooms":rooms,"complete":listing.status.is_ok(),
-                                        "limit":listing.status.err().map(|limit| format!("{limit:?}")),
-                                    }));
+                        Request::Members => {
+                            let results = tokio::time::timeout(Duration::from_secs(25), session.room_member_snapshot(self.room().ok_or("selected room required")?, cancel.clone())).await;
+                            let status = match results {
+                                Ok(Ok(snapshot)) => {
+                                    let (complete, count, expected, reason) = match snapshot {
+                                        MemberSnapshot::Complete(members) => (true, members.members.len(), None, None),
+                                        MemberSnapshot::Partial {members, expected_count, reason} => (false,members.members.len(),expected_count,Some(format!("{reason:?}"))),
+                                    };
+                                    if let Ok(mut details) = self.details.lock() {
+                                        details.snapshot = Some(json!({"complete":complete,"observed":count,"expected":expected,"reason":reason}));
+                                    }
+                                    "passed"
+                                },
+                                _ => "read-failed",
+                            };
+                            self.complete_action("member-snapshot",status);
+                        }
+                        Request::Receive => {
+                            let received = sculk_auth_client::validation::receive_one(
+                                &session, self.room().ok_or("selected room required")?, Duration::from_secs(35), cancel.clone(), &self.progress,
+                            ).await;
+                            let outcome = match received {
+                                Ok(()) => "passed",
+                                Err(error) => {
+                                    let error: sculk_auth_client::Failure = Box::new(error);
+                                    sculk_auth_client::failure_category(&error)
                                 }
-                                "passed"
-                            },
-                            _ => "read-failed",
-                        };
-                        self.complete_action("room-list",status);
-                    }
-                    Request::Members => {
-                        let results = tokio::time::timeout(Duration::from_secs(25), session.room_member_snapshot(self.room, cancel.clone())).await;
-                        let status = match results {
-                            Ok(Ok(snapshot)) => {
-                                let (complete, count, expected, reason) = match snapshot {
-                                    MemberSnapshot::Complete(members) => (true, members.members.len(), None, None),
-                                    MemberSnapshot::Partial {members, expected_count, reason} => (false,members.members.len(),expected_count,Some(format!("{reason:?}"))),
-                                };
-                                if let Ok(mut details) = self.details.lock() {
-                                    details.snapshot = Some(json!({"complete":complete,"observed":count,"expected":expected,"reason":reason}));
-                                }
-                                "passed"
-                            },
-                            _ => "read-failed",
-                        };
-                        self.complete_action("member-snapshot",status);
-                    }
-                    Request::Receive => {
-                        let received = sculk_auth_client::validation::receive_one(
-                            &session, self.room, Duration::from_secs(35), cancel.clone(), &self.progress,
-                        ).await;
-                        self.complete_action("receive", match received {
-                            Ok(()) => "passed",
-                            Err(sculk_auth_client::validation::Error::Timeout) => "timed-out",
-                            Err(_) => "receive-failed",
-                        });
-                    }
-                    Request::Send(text) => {
-                        let result = self.send_once(&state.files, &session, &text, cancel.clone()).await;
-                        self.complete_action("send", result);
-                    }
-                    Request::Activate {writes, trigger, rooms} => {
-                        return Ok(Some((writes, trigger, rooms)));
+                            };
+                            println!("controlled-receive outcome={outcome}");
+                            self.complete_action("receive", outcome);
+                        }
+                        Request::Send(text) => {
+                            let result = self.send_once(&state.files, &session, &text, cancel.clone()).await;
+                            if let Ok(mut details) = self.details.lock() {
+                                details.test_write_used = false;
+                            }
+                            self.complete_action("send", result);
+                        }
+                        Request::Activate {writes, trigger, rooms} => {
+                            return Ok(Some((writes, trigger, rooms)));
+                        }
                     }
                 }
-            }
-        }.await;
-        let (writes, trigger, rooms) = match outcome {
-            Ok(Some(action)) => action,
-            other => {
-                let closed =
-                    tokio::time::timeout(Duration::from_secs(6), session.disconnect_checked())
-                        .await;
-                if matches!(closed, Ok(Ok(()))) {
-                    self.progress.completed(Stage::Shutdown);
+                } => result,
+                _ = Self::probe_keepalive(&session) => unreachable!("heartbeat loop does not return"),
+            };
+            let (writes, trigger, rooms) = match outcome {
+                Ok(Some(action)) => action,
+                other => {
+                    let closed =
+                        tokio::time::timeout(Duration::from_secs(6), session.disconnect_checked())
+                            .await;
+                    if matches!(closed, Ok(Ok(()))) {
+                        self.progress.completed(Stage::Shutdown);
+                    }
+                    return other.map(|_| ());
                 }
-                return other.map(|_| ());
-            }
-        };
+            };
 
-        let single = trigger.is_some();
-        if !single {
-            let control = multi::Rooms::new(rooms.clone())?;
-            let setup_state = state.clone();
-            let setups = tokio::task::spawn_blocking(move || -> Result<_> {
-                let config = setup_state
-                    .runtime_config()
-                    .map_err(|_| "invalid-host-configuration")?;
-                if writes && (!config.live.enable_write || pending_test(&setup_state.files)?) {
+            let state_for_setup = state.clone();
+            let single = trigger.is_some();
+            let control = if single {
+                None
+            } else {
+                Some(multi::Rooms::new(rooms.clone())?)
+            };
+            let room = self.room().ok_or("selected room required")?;
+            let setup = tokio::task::spawn_blocking(move || {
+                let config = state_for_setup.runtime_config()?;
+                if writes && (!config.live.enable_write || pending_test(&state_for_setup.files)?) {
                     return Err("operator-write-policy-denied".into());
                 }
                 let host = Host {
                     config: config.clone(),
-                    directory: &setup_state.root,
+                    directory: &state_for_setup.root,
                 };
-                let setups = multi::prepare(&host, &rooms, writes, &setup_state.files.scripts)?;
+                let progress = Progress::default();
+                let setups = if single {
+                    vec![RunSetup::prepare(
+                        &host,
+                        room,
+                        RunPolicy {
+                            writes,
+                            durable: true,
+                            allow_multiple: !single,
+                        },
+                        &progress,
+                        |counters| {
+                            super::installed_snapshot(
+                                &host,
+                                &state_for_setup.files.scripts,
+                                counters,
+                            )
+                        },
+                    )?]
+                } else {
+                    multi::prepare(&host, &rooms, writes, &state_for_setup.files.scripts)?
+                };
                 Ok((setups, config))
             })
-            .await
-            .map_err(|_| "runtime setup worker failed")?;
-            let (setups, config) = match setups {
-                Ok(value) => value,
-                Err(error) => {
-                    let _ =
-                        tokio::time::timeout(Duration::from_secs(6), session.disconnect_checked())
-                            .await;
-                    return Err(error);
+            .await;
+            let (mut setups, config) = match setup {
+                Ok(Ok(setup)) => setup,
+                Ok(Err(error)) => {
+                    let reason = super::runtime_failure(&error);
+                    eprintln!("bot-start-failed outcome={reason}");
+                    self.complete_action("bot-start", reason);
+                    continue;
+                }
+                Err(_) => {
+                    self.complete_action("bot-start", "runtime-setup-worker-failed");
+                    continue;
                 }
             };
             if *cancel.borrow() || !state.admin.active(self.owner) {
@@ -656,111 +808,183 @@ impl Job {
                     .await;
                 return Ok(());
             }
+            self.runtime_stop.send_replace(false);
+            let run_cancel = self.runtime_stop.subscribe();
             *self
                 .room_control
                 .lock()
-                .map_err(|_| "room control unavailable")? = Some(control.clone());
+                .map_err(|_| "room control unavailable")? = control.clone();
             self.active.store(true, Ordering::Release);
-            self.phase("running");
-            return multi::run(
-                setups,
-                authorized,
-                session,
-                RunControl {
-                    progress: &self.progress,
-                    cancel,
-                    trigger: None,
-                    reload: Some(Reload {
-                        signal: None,
-                        requests: Some(self.reload.subscribe()),
-                        scripts: Some(state.files.scripts.clone()),
-                        config,
-                        directory: state.root.clone(),
-                    }),
-                    observe: Some(self.runtime.clone()),
-                },
-                control,
-            )
-            .await;
-        }
-        let state_for_setup = state.clone();
-        let vetted = self.attested.load(Ordering::Acquire);
-        let room = self.room;
-        let setup = tokio::task::spawn_blocking(move || {
-            let config = state_for_setup
-                .runtime_config()
-                .map_err(|_| "invalid-host-configuration")?;
-            if !vetted && !single {
-                return Err("owner-profile-attestation-required".into());
-            }
-            if writes && (!config.live.enable_write || pending_test(&state_for_setup.files)?) {
-                return Err("operator-write-policy-denied".into());
-            }
-            let host = Host {
-                config: config.clone(),
-                directory: &state_for_setup.root,
+            self.phase(if trigger.is_some() {
+                "controlled-command"
+            } else {
+                "running"
+            });
+            let reload = if trigger.is_none() {
+                Some(Reload {
+                    signal: None,
+                    requests: Some(self.reload.subscribe()),
+                    scripts: Some(state.files.scripts.clone()),
+                    config,
+                    directory: state.root.clone(),
+                })
+            } else {
+                None
             };
-            let progress = Progress::default();
-            let setup = RunSetup::prepare(
-                &host,
-                room,
-                RunPolicy {
-                    writes,
-                    durable: true,
-                    allow_multiple: !single,
-                },
-                &progress,
-                |counters| {
-                    super::installed_snapshot(&host, &state_for_setup.files.scripts, counters)
-                },
-            )?;
-            Ok((setup, config))
-        })
-        .await
-        .map_err(|_| "runtime setup worker failed")?;
-        let (setup, config) = match setup {
-            Ok(setup) => setup,
-            Err(error) => {
-                let _ = tokio::time::timeout(Duration::from_secs(6), session.disconnect_checked())
-                    .await;
-                return Err(error);
+            let result = {
+                let run = async {
+                    let run_control = RunControl {
+                        progress: &self.progress,
+                        cancel: run_cancel,
+                        trigger: trigger.as_deref().map(String::as_str),
+                        reload,
+                        observe: Some(self.runtime.clone()),
+                        best_effort_live: true,
+                    };
+                    if let Some(control) = control {
+                        multi::run(setups, &authorized, session, run_control, control).await
+                    } else {
+                        setups
+                            .pop()
+                            .ok_or("missing room setup")?
+                            .run(&authorized, Some(session), run_control)
+                            .await
+                    }
+                };
+                tokio::pin!(run);
+                tokio::select! {
+                    result = &mut run => result,
+                    _ = crate::live::wait_cancel(&mut cancel) => {
+                        self.runtime_stop.send_replace(true);
+                        run.await
+                    }
+                }
+            };
+            self.active.store(false, Ordering::Release);
+            *self
+                .room_control
+                .lock()
+                .map_err(|_| "room control unavailable")? = None;
+            if *cancel.borrow() || !state.admin.active(self.owner) {
+                return result;
             }
-        };
-        if *cancel.borrow() || !state.admin.active(self.owner) {
-            let _ =
-                tokio::time::timeout(Duration::from_secs(6), session.disconnect_checked()).await;
-            return Ok(());
+            let reason = match &result {
+                Ok(()) => "stopped",
+                Err(error) => super::runtime_failure(error),
+            };
+            eprintln!("bot-stopped outcome={reason}");
+            if result.as_ref().err().is_some_and(|error| {
+                matches!(
+                    error.downcast_ref::<RuntimeError>(),
+                    Some(RuntimeError::Intervention)
+                )
+            }) {
+                return result;
+            }
+            // The runner owns and closes its TCP session. Keep the verified
+            // in-memory authorization and reconnect without a password login.
+            self.phase("connecting");
+            self.complete_action("bot-stop", reason);
+            session = authorized.connect(&self.progress, cancel.clone()).await?;
         }
-        self.active.store(true, Ordering::Release);
-        self.phase(if trigger.is_some() {
-            "controlled-command"
-        } else {
-            "running"
-        });
-        let reload = if trigger.is_none() {
-            Some(Reload {
-                signal: None,
-                requests: Some(self.reload.subscribe()),
-                scripts: Some(state.files.scripts.clone()),
-                config,
-                directory: state.root.clone(),
-            })
-        } else {
-            None
+    }
+
+    async fn verify_room(
+        &self,
+        session: &Session,
+        room: RoomId,
+        mut cancel: watch::Receiver<bool>,
+    ) -> Result<Value> {
+        self.progress.stage.set(Stage::RoomSelection);
+        let details = tokio::select! {
+            biased;
+            _ = crate::live::wait_cancel(&mut cancel) => return Err("room verification cancelled".into()),
+            details = session.room_details(room) => details?,
         };
-        setup
-            .run(
-                authorized,
-                Some(session),
-                RunControl {
-                    progress: &self.progress,
-                    cancel,
-                    trigger: trigger.as_deref().map(String::as_str),
-                    reload,
-                    observe: Some(self.runtime.clone()),
-                },
-            )
-            .await
+        Ok(json!({
+            "id":details.info.id.get().to_string(),
+            "name":details.name,
+            "type":details.kind.map(|kind|match kind {RoomKind::Named(name)=>Value::from(name),RoomKind::Numeric(code)=>Value::from(code)}),
+            "member_count":details.info.active_members,
+            "role":Value::Null,
+        }))
+    }
+
+    async fn list_rooms(&self, session: &Session, cancel: watch::Receiver<bool>) {
+        self.progress.stage.set(Stage::RoomPage);
+        let listing = tokio::time::timeout(
+            Duration::from_secs(25),
+            session.list_rooms(4, 128, cancel.clone()),
+        )
+        .await;
+        let status = match listing {
+            Ok(Ok(listing)) => {
+                let mut rooms: Vec<_> = listing.rooms.iter().map(|room| json!({
+                    "id":room.id.get().to_string(), "type":room.kind, "member_count":room.active_members,
+                })).collect();
+                // CHATINFO names are optional. Bound enrichment independently of pagination.
+                let _ = tokio::time::timeout(Duration::from_secs(12), async {
+                    for (summary, value) in listing.rooms.iter().zip(&mut rooms).take(32) {
+                        if *cancel.borrow() {
+                            break;
+                        }
+                        if let Ok(details) = session.room_details(summary.id).await {
+                            value["name"] = json!(details.name);
+                        }
+                    }
+                })
+                .await;
+                if let Ok(mut details) = self.details.lock() {
+                    details.rooms = Some(json!({
+                        "rooms":rooms,"complete":listing.status.is_ok(),
+                        "limit":listing.status.err().map(|limit| format!("{limit:?}")),
+                    }));
+                }
+                "passed"
+            }
+            _ => "read-failed",
+        };
+        self.complete_action("room-list", status);
+    }
+
+    async fn select_room(
+        &self,
+        state: &State,
+        session: &Session,
+        room: RoomId,
+        cancel: watch::Receiver<bool>,
+    ) -> Result<()> {
+        if self.room().is_some() {
+            return Err("room is already selected".into());
+        }
+        let details = self.verify_room(session, room, cancel.clone()).await?;
+        if *cancel.borrow() || !state.admin.active(self.owner) {
+            return Err("room selection cancelled".into());
+        }
+        let bytes = state.files.private.read(PROFILE, 16_384)?;
+        if stamp(&bytes) != self.current_profile_stamp() {
+            return Err("profile changed externally".into());
+        }
+        let mut profile: Value = serde_json::from_slice(&bytes)?;
+        if !profile["test_room_id"].is_null() {
+            return Err("profile already contains a room".into());
+        }
+        profile["test_room_id"] = json!(room.get());
+        profile["profile_validated"] = Value::Bool(false);
+        profile["validated_protocol_profile"] = Value::Null;
+        let replacement = serde_json::to_vec_pretty(&profile)?;
+        state.files.private.atomic(PROFILE, &replacement, true)?;
+        self.selected_profile_stamp
+            .set(stamp(&replacement))
+            .map_err(|_| "selection stamp already set")?;
+        self.room.set(room).map_err(|_| "room already selected")?;
+        self.attested.store(false, Ordering::Release);
+        self.details
+            .lock()
+            .map_err(|_| "room status unavailable")?
+            .selected = Some(details);
+        self.progress.completed(Stage::RoomSelection);
+        Ok(())
     }
 
     async fn send_once(
@@ -770,6 +994,9 @@ impl Job {
         text: &str,
         cancel: watch::Receiver<bool>,
     ) -> &'static str {
+        let Some(room) = self.room() else {
+            return "not-submitted";
+        };
         if *cancel.borrow() {
             return "cancelled-before-submission";
         }
@@ -778,11 +1005,11 @@ impl Job {
             Ok(true) => return "unresolved-prior-write",
             Err(_) => return "write-ledger-unavailable",
         }
-        if record_test(files, self.room, "pending").is_err() {
+        if record_test(files, room, "pending").is_err() {
             return "write-ledger-unavailable";
         }
         self.progress.stage.set(Stage::MessageSend);
-        let outcome = match session.send_text(self.room, text, cancel).await {
+        let outcome = match session.send_text(room, text, cancel).await {
             Ok(_) => {
                 self.progress.completed(Stage::MessageSend);
                 "acknowledged"
@@ -796,7 +1023,7 @@ impl Job {
                 return "delivery-unknown"
             }
         };
-        if record_test(files, self.room, outcome).is_err() {
+        if record_test(files, room, outcome).is_err() {
             return if outcome == "acknowledged" {
                 "acknowledged-ledger-unconfirmed"
             } else {

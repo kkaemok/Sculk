@@ -20,6 +20,8 @@ impl Storage {
 #[cfg(unix)]
 mod unix {
     use super::*;
+    #[cfg(feature = "live-validation")]
+    use rusqlite::OptionalExtension;
     use rusqlite::{params, Connection, OpenFlags};
     use sculk_script::StoredState;
     use std::{
@@ -32,6 +34,11 @@ mod unix {
         "CREATE TABLE counters (name TEXT PRIMARY KEY NOT NULL, value INTEGER NOT NULL) STRICT";
     const VARIABLES_SCHEMA: &str =
         "CREATE TABLE variables (name TEXT PRIMARY KEY NOT NULL, value BLOB NOT NULL) STRICT";
+
+    const ACTIVITY_SCHEMA: &str =
+        "CREATE TABLE activity (room INTEGER PRIMARY KEY NOT NULL, value BLOB NOT NULL) STRICT";
+    #[cfg(feature = "live-validation")]
+    const ACTIVITY_LIMIT: usize = 4 * 1024 * 1024;
 
     pub struct Storage {
         connection: Connection,
@@ -97,10 +104,10 @@ mod unix {
             // A bounded page count limits both integrity checks and data growth.
             let pages =
                 connection.query_row("PRAGMA page_count", [], |row| row.get::<_, u32>(0))?;
-            if pages > 256 {
+            if pages > 4096 {
                 return Err("state database exceeds its page limit".into());
             }
-            connection.pragma_update(None, "max_page_count", 256)?;
+            connection.pragma_update(None, "max_page_count", 4096)?;
             connection.pragma_update(None, "trusted_schema", false)?;
             connection.pragma_update(None, "synchronous", "FULL")?;
             let check: String =
@@ -121,20 +128,29 @@ mod unix {
                     let tx = connection.transaction()?;
                     tx.execute(COUNTERS_SCHEMA, [])?;
                     tx.execute(VARIABLES_SCHEMA, [])?;
-                    tx.pragma_update(None, "user_version", 2)?;
+                    tx.execute(ACTIVITY_SCHEMA, [])?;
+                    tx.pragma_update(None, "user_version", 3)?;
                     tx.commit()?;
                 }
                 1 => {
-                    verify_tables(&connection, false)?;
+                    verify_tables(&connection, 1)?;
                     let tx = connection.transaction()?;
                     tx.execute(VARIABLES_SCHEMA, [])?;
-                    tx.pragma_update(None, "user_version", 2)?;
+                    tx.execute(ACTIVITY_SCHEMA, [])?;
+                    tx.pragma_update(None, "user_version", 3)?;
                     tx.commit()?;
                 }
-                2 => {}
+                2 => {
+                    verify_tables(&connection, 2)?;
+                    let tx = connection.transaction()?;
+                    tx.execute(ACTIVITY_SCHEMA, [])?;
+                    tx.pragma_update(None, "user_version", 3)?;
+                    tx.commit()?;
+                }
+                3 => {}
                 _ => return Err("unsupported state database version".into()),
             }
-            verify_tables(&connection, true)?;
+            verify_tables(&connection, 3)?;
             let counters = {
                 let mut stmt = connection
                     .prepare("SELECT name, value FROM counters ORDER BY name LIMIT 257")?;
@@ -176,6 +192,48 @@ mod unix {
             ))
         }
 
+        #[cfg(feature = "live-validation")]
+        pub fn load_activity(
+            &self,
+            room: sculk_bot::RoomId,
+            activity: &sculk_bot::Activity,
+        ) -> crate::Result<()> {
+            let bytes: Option<Vec<u8>> = self
+                .connection
+                .query_row(
+                    "SELECT value FROM activity WHERE room = ?1",
+                    [room.get()],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(bytes) = bytes {
+                if bytes.len() > ACTIVITY_LIMIT {
+                    return Err("stored activity exceeds its encoding limit".into());
+                }
+                let snapshot = serde_json::from_slice(&bytes)?;
+                activity.restore_room(room, snapshot)?;
+            }
+            Ok(())
+        }
+
+        #[cfg(feature = "live-validation")]
+        pub fn save_activity(
+            &mut self,
+            room: sculk_bot::RoomId,
+            activity: &sculk_bot::Activity,
+        ) -> crate::Result<()> {
+            let bytes = serde_json::to_vec(&activity.snapshot_room(room)?)?;
+            if bytes.len() > ACTIVITY_LIMIT {
+                return Err("activity exceeds its encoding limit".into());
+            }
+            self.connection.execute(
+                "INSERT INTO activity (room, value) VALUES (?1, ?2)
+                 ON CONFLICT(room) DO UPDATE SET value = excluded.value",
+                params![room.get(), bytes],
+            )?;
+            Ok(())
+        }
+
         pub fn save(&mut self, counters: &GlobalCounters) -> crate::Result<()> {
             let snapshot = counters.snapshot_state()?;
             if snapshot == self.prior {
@@ -209,15 +267,16 @@ mod unix {
         }
     }
 
-    fn verify_tables(connection: &Connection, typed: bool) -> crate::Result<()> {
+    fn verify_tables(connection: &Connection, version: u32) -> crate::Result<()> {
         let (expected, actual): (u32, u32) = connection.query_row(
             "SELECT COUNT(*), COUNT(CASE WHEN type = 'table' AND
-                ((name = 'counters' AND sql = ?1) OR (?3 AND name = 'variables' AND sql = ?2))
+                ((name = 'counters' AND sql = ?1) OR (?4 >= 2 AND name = 'variables' AND sql = ?2)
+                 OR (?4 >= 3 AND name = 'activity' AND sql = ?3))
                 THEN 1 END) FROM sqlite_schema WHERE sql IS NOT NULL",
-            params![COUNTERS_SCHEMA, VARIABLES_SCHEMA, typed],
+            params![COUNTERS_SCHEMA, VARIABLES_SCHEMA, ACTIVITY_SCHEMA, version],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
-        if expected != actual || expected != if typed { 2 } else { 1 } {
+        if expected != actual || expected != version {
             return Err("unexpected objects in the state database schema".into());
         }
         Ok(())

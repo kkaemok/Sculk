@@ -124,7 +124,7 @@ pub(crate) fn prepare(
 
 pub(crate) async fn run(
     setups: Vec<RunSetup>,
-    authorized: Authorized,
+    authorized: &Authorized,
     initial: Session,
     control: RunControl<'_>,
     rooms: Rooms,
@@ -155,6 +155,8 @@ pub(crate) async fn run(
         runner.directory = setup.directory;
         runner.health.handlers = setup.handlers;
         runner.health.commands = setup.commands;
+        runner.health.scripts = setup.scripts;
+        runner.best_effort_live = group.control.best_effort_live;
         group.runners.push(runner);
     }
     let mut next = Some(initial);
@@ -284,6 +286,10 @@ impl Group<'_> {
                     handlers: self.runners.first().map_or(0, |room| room.health.handlers),
                     commands: self.runners.first().map_or(0, |room| room.health.commands),
                     reload_result,
+                    scripts: self
+                        .runners
+                        .first()
+                        .map_or_else(Vec::new, |room| room.health.scripts.clone()),
                 };
             }
         }
@@ -409,7 +415,8 @@ impl Group<'_> {
                         continue;
                     };
                     let mut observed = runner.room.tracker().observe(&message)?;
-                    if observed == Observation::New
+                    if !runner.best_effort_live
+                        && observed == Observation::New
                         && (runner.room.tracker().gap() != Gap::None
                             || message.previous_id() != Some(runner.room.cursor().get()))
                     {
@@ -435,8 +442,12 @@ impl Group<'_> {
                     self.status("healthy");
                 }
                 Ok(Incoming::Malformed(_)) => {
-                    self.status("lagged");
-                    self.reconcile_all(&active).await?;
+                    if self.control.best_effort_live {
+                        self.status("malformed-message-skipped");
+                    } else {
+                        self.status("lagged");
+                        self.reconcile_all(&active).await?;
+                    }
                 }
                 Err(ReceiveError::Lagged(count)) => {
                     self.status("lagged");
@@ -445,7 +456,9 @@ impl Group<'_> {
                             runner.notify(Event::Lagged(count)).await?;
                         }
                     }
-                    self.reconcile_all(&active).await?;
+                    if !self.control.best_effort_live {
+                        self.reconcile_all(&active).await?;
+                    }
                 }
                 Ok(event) => {
                     if let Some(change) = event.membership().ok().flatten() {
@@ -488,10 +501,10 @@ impl Group<'_> {
             }
             let handlers = program.handlers().len();
             let commands = program.commands().count();
-            Ok((bots, handlers, commands))
+            Ok((bots, handlers, commands, script_names(&program)))
         })
         .await;
-        if let Ok(Ok((bots, handlers, commands))) = replacement {
+        if let Ok(Ok((bots, handlers, commands, scripts))) = replacement {
             for (runner, mut bot) in self.runners.iter_mut().zip(bots) {
                 if let Some(activity) = &runner.activity {
                     bot.activity(activity.clone());
@@ -502,6 +515,7 @@ impl Group<'_> {
                 runner.bot = bot;
                 runner.health.handlers = handlers;
                 runner.health.commands = commands;
+                runner.health.scripts = scripts.clone();
             }
             self.status("scripts-reloaded");
         } else {
@@ -536,6 +550,7 @@ mod tests {
                 trigger: None,
                 reload: None,
                 observe: None,
+                best_effort_live: false,
             },
             rooms: rooms.clone(),
             generation: 1,

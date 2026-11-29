@@ -33,6 +33,7 @@ struct Configuration {
     tcp_proxy_host: Option<String>,
     tcp_proxy_port: Option<u16>,
     allowed_endpoints: Vec<Destination>,
+    follow_assigned_endpoints: bool,
     app_version: String,
     os_version: String,
     api_level: String,
@@ -62,7 +63,7 @@ struct Destination {
 
 enum Route {
     Proxy(ConnectProxy),
-    Direct(DirectTcp),
+    Direct(DirectTcp, bool),
 }
 
 impl Route {
@@ -77,9 +78,10 @@ impl Route {
                 ConnectProxy::new(host.clone(), port, endpoints.to_vec(), timeout)
                     .map_err(|_| fail("invalid CONNECT proxy settings"))?,
             )),
-            (ConnectionMode::Direct, None, None) => {
-                Ok(Self::Direct(DirectTcp::new(endpoints.to_vec(), timeout)?))
-            }
+            (ConnectionMode::Direct, None, None) => Ok(Self::Direct(
+                DirectTcp::new(endpoints.to_vec(), timeout)?,
+                config.follow_assigned_endpoints,
+            )),
             _ => Err(fail("connection mode and proxy settings disagree")),
         }
     }
@@ -91,7 +93,21 @@ impl Route {
     ) -> io::Result<TcpStream> {
         match self {
             Self::Proxy(route) => route.dial(endpoint, cancel).await,
-            Self::Direct(route) => route.dial(endpoint, cancel).await,
+            Self::Direct(route, _) => route.dial(endpoint, cancel).await,
+        }
+    }
+
+    async fn dial_protocol(
+        &self,
+        stage: connect::Stage,
+        endpoint: Endpoint,
+        cancel: watch::Receiver<bool>,
+    ) -> io::Result<TcpStream> {
+        match self {
+            Self::Direct(route, true) if stage != connect::Stage::Booking => {
+                route.dial_assigned_tablet(stage, endpoint, cancel).await
+            }
+            _ => self.dial(endpoint, cancel).await,
         }
     }
 }
@@ -170,7 +186,9 @@ pub fn browser_profile(path: &Path) -> Result<serde_json::Value, Failure> {
     }
     fields.insert(
         "expected_user_id".into(),
-        config.expected_user_id.to_string().into(),
+        (config.expected_user_id != 0)
+            .then(|| config.expected_user_id.to_string())
+            .into(),
     );
     fields.insert(
         "test_room_id".into(),
@@ -252,6 +270,20 @@ pub struct Authorized {
 
 impl Prepared {
     pub fn load(path: &Path, progress: &Progress, require_room: bool) -> Result<Self, Failure> {
+        Self::load_inner(path, progress, require_room, false)
+    }
+
+    /// Allow an unbound identity for browser onboarding, not CLI/service runs.
+    pub fn load_web(path: &Path, progress: &Progress, require_room: bool) -> Result<Self, Failure> {
+        Self::load_inner(path, progress, require_room, true)
+    }
+
+    fn load_inner(
+        path: &Path,
+        progress: &Progress,
+        require_room: bool,
+        allow_discovery: bool,
+    ) -> Result<Self, Failure> {
         let config = Configuration::read(path)?;
         let selected = config
             .protocol_profile
@@ -260,7 +292,12 @@ impl Prepared {
             .transpose()?
             .unwrap_or_default();
         let mut issues = Vec::new();
-        if config.expected_user_id == 0
+        if (config.expected_user_id == 0
+            && (!allow_discovery
+                || require_room
+                || config.test_room_id.is_some()
+                || config.profile_validated
+                || config.validated_protocol_profile.is_some()))
             || config.expected_user_id > i64::MAX as u64
             || config.email.is_empty()
             || config.email.len() > 320
@@ -319,12 +356,20 @@ impl Prepared {
         {
             issues.push("authorized allowed_endpoints including Booking");
         }
-        if let Some(port) = selected.chat_tls_port() {
+        if config.follow_assigned_endpoints {
+            if selected != Profile::AndroidTablet
+                || !matches!(config.connection_mode, ConnectionMode::Direct)
+            {
+                issues.push("automatic assigned endpoints require Android Tablet and Direct TCP");
+            }
+        } else if let Some(port) = selected.chat_tls_port() {
             if !endpoints
                 .as_ref()
                 .is_ok_and(|routes| routes.iter().any(|route| route.port() == port))
             {
-                issues.push("authorized assigned chat endpoint on port 10009 for android-tablet");
+                issues.push(
+                    "enable automatic assigned endpoints or approve a chat endpoint on port 10009",
+                );
             }
         }
         if config
@@ -407,10 +452,10 @@ impl Prepared {
         &self,
         email: &str,
         password: Zeroizing<String>,
-        selected_room: RoomId,
+        selected_room: impl Into<Option<RoomId>>,
     ) -> Result<Approved, Failure> {
         if !self.matches_account(email)
-            || self.room != Some(selected_room)
+            || self.room != selected_room.into()
             || password.is_empty()
             || password.len() > 1024
             || password.contains(['\r', '\n', '\0'])
@@ -540,15 +585,15 @@ impl Prepared {
             DeviceIdentity::load_or_create(&self.config.device_file)?
         };
         let device_lock = lock_device(&self.config.device_file)?;
-        let mut provider = Provider::new(
-            self.profile,
-            identity,
-            self.config.expected_user_id,
-            Limits {
-                token_age: Duration::from_secs(self.config.credential_age_seconds.unwrap_or(900)),
-                ..Limits::default()
-            },
-        )?;
+        let limits = Limits {
+            token_age: Duration::from_secs(self.config.credential_age_seconds.unwrap_or(900)),
+            ..Limits::default()
+        };
+        let mut provider = if self.config.expected_user_id == 0 {
+            Provider::new_discovery(self.profile, identity, limits)?
+        } else {
+            Provider::new(self.profile, identity, self.config.expected_user_id, limits)?
+        };
         let email = Zeroizing::new(self.config.email);
         progress.stage.set(Stage::HttpsAuthentication);
         let mut credentials = match provider
@@ -654,6 +699,11 @@ fn lock_device(_: &Path) -> Result<std::fs::File, Failure> {
 }
 
 impl Authorized {
+    /// Exact identity returned by the HTTPS provider and checked by LOGINLIST.
+    pub fn user_id(&self) -> u64 {
+        self.credentials.user_id()
+    }
+
     /// Open one verified session with the same in-memory credentials and exact route.
     /// Reconnection does not call the HTTPS login or registration APIs.
     pub async fn connect(
@@ -672,8 +722,12 @@ impl Authorized {
             .connector
             .connect(token, &self.device, cancel.clone(), |stage, endpoint| {
                 progress.protocol_enter(stage);
-                println!("protocol/{}", progress.stage.get().label());
-                self.route.dial(endpoint, cancel.clone())
+                println!(
+                    "protocol/{} port={}",
+                    progress.stage.get().label(),
+                    endpoint.port()
+                );
+                self.route.dial_protocol(stage, endpoint, cancel.clone())
             })
             .await?;
         progress.completed(Stage::Loginlist);
