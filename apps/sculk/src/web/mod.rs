@@ -323,6 +323,20 @@ struct Profile {
     trust_approved: bool,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReferenceProfile {
+    email: String,
+    confirm: bool,
+}
+
+// The public-source key is an explicit, version-pinned reference preset, not
+// an independently authenticated current production key. Never auto-accept
+// it without the operator's separate approval.
+const REFERENCE_KEY: &[u8] =
+    include_bytes!("../../../../tests/fixtures/documented-server-public.der");
+const REFERENCE_PIN: &str = "c64be379ff4333c91346e7d8685ab11c0ab15cf46183f5316853eb9ae4f1d3ed";
+
 fn asset(kind: &'static str, text: &'static str) -> Response {
     ([(header::CONTENT_TYPE, kind)], text).into_response()
 }
@@ -479,6 +493,17 @@ async fn route(state: Arc<State>, request: Request) -> Api<Response> {
                 .await
                 .map_err(|_| ApiError::internal())??
         }
+        "/api/profile/reference" => {
+            let input: ReferenceProfile = parse(request).await?;
+            let state = state.clone();
+            tokio::task::spawn_blocking(move || save_reference_profile(&state, input))
+                .await
+                .map_err(|_| ApiError::internal())??
+        }
+        "/api/profile/room/reset" => {
+            confirm(parse(request).await?)?;
+            reset_profile_room(&state)?
+        }
         "/api/preflight" => {
             confirm(parse(request).await?)?;
             preflight(state.clone())?;
@@ -619,11 +644,14 @@ async fn route(state: Arc<State>, request: Request) -> Api<Response> {
                 return Err(ApiError::bad("invalid-controlled-command"));
             }
             let job = job(&state)?;
-            if !job.attested.load(std::sync::atomic::Ordering::Acquire) && input.trigger.is_none() {
+            if input.writes
+                && !job.attested.load(std::sync::atomic::Ordering::Acquire)
+                && input.trigger.is_none()
+            {
                 return Err(ApiError::conflict("profile-attestation-required"));
             }
             if input.writes
-                && (!state.config.live.enable_write
+                && (!state.runtime_config().is_ok_and(|config| config.live.enable_write)
                     || session::pending_test(&state.files).unwrap_or(true))
             {
                 return Err(ApiError::conflict("operator-write-policy-denied"));
@@ -875,6 +903,71 @@ fn validate_profile(state: &State) -> Value {
             "reason":sculk_auth_client::failure_category(&error),"milestones":progress.milestones()
         }),
     }
+}
+
+fn save_reference_profile(state: &State, input: ReferenceProfile) -> Api {
+    if !input.confirm {
+        return Err(ApiError::bad("reference-key-consent-required"));
+    }
+    if state
+        .files
+        .private
+        .exists(PROFILE)
+        .map_err(|_| ApiError::internal())?
+    {
+        return Err(ApiError::conflict("reference-preset-only-for-first-setup"));
+    }
+    if version(REFERENCE_KEY) != REFERENCE_PIN {
+        return Err(ApiError::internal());
+    }
+    save_profile(
+        state,
+        Profile {
+            settings: json!({
+                "email":input.email,
+                "protocol_profile":"android-tablet",
+                "app_version":"25.9.2",
+                "os_version":"13",
+                "api_level":"33",
+                "device_name":"SM-T870",
+                "connection_mode":"direct",
+                "follow_assigned_endpoints":true,
+                "allowed_endpoints":[{"host":"booking-loco.kakao.com","port":443}],
+                "server_key_sha256":REFERENCE_PIN
+            }),
+            key: Some(STANDARD.encode(REFERENCE_KEY)),
+            trust_approved: true,
+        },
+    )
+}
+
+fn reset_profile_room(state: &State) -> Api {
+    if state.coordinator.pending()
+        || state
+            .preflight
+            .lock()
+            .map_err(|_| ApiError::internal())?
+            .running
+    {
+        return Err(ApiError::conflict("stop-network-operation-before-editing-profile"));
+    }
+    let bytes = state
+        .files
+        .private
+        .read(PROFILE, 16_384)
+        .map_err(|_| ApiError::unavailable("private-profile-unavailable"))?;
+    let mut profile: Value =
+        serde_json::from_slice(&bytes).map_err(|_| ApiError::internal())?;
+    profile["test_room_id"] = Value::Null;
+    profile["profile_validated"] = Value::Bool(false);
+    profile["validated_protocol_profile"] = Value::Null;
+    let replacement = serde_json::to_vec_pretty(&profile).map_err(|_| ApiError::internal())?;
+    state
+        .files
+        .private
+        .atomic(PROFILE, &replacement, true)
+        .map_err(|_| ApiError::internal())?;
+    Ok(json!({"ok":true}))
 }
 
 fn save_profile(state: &State, input: Profile) -> Api {

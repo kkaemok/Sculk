@@ -58,12 +58,13 @@
           <label class="check"><input name="account_approved" type="checkbox" required><span data-i="approveAccount">I authorize access to my configured account.</span></label>
           <p class="muted" id="account-room-note"></p>
           <p class="muted" id="connection-note"></p>
+          <button type="button" id="reset-room" hidden data-i="resetRoom">Choose a different room on next login</button>
           <div class="actions"><button class="primary" type="submit" data-i="connect">Authenticate</button><button type="button" id="cancel" data-i="stop">Stop session</button></div>
         </form>
       </div>
       <details class="surface advanced" id="advanced-connection">
         <summary data-i="advancedConnection">Advanced connection settings</summary>
-        <p class="muted" data-i="trustHelp">One-time setup requires independently trusted server key material and approved routes. These are never accepted automatically.</p>
+        <p class="muted" data-i="trustHelp">Optional manual configuration. Basic login offers a pinned public-source reference preset with separate consent. Its current live validity is unverified. Use custom settings only if needed.</p>
         <p id="device-status" class="muted"></p>
         <form id="settings">
           <div class="fields">
@@ -95,7 +96,17 @@
         <output id="challenge" class="code" hidden></output>
       </section>
       <section class="surface" id="controlled-tests" hidden>
-        <h2 data-i="controlledTests">Controlled tests and activation</h2>
+        <h2 data-i="controlledTests">Bot activation</h2>
+        <p id="activation-note" class="muted"></p>
+        <div class="actions"><button type="button" id="enable-write-policy" hidden data-i="enableWritePolicy">Allow script sends in host policy</button></div>
+        <form id="activate">
+          <label class="check"><input type="checkbox" name="writes"><span data-i="approveWrites">Authorize loaded scripts to send in this selected room during this run.</span></label>
+          <label><span data-i="command">Controlled command (optional)</span><input name="trigger" maxlength="4096" autocomplete="off"></label>
+          <div class="actions"><button class="primary" type="submit" data-i="startRuntime">Start bot or run command test</button></div>
+        </form>
+        <details id="compatibility-tests" class="advanced">
+        <summary data-i="compatibilityTests">Compatibility tests</summary>
+        <p class="muted" data-i="compatibilityHelp">A first write-enabled continuous run requires successful receive and acknowledged test-send, followed by owner attestation. Read-only bot activation does not require a test send.</p>
         <div class="actions"><button id="receive" data-i="receive">Receive one message</button><button id="attest" data-i="attest">Record validated profile</button></div>
         <p id="last-action" class="muted"></p>
         <form id="send-review">
@@ -108,12 +119,7 @@
           <div class="actions"><button class="primary" id="submit-write" data-i="sendOnce">Send exactly once</button><button id="dismiss-review" data-i="decline">Decline</button></div>
         </div>
         <div class="actions"><button id="resolve-write" hidden data-i="resolveWrite">Resolve uncertain test send</button></div>
-        <hr>
-        <form id="activate">
-          <label class="check"><input type="checkbox" name="writes"><span data-i="approveWrites">Authorize loaded scripts to send in this selected room during this run.</span></label>
-          <label><span data-i="command">Controlled command (optional)</span><input name="trigger" maxlength="4096" autocomplete="off"></label>
-          <div class="actions"><button class="primary" type="submit" data-i="startRuntime">Start bot or run command test</button></div>
-        </form>
+        </details>
       </section>
     </section>
     <section id="rooms" class="view" hidden>

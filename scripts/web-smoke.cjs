@@ -56,6 +56,12 @@ async function run() {
     await page.locator("#login-button").click();
     await page.locator("#shell").waitFor({ state: "visible" });
     assert.equal(await page.locator('#login [name="password"]').inputValue(), "");
+    await page.locator("#authentication").waitFor({ state: "visible" });
+    assert.equal(await page.locator("#advanced-connection").getAttribute("open"), null);
+    assert.equal(await page.locator('#settings [name="protocol_profile"]').inputValue(), "android-tablet");
+    assert.equal(await page.locator('#settings [name="connection_mode"]').inputValue(), "direct");
+    assert.equal(await page.locator('#settings [name="follow_assigned_endpoints"]').isChecked(), true);
+    assert.equal(await page.locator('#account [name="expected_user_id"]').count(), 0);
     await page.locator('#shell [data-language]').click();
     assert.equal(await page.locator('[data-view="scripts"]').textContent(), "스크립트");
     await page.locator('[data-view="scripts"]').click();

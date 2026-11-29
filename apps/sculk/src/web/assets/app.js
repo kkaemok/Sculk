@@ -6,13 +6,15 @@ const ko = {
   overview:"개요", authentication:"인증", rooms:"채팅방", scripts:"스크립트", configuration:"설정", diagnostics:"진단", logout:"로그아웃",
   validation:"호환성 검증 단계", account:"카카오톡 계정 연결",
   advancedConnection:"고급 연결 설정", connectionSettings:"연결 설정", connectionLocation:"인증 화면에서 계정과 고급 연결 설정을 함께 관리합니다.",
-  trustHelp:"최초 연결에 필요한 공개키와 서버 경로는 독립적으로 확인해야 합니다. 확인되지 않은 키나 경로는 자동 승인하지 않습니다.",
+  trustHelp:"선택적인 수동 설정입니다. 일반 로그인에서는 별도 동의를 받아 공개 소스의 고정 키와 기본 프로필을 사용합니다. 현재 서버 호환성은 미검증 상태입니다.",
+  resetRoom:"다음 로그인에서 다른 채팅방 선택", enableWritePolicy:"호스트에서 스크립트 전송 허용",
+  compatibilityTests:"호환성 테스트", compatibilityHelp:"최초 쓰기 가능 연속 실행 전에는 수신 및 전송 ACK 확인과 소유자 검증 기록이 필요합니다. 읽기 전용 실행에는 테스트 전송이 필요하지 않습니다.",
   accountExplanation:"본인 계정과 명시적으로 승인한 채팅방만 사용하세요. 비밀번호는 현재 실행에서만 사용합니다.",
   email:"계정 이메일", accountPassword:"카카오톡 비밀번호", selectedRoom:"승인한 채팅방 ID", optionalRoom:"채팅방 ID (선택, 로그인 후 선택 가능)", profile:"프로토콜 프로필",
   approveAccount:"설정한 본인 계정에 접근하도록 승인합니다.", approveRoom:"표시된 채팅방의 확인을 승인합니다.",
   connect:"인증 시작", stop:"세션 중지", registerTitle:"기기 등록",
   registerInfo:"승인한 기기인지 확인하세요. 코드가 표시되면 공식 카카오톡 앱에서 등록을 완료하세요.",
-  register:"기기 등록 승인", decline:"거절", controlledTests:"검증 및 봇 시작", receive:"메시지 한 건 수신 확인",
+  register:"기기 등록 승인", decline:"거절", controlledTests:"봇 실행", receive:"메시지 한 건 수신 확인",
   attest:"검증한 프로필 기록", testMessage:"테스트 메시지", review:"전송 내용 확인", sendOnce:"한 번만 전송",
   resolveWrite:"결과 불명 전송 검토 완료", approveWrites:"이번 실행에서 로드된 스크립트가 이 방에 전송하도록 승인합니다.",
   command:"검증할 명령어 (선택)", startRuntime:"봇 시작 또는 명령어 검증", members:"멤버 스냅샷 조회",
@@ -47,6 +49,8 @@ const errors = {
   "request-not-authorized":["Authorization failed. Check your password, setup token and HTTPS origin.","인증에 실패했습니다. 비밀번호, 설정 토큰과 HTTPS 주소를 확인하세요."],
   "retry-after-cooldown":["Too many attempts. Wait before trying again.","시도가 너무 많습니다. 잠시 후 다시 시도하세요."],
   "profile-validation-required":["Validate the private profile first.","먼저 비공개 프로필을 검증하세요."],
+  "profile-attestation-required":["Complete the compatibility checks before enabling continuous writes.","연속 전송 실행 전에 호환성 테스트를 완료하세요."],
+  "reference-preset-only-for-first-setup":["A profile already exists. Use advanced settings.","저장된 프로필이 있습니다. 고급 설정을 이용하세요."],
   "selected-room-probe-is-not-idle":["Complete the current selected-room operation first.","현재 채팅방 작업을 먼저 완료하세요."],
   "operator-write-policy-denied":["Writes require the host’s live policy and a resolved test-write ledger.","전송을 허용하려면 호스트 정책을 확인하고 전송 결과 불명 상태를 검토하세요."],
   "script-changed-externally-reopen-before-saving":["The script changed on disk. Reopen it before saving.","파일이 외부에서 변경됐습니다. 다시 연 뒤 저장하세요."],
@@ -188,6 +192,20 @@ function draw() {
   q("challenge").hidden = !accountView?.challenge || !operation?.challenge_available;
   q("resolve-write").hidden = !status.unresolved_test_write;
   q("controlled-tests").hidden = !["ready","running","controlled-command"].includes(operation?.phase) && !status.unresolved_test_write;
+  const ready = operation?.phase === "ready" && operation.owner && !operation.busy;
+  const pending = operation && !["failed","disconnected"].includes(operation.phase);
+  q("reset-room").hidden = !profile?.test_room_id || Boolean(pending);
+  q("account").querySelector('button[type="submit"]').disabled = Boolean(pending);
+  q("cancel").disabled = !pending;
+  q("enable-write-policy").hidden = !ready || Boolean(status.write_policy);
+  q("activate").elements.writes.disabled = !ready || !status.write_policy || status.unresolved_test_write;
+  if (q("activate").elements.writes.disabled) q("activate").elements.writes.checked = false;
+  fill(q("activation-note"),status.unresolved_test_write
+    ? text("Review the unresolved test write before enabling sends.","결과 불명 전송을 먼저 확인하세요.")
+    : !operation?.attested
+      ? text("Read-only activation is available. Complete compatibility tests once before continuous sending.","읽기 전용 실행 가능. 연속 전송을 시작하기 전에 최초 호환성 테스트를 완료하세요.")
+      : text("The selected profile has an owner attestation. Approve writes for this run if needed.","선택한 프로필의 검증 기록이 있습니다. 필요할 경우 이번 실행에 전송을 승인하세요."));
+  if (status.unresolved_test_write) q("compatibility-tests").open = true;
   q("receive").disabled = operation?.phase !== "ready" || operation.busy;
   q("members").disabled = operation?.phase !== "ready" || operation.busy;
   q("list-rooms").disabled = !["ready","awaiting-room-selection"].includes(operation?.phase) || operation.busy;
@@ -270,11 +288,10 @@ async function loadProfile() {
   settings.follow_assigned_endpoints.checked = Boolean(values.follow_assigned_endpoints);
   settings.allowed_endpoints.value = (values.allowed_endpoints || []).map(endpoint => `${endpoint.host}:${endpoint.port}`).join("\n");
   if (profile) q("account").elements.email.value = profile.email || "";
-  q("account").elements.email.readOnly = Boolean(response.device_identity_present);
+  q("account").elements.email.readOnly = Boolean(response.device_identity_present || profile?.expected_user_id);
   fill(q("verified-account-id"),profile?.expected_user_id);
   fill(q("account-room-note"),profile?.test_room_id ? text("Saved room: ","저장된 채팅방: ") + profile.test_room_id : text("Choose a room after login.","로그인 후 채팅방을 선택합니다."));
-  fill(q("connection-note"),profile ? text("Connection settings saved.","연결 설정이 저장되어 있습니다.") : text("Complete the one-time trusted connection setup below before your first login.","최초 로그인 전에 아래 고급 연결 설정에서 신뢰 정보를 등록하세요."));
-  if (!profile) q("advanced-connection").open = true;
+  fill(q("connection-note"),profile ? text("Connection settings saved.","연결 설정이 저장되어 있습니다.") : text("Default Android Tablet connection. First login asks for approval of the pinned reference key.","Android Tablet 기본 연결. 최초 로그인 시 공개 소스의 고정 키 사용 동의를 받습니다."));
   draw();
 }
 function configResult(value) {
@@ -393,11 +410,23 @@ on("login",async () => {
 on("logout",async () => { await api("/api/logout",{confirm:true}); await showGate(); });
 on("account",async () => {
   const form = q("account"), e = form.elements;
-  if (!profile || profile.email !== e.email.value.trim()) {
+  if (!profile) {
+    if (q("advanced-connection").open) {
+      if (!q("settings").reportValidity()) return;
+      if (!await saveConnection()) return;
+    } else {
+      if (!ask("Use the Android Tablet reference preset? It pins the RSA key published by Agent Messenger/OpenKakao. Current Kakao server compatibility and key provenance are not independently verified. You can instead use advanced settings and your own trusted key.","Android Tablet 기본 설정을 사용할까요? Agent Messenger/OpenKakao에 공개된 RSA 키를 고정 사용합니다. 현재 카카오 서버 호환성과 키 출처는 독립 검증되지 않았습니다. 직접 확인한 키를 사용하려면 고급 설정을 이용하세요.")) return;
+      const result = await api("/api/profile/reference",{email:e.email.value.trim(),confirm:true});
+      if (!result.ok) {
+        q("advanced-connection").open = true;
+        configResult(result);
+        return;
+      }
+      await loadProfile();
+    }
+  } else if (profile.email !== e.email.value.trim()) {
     q("advanced-connection").open = true;
-    if (!q("settings").reportValidity()) return;
-    const saved = await saveConnection();
-    if (!saved) return;
+    if (!q("settings").reportValidity() || !await saveConnection()) return;
   }
   const room = profile?.test_room_id || "";
   if (room && !ask("Authorize the saved room for this session? " + room,"저장된 채팅방에서 이번 세션을 진행할까요? " + room)) return;
@@ -438,10 +467,24 @@ on("submit-write",async () => {
 });
 on("activate",async () => {
   const form = q("activate"), writes = form.elements.writes.checked, trigger = form.elements.trigger.value || null;
+  if (writes && !trigger && !status?.operation?.attested) {
+    q("compatibility-tests").open = true;
+    notify(text("Complete the receive/send tests and owner attestation first.","수신·전송 테스트와 검증 기록을 먼저 완료하세요."));
+    return;
+  }
+  if (trigger && !writes) throw new Error(text("Controlled command requires write permission.","명령어 검증에는 전송 권한이 필요합니다."));
   if (!ask("Activate the selected room with the displayed write scope?","표시된 권한으로 선택한 채팅방을 활성화할까요?")) return;
-  form.reset();
-  await api("/api/runtime/start",{writes,confirm:true,trigger}); await poll();
+  await api("/api/runtime/start",{writes,confirm:true,trigger});
+  form.reset(); await poll();
 },"submit");
+on("reset-room",async () => {
+  if (!ask("Clear the saved room and its attestation? Choose a new room after the next login.","저장된 채팅방과 해당 방의 검증 기록을 초기화할까요? 다음 로그인 후 새 방을 선택할 수 있습니다.")) return;
+  await api("/api/profile/room/reset",{confirm:true}); await loadProfile(); await poll();
+});
+on("enable-write-policy",async () => {
+  if (!ask("Allow script writes in the host policy? Each run still requires room and write consent.","호스트 정책에서 스크립트 전송을 허용할까요? 실행마다 채팅방 및 전송 권한을 별도로 승인해야 합니다.")) return;
+  await api("/api/runtime/policy",{writes:true,prefixes:null,confirm:true}); await poll();
+});
 on("open-connection",async () => { await selectView("authentication"); q("advanced-connection").open = true; });
 async function saveConnection() {
   const e = q("settings").elements, settings = {};

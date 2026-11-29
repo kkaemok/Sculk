@@ -631,7 +631,7 @@ impl Job {
         let room = self.room().ok_or("selected room required")?;
         let setup = tokio::task::spawn_blocking(move || {
             let config = state_for_setup.runtime_config()?;
-            if !vetted && !single {
+            if writes && !vetted && !single {
                 return Err("owner-profile-attestation-required".into());
             }
             if writes && (!config.live.enable_write || pending_test(&state_for_setup.files)?) {
