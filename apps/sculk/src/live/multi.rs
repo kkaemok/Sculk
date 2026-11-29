@@ -134,6 +134,7 @@ pub(crate) async fn run(
         control,
         rooms,
         generation: 0,
+        routing: RoutingStatus::default(),
     };
     for setup in setups {
         let room = Room::new(
@@ -262,6 +263,7 @@ struct Group<'a> {
     control: RunControl<'a>,
     rooms: Rooms,
     generation: u64,
+    routing: RoutingStatus,
 }
 
 impl Group<'_> {
@@ -290,6 +292,14 @@ impl Group<'_> {
                         .runners
                         .first()
                         .map_or_else(Vec::new, |room| room.health.scripts.clone()),
+                    routing: RoutingStatus {
+                        matched_commands: self.runners.iter().map(|room| room.health.matched_commands).sum(),
+                        dispatch_failures: self.runners.iter().map(|room| room.health.dispatch_failures).sum(),
+                        writes_enabled: self.runners.iter().any(|room| room.interval.is_some()),
+                        approved_rooms: self.rooms.approved.len(),
+                        active_rooms: self.rooms.active.lock().map_or(0, |rooms| rooms.len()),
+                        ..self.routing.clone()
+                    },
                 };
             }
         }
@@ -404,7 +414,10 @@ impl Group<'_> {
             };
             match event {
                 Ok(Incoming::Message(message)) => {
+                    self.routing.received_messages = self.routing.received_messages.saturating_add(1);
                     if !active.contains(&message.room) {
+                        self.routing.outside_active_rooms = self.routing.outside_active_rooms.saturating_add(1);
+                        self.status("healthy");
                         continue;
                     }
                     let Some(runner) = self
@@ -430,18 +443,23 @@ impl Group<'_> {
                         }
                     }
                     if observed != Observation::New {
+                        self.routing.duplicate_or_older = self.routing.duplicate_or_older.saturating_add(1);
                         runner.health.suppressed = runner.health.suppressed.saturating_add(1);
                     } else if runner.echoes.contains(&message.id)
                         || message.id.get() <= runner.state.attempted.get()
                     {
+                        self.routing.write_fenced_or_echo = self.routing.write_fenced_or_echo.saturating_add(1);
                         runner.acknowledge(&message, false).await?;
                         runner.health.suppressed = runner.health.suppressed.saturating_add(1);
                     } else {
-                        runner.dispatch(&message, adapter.clone()).await?;
+                        let result = runner.dispatch(&message, adapter.clone()).await;
+                        self.status("healthy");
+                        if result? { return Ok(()); }
                     }
                     self.status("healthy");
                 }
                 Ok(Incoming::Malformed(_)) => {
+                    self.routing.malformed_messages = self.routing.malformed_messages.saturating_add(1);
                     if self.control.best_effort_live {
                         self.status("malformed-message-skipped");
                     } else {
@@ -554,6 +572,7 @@ mod tests {
             },
             rooms: rooms.clone(),
             generation: 1,
+            routing: RoutingStatus::default(),
         };
         for (room, path) in [first, second].into_iter().zip(&paths) {
             let state = State::open(room, path, true, 1, None).unwrap();
