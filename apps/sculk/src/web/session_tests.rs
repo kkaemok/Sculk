@@ -50,7 +50,9 @@ async fn running_test_review_is_bound_to_the_requested_room() {
         .with_writes(true);
     rooms.set_active(vec![first, second]);
     *job.room_control.lock().unwrap() = Some(rooms.clone());
-    job.phase("running");
+    job.details.lock().unwrap().busy = true;
+    job.begin_runtime(false);
+    assert_eq!(job.status(7)["busy"], false);
     let preview = job
         .review(7, Zeroizing::new("test".into()), Some(second))
         .unwrap();

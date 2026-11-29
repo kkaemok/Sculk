@@ -257,6 +257,18 @@ impl Job {
         }
     }
 
+    fn begin_runtime(&self, single: bool) {
+        self.active.store(true, Ordering::Release);
+        if single {
+            self.phase("controlled-command");
+        } else if let Ok(mut details) = self.details.lock() {
+            details.phase = "running";
+            details.busy = false;
+            details.action = "bot-start";
+            details.outcome = "passed";
+        }
+    }
+
     pub fn running(&self) -> bool {
         self.active.load(Ordering::Acquire) && !self.done.load(Ordering::Acquire)
     }
@@ -866,12 +878,7 @@ impl Job {
                 .room_control
                 .lock()
                 .map_err(|_| "room control unavailable")? = control.clone();
-            self.active.store(true, Ordering::Release);
-            self.phase(if trigger.is_some() {
-                "controlled-command"
-            } else {
-                "running"
-            });
+            self.begin_runtime(trigger.is_some());
             let reload = if trigger.is_none() {
                 Some(Reload {
                     signal: None,

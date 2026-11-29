@@ -249,6 +249,15 @@ function draw() {
   for (const entry of runtimeRooms) if (!listed.has(entry.id)) listed.set(entry.id, entry);
   for (const id of savedRooms) if (!listed.has(id)) listed.set(id,{id,unverified:true});
   const labelFor = item => item.name || text("Room ","채팅방 ") + item.id;
+  const activeIds = operation?.running ? runtimeRooms.filter(item => item.active).map(item => item.id) : [...chosenRooms];
+  q("operating-rooms").replaceChildren();
+  for (const id of activeIds) {
+    const item = listed.get(id) || {id};
+    const line = document.createElement("li");
+    fill(line, labelFor(item) + (item.name ? " · " + id : ""));
+    q("operating-rooms").append(line);
+  }
+  q("operating-rooms").hidden = !activeIds.length;
   const target = q("send-review").elements.room;
   const previousTarget = target.value;
   const targets = [...listed.values()].filter(item => operation?.running
@@ -258,7 +267,7 @@ function draw() {
   for (const item of targets) {
     const option = document.createElement("option");
     option.value = String(item.id);
-    fill(option,labelFor(item));
+    fill(option,labelFor(item) + (item.name ? " · " + item.id : ""));
     target.append(option);
   }
   if (targets.some(item => String(item.id) === previousTarget)) target.value = previousTarget;
@@ -558,7 +567,10 @@ on("activate",async () => {
   const writes = q("activate").elements.writes.checked;
   const rooms = [...chosenRooms];
   if (!rooms.length) throw new Error(describe("invalid-room-scope"));
-  if (!ask("Start the bot in these rooms" + (writes ? " and allow replies?" : " in read-only mode?") + "\n" + rooms.join("\n"),"다음 채팅방에서 봇을 시작할까요?\n" + rooms.join("\n") + "\n" + (writes ? "답장 허용" : "읽기 전용"))) return;
+  const names = new Map((accountView?.rooms?.rooms || []).map(item => [String(item.id), item.name]));
+  if (accountView?.selected?.name) names.set(String(accountView.selected.id),accountView.selected.name);
+  const labels = rooms.map(id => names.get(id) ? names.get(id) + " (" + id + ")" : id);
+  if (!ask("Start the bot in these rooms" + (writes ? " and allow replies?" : " in read-only mode?") + "\n" + labels.join("\n"),"다음 채팅방에서 봇을 시작할까요?\n" + labels.join("\n") + "\n" + (writes ? "답장 허용" : "읽기 전용"))) return;
   const validation = await api("/api/scripts/validate",{confirm:true});
   if (!validation.ok) {
     await selectView("scripts");
