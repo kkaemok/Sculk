@@ -958,7 +958,6 @@ async fn live_activity_survives_sqlite_restart_without_counting_history() {
     assert_eq!(state.committed.get(), 11);
 }
 
-
 #[test]
 fn room_directories_keep_legacy_checkpoint_and_isolate_new_rooms() {
     let temp = tempfile::tempdir().unwrap();
