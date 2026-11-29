@@ -598,3 +598,27 @@ read their own count with `warnings of sender`. Viewing another member's count,
 The counters share the existing bounded state store and persist only when
 SQLite is enabled. No warning reason, nickname, message or server mutation
 is stored as part of a warning. This permission does not grant native roles.
+
+
+## Regular expressions and JSON
+
+Compile a pattern once from a literal or static file option. A script can use
+`regex "[0-9]+"` inline or bind the compiled value to a local. Patterns have
+size and nesting limits and consume the shared compilation budget.
+`message matches regex "[0-9]+"` searches the text. Add anchors for an entire
+line. In a Sculk literal, write `\\` to pass one backslash to the regex
+engine. Unicode character classes such as Hangul are supported.
+
+```vb
+on message:
+    if message matches regex "^[0-9]+$":
+        reply "숫자만 포함되어 있습니다."
+```
+
+`json(text)` parses local input within 16 KiB, 12 levels and 256 nodes.
+`json-text`, `json-integer` and `json-boolean` return typed optional fields.
+`json-value` and `json-item` inspect nested values and arrays.
+`json-has` makes an explicit null distinguishable from a missing key.
+`json-string` returns bounded serialized text. Exact signed integer access
+rejects decimal JSON numbers and values outside the signed 64-bit range.
+These facilities have no HTTP, secret, filesystem or cross-room access.

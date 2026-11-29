@@ -1021,6 +1021,15 @@ impl Expression<'_, '_, '_> {
     fn compare(&mut self, depth: usize) -> Option<Expr> {
         let left = self.arithmetic(depth, false)?;
         let tail = &self.tokens[self.index..];
+        if phrase(tail, "matches").is_some() {
+            self.index += 1;
+            let span = left.span;
+            let right = self.atom(depth + 1)?;
+            return Some(Expr {
+                kind: ExprKind::Standard(Op::RegexMatch, vec![left, right]),
+                span,
+            });
+        }
         let predicates = [
             ("is not available", Op::Available, true),
             ("is available", Op::Available, false),
@@ -1218,6 +1227,16 @@ impl Expression<'_, '_, '_> {
                     span,
                 });
             }
+        }
+        if phrase(tail, "regex").is_some()
+            && self.registry.resolve(tail, Group::Expression).is_none()
+        {
+            self.index += 1;
+            let pattern = self.atom(depth + 1)?;
+            return Some(Expr {
+                kind: ExprKind::Regex(Box::new(pattern)),
+                span,
+            });
         }
         for (name, op) in [
             ("command name", Op::CommandName),

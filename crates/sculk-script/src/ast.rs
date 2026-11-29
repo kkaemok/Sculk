@@ -15,6 +15,9 @@ impl Type {
         Some(match name {
             "text" | "string" => Self::String,
             "integer" => Self::Integer,
+            "optional-text" => Self::Optional(OptionalType::Text),
+            "optional-integer" => Self::Optional(OptionalType::Integer),
+            "optional-boolean" => Self::Optional(OptionalType::Boolean),
             "boolean" => Self::Boolean,
             "text-list" => Self::List(Scalar::Text),
             "integer-list" => Self::List(Scalar::Integer),
@@ -170,6 +173,7 @@ pub enum ExprKind {
     Global(String),
     State(String, Type),
     Constant(String),
+    Regex(Box<Expr>),
     Template(Vec<Expr>),
     Equal(Box<Expr>, Box<Expr>, bool),
     Binary(Binary, Box<Expr>, Box<Expr>),

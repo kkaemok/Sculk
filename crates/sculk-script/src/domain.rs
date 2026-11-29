@@ -18,6 +18,8 @@ pub enum DomainType {
     Timestamp,
     Duration,
     Timer,
+    RegularExpression,
+    Json,
     Attachment,
     MemberSnapshot,
     Mention,
@@ -39,6 +41,8 @@ impl DomainType {
         Self::Timestamp,
         Self::Duration,
         Self::Timer,
+        Self::RegularExpression,
+        Self::Json,
         Self::Attachment,
         Self::MemberSnapshot,
         Self::Mention,
@@ -60,6 +64,8 @@ impl DomainType {
             Self::Timestamp => "timestamp",
             Self::Duration => "duration",
             Self::Timer => "timer",
+            Self::RegularExpression => "regular-expression",
+            Self::Json => "json",
             Self::Attachment => "attachment",
             Self::MemberSnapshot => "member-snapshot",
             Self::Mention => "mention",
@@ -87,6 +93,7 @@ impl DomainType {
 pub enum OptionalType {
     Text,
     Integer,
+    Boolean,
     Domain(DomainType),
 }
 
@@ -95,6 +102,7 @@ impl OptionalType {
         match self {
             Self::Text => Type::String,
             Self::Integer => Type::Integer,
+            Self::Boolean => Type::Boolean,
             Self::Domain(domain) => Type::Domain(domain),
         }
     }
@@ -148,6 +156,8 @@ pub enum DomainValue {
     /// Milliseconds of elapsed time.
     Duration(u64),
     Timer(RoomId, sculk_bot::TimerId),
+    RegularExpression(regex::Regex),
+    Json(crate::JsonValue),
     Attachment(AttachmentMetadata),
     MemberSnapshot(RoomId, sculk_bot::SnapshotStatus),
     Mention(RoomMember),
@@ -172,6 +182,8 @@ impl DomainValue {
             Self::Timestamp(_) => Timestamp,
             Self::Duration(_) => Duration,
             Self::Timer(..) => Timer,
+            Self::RegularExpression(_) => RegularExpression,
+            Self::Json(_) => Json,
             Self::Attachment(_) => Attachment,
             Self::MemberSnapshot(..) => MemberSnapshot,
             Self::Mention(_) => Mention,
@@ -193,6 +205,7 @@ impl DomainValue {
             Self::MessageKind(kind) => i64::from(kind.wire_type()),
             Self::Optional(_, Some(Value::String(text))) => return Ok(text.to_string()),
             Self::Optional(_, Some(Value::Integer(value))) => *value,
+            Self::Optional(_, Some(Value::Boolean(value))) => return Ok(value.to_string()),
             Self::Optional(_, Some(Value::Domain(value))) => return value.render(),
             Self::Optional(..) => return Err(crate::RuntimeError::Unavailable),
             _ => return Err(crate::RuntimeError::Invalid),
@@ -223,6 +236,8 @@ impl PartialEq for DomainValue {
             (Self::Timestamp(a), Self::Timestamp(b)) => a == b,
             (Self::Duration(a), Self::Duration(b)) => a == b,
             (Self::Timer(a, b), Self::Timer(c, d)) => (a, b) == (c, d),
+            (Self::RegularExpression(a), Self::RegularExpression(b)) => a.as_str() == b.as_str(),
+            (Self::Json(a), Self::Json(b)) => a == b,
             (Self::Attachment(a), Self::Attachment(b)) => a == b,
             (Self::MemberSnapshot(a, b), Self::MemberSnapshot(c, d)) => (a, b) == (c, d),
             (Self::Mention(a), Self::Mention(b)) => a == b,

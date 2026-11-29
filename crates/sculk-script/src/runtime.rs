@@ -11,6 +11,8 @@ use tokio::time::Instant;
 /// Runtime failures contain no text, private identifiers or adapter internals.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum RuntimeError {
+    #[error("invalid JSON or JSON resource limit exceeded")]
+    InvalidJson,
     #[error("script cancelled; partial effects may have occurred")]
     Cancelled,
     #[error("script deadline exceeded; partial effects may have occurred")]

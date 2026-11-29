@@ -18,6 +18,7 @@ mod collections;
 mod compiler;
 mod domain;
 mod globals;
+mod json;
 mod lexer;
 mod parser;
 mod runtime;
@@ -29,6 +30,7 @@ pub use domain::{
     AttachmentMetadata, DomainType, DomainValue, MessagePart, OptionalType, RoomMember,
 };
 pub use globals::{CounterError, GlobalCounters, StoredState};
+pub use json::JsonValue;
 pub use runtime::{Execution, ExecutionError, RuntimeDiagnostic, RuntimeError};
 pub use standard::{syntax_catalog, SyntaxCategory, SyntaxInfo};
 use std::{fmt, path::Path, time::Duration};

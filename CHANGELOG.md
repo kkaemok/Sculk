@@ -16,6 +16,8 @@
   executable with the same compiled scheduled handlers.
 - Store bounded local warning counts using exact room and member scope, with
   explicit room permission checks and no native moderation calls.
+- Add bounded compile-time Unicode regex and typed local JSON inspection with
+  exact signed integer access.
 
 - Add explicit legacy GCM and tablet TLS Android contracts and bounded
   transport diagnostics.

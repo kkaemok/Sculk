@@ -1336,6 +1336,43 @@ impl Semantic<'_, '_> {
                 }
                 (Expression::Literal(value.clone()), value.ty())
             }
+            ExprKind::Regex(pattern) => {
+                *self.units = self.units.saturating_add(256);
+                let value = match &pattern.kind {
+                    ExprKind::Literal(value) => value.as_string(),
+                    ExprKind::Constant(name) => self.constants.get(name).and_then(Value::as_string),
+                    _ => None,
+                };
+                let Some(value) = value.filter(|value| {
+                    value.len() <= 256 && *self.units <= self.d.limits.instructions
+                }) else {
+                    self.d.push(
+                        span,
+                        Category::Limit,
+                        "regex requires static text within the pattern and program limits",
+                    );
+                    return None;
+                };
+                let Ok(regex) = regex::RegexBuilder::new(value)
+                    .size_limit(128 * 1024)
+                    .dfa_size_limit(32 * 1024)
+                    .nest_limit(12)
+                    .build()
+                else {
+                    self.d.push(
+                        span,
+                        Category::Syntax,
+                        "invalid regular expression or compiled regex limit exceeded",
+                    );
+                    return None;
+                };
+                (
+                    Expression::Literal(crate::standard::domain(
+                        crate::DomainValue::RegularExpression(regex),
+                    )),
+                    Type::Domain(crate::DomainType::RegularExpression),
+                )
+            }
             ExprKind::Constant(name) => {
                 let Some(value) = self.constants.get(name) else {
                     self.d.push(span, Category::Scope, "undefined file option");

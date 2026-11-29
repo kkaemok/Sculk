@@ -1025,3 +1025,70 @@ command iterate:
         }])
         .is_err());
 }
+
+#[tokio::test]
+async fn regex_and_json_are_bounded_and_keep_exact_integer_access() {
+    let p = compile(
+        r#"
+options:
+    hangul: "^\\p{Hangul}+[ ]😀$"
+on message:
+    set {_pattern} to regex {@hangul}
+    if message matches {_pattern}:
+        set {_json} to json("{\"id\":9223372036854775807,\"noninteger\":9223372036854775807.0,\"ok\":true,\"missing\":null,\"message\":\"한글 😀\"}")
+        if json-has({_json}, "missing") and value-or(json-boolean({_json}, "ok"), false):
+            if json-integer({_json}, "noninteger") is not available:
+                reply "%json-text({_json}, "message")%:%json-integer({_json}, "id")%"
+"#,
+    );
+    let (sent, _, errors) = run(&p, &["한글 😀", "Latin 😀", "가 나 😀"]).await;
+    assert_eq!(sent, ["한글 😀:9223372036854775807"]);
+    assert!(errors.is_empty(), "{errors:?}");
+
+    for text in [
+        "on message:\n    if message matches regex message:\n        stop\n",
+        "on message:\n    if message matches regex \"[\":\n        stop\n",
+    ] {
+        assert!(Compiler::default()
+            .compile(&[Source {
+                filename: "regex.sc",
+                text
+            }])
+            .is_err());
+    }
+    assert!(
+        sculk_script::JsonValue::parse(&format!("{}0{}", "[".repeat(16), "]".repeat(16))).is_err()
+    );
+    assert!(sculk_script::JsonValue::parse(&format!("[{}0]", "0,".repeat(256))).is_err());
+}
+
+#[test]
+fn command_help_and_static_logs_are_compiled_without_dynamic_log_content() {
+    let program = compile(
+        r#"
+command inspect:
+    description: "확인"
+    usage: "!inspect"
+    hidden: true
+    trigger:
+        log warning "검증 완료"
+"#,
+    );
+    let command = program.commands().next().unwrap();
+    assert_eq!(command.description, Some("확인"));
+    assert_eq!(command.usage, Some("!inspect"));
+    assert!(command.hidden);
+
+    for text in [
+        "on message:\n    log message\n",
+        "on message:\n    log warning \"%sender-id%\"\n",
+        "command bad:\n    hidden: true\n    hidden: false\n    trigger:\n        stop\n",
+    ] {
+        assert!(Compiler::default()
+            .compile(&[Source {
+                filename: "log.sc",
+                text
+            }])
+            .is_err());
+    }
+}

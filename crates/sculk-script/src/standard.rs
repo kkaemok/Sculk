@@ -135,6 +135,16 @@ pub(crate) enum Op {
     RemovePrefix,
     RemoveSuffix,
     CaseEqual,
+    RegexMatch,
+    ParseJson,
+    JsonValue,
+    JsonItem,
+    JsonText,
+    JsonInteger,
+    JsonBoolean,
+    JsonHas,
+    JsonString,
+
     IndexOf,
     Abs,
     Min,
@@ -767,6 +777,105 @@ static LIBRARY: &[Spec] = &[
         "Remove one matching suffix."
     ),
     entry!(
+        RegexMatch,
+        "matches",
+        "strings",
+        Condition,
+        Anywhere,
+        16,
+        "text matches <regular-expression> -> boolean",
+        [],
+        "Search bounded text with a precompiled regular expression."
+    ),
+    entry!(
+        ParseJson,
+        "json",
+        "json",
+        Function,
+        Anywhere,
+        16,
+        "text -> json",
+        [],
+        "Parse a bounded local JSON document."
+    ),
+    entry!(
+        JsonValue,
+        "json-value",
+        "json",
+        Function,
+        Anywhere,
+        8,
+        "json, text -> optional json",
+        [],
+        "Read an exact top-level JSON object key."
+    ),
+    entry!(
+        JsonItem,
+        "json-item",
+        "json",
+        Function,
+        Anywhere,
+        8,
+        "json, integer -> optional json",
+        [],
+        "Read a zero-based JSON array entry."
+    ),
+    entry!(
+        JsonText,
+        "json-text",
+        "json",
+        Function,
+        Anywhere,
+        4,
+        "json, text -> optional text",
+        [],
+        "Read a JSON key only if its value is text."
+    ),
+    entry!(
+        JsonInteger,
+        "json-integer",
+        "json",
+        Function,
+        Anywhere,
+        4,
+        "json, text -> optional integer",
+        [],
+        "Read a JSON key as an exact signed integer."
+    ),
+    entry!(
+        JsonBoolean,
+        "json-boolean",
+        "json",
+        Function,
+        Anywhere,
+        4,
+        "json, text -> optional boolean",
+        [],
+        "Read a JSON key only if its value is boolean."
+    ),
+    entry!(
+        JsonHas,
+        "json-has",
+        "json",
+        Condition,
+        Anywhere,
+        4,
+        "json, text -> boolean",
+        [],
+        "Check whether a JSON object has the key, including null."
+    ),
+    entry!(
+        JsonString,
+        "json-string",
+        "json",
+        Function,
+        Anywhere,
+        64,
+        "json -> text",
+        [],
+        "Serialize a bounded JSON value to text."
+    ),
+    entry!(
         CaseEqual,
         "case-equal",
         "strings",
@@ -1374,6 +1483,7 @@ const ROOM: Type = Type::Domain(DomainType::Room);
 const REFERENCE: Type = Type::Domain(DomainType::MessageReference);
 const ATTACHMENT: Type = Type::Domain(DomainType::Attachment);
 const STAMP: Type = Type::Domain(DomainType::Timestamp);
+const JSON: Type = Type::Domain(DomainType::Json);
 
 impl Spec {
     pub(crate) fn result(&self, args: &[Type]) -> Option<Type> {
@@ -1406,6 +1516,16 @@ impl Spec {
             (Complete, [Type::Domain(DomainType::MemberSnapshot)]) => BOOL,
             (SnapshotStatus, [Type::Domain(DomainType::MemberSnapshot)]) => TEXT,
             (EventMessage, []) => MESSAGE,
+            (ParseJson, [TEXT]) => JSON,
+            (JsonValue, [JSON, TEXT]) | (JsonItem, [JSON, INT]) => {
+                Type::Optional(OptionalType::Domain(DomainType::Json))
+            }
+            (JsonText, [JSON, TEXT]) => Type::Optional(OptionalType::Text),
+            (JsonInteger, [JSON, TEXT]) => Type::Optional(OptionalType::Integer),
+            (JsonBoolean, [JSON, TEXT]) => Type::Optional(OptionalType::Boolean),
+            (JsonHas, [JSON, TEXT]) => BOOL,
+            (JsonString, [JSON]) => TEXT,
+            (RegexMatch, [TEXT, Type::Domain(DomainType::RegularExpression)]) => BOOL,
             (WarningCount, [MEMBER]) => INT,
             (SenderMember | EventMember, []) => MEMBER,
             (EventTimer, []) => Type::Domain(DomainType::Timer),
@@ -1537,7 +1657,11 @@ pub(crate) fn work(args: &[Value]) -> usize {
                     })
                     .sum()
             }),
-            Value::Domain(value) if matches!(&**value, DomainValue::Message(_)) => 4,
+            Value::Domain(value) => match &**value {
+                DomainValue::Message(_) => 4,
+                DomainValue::Json(json) => json.work(),
+                _ => 0,
+            },
             _ => 0,
         })
         .sum()
@@ -1595,6 +1719,10 @@ pub(crate) fn run(
         D::Message(value) => Ok(value),
         _ => Err(RuntimeError::Invalid),
     };
+    let json = |i| match host(i)? {
+        D::Json(json) => Ok(json),
+        _ => Err(RuntimeError::Invalid),
+    };
     let list = |i| match args.get(i) {
         Some(Value::Collection(list)) => list.list().ok_or(RuntimeError::Invalid),
         _ => Err(RuntimeError::Invalid),
@@ -1618,6 +1746,48 @@ pub(crate) fn run(
     };
     let current = || ctx.message().ok_or(RuntimeError::Context);
     Ok(match op {
+        ParseJson => domain(D::Json(crate::JsonValue::parse(string(0)?)?)),
+        JsonValue | JsonItem => optional(
+            OptionalType::Domain(DomainType::Json),
+            if op == JsonValue {
+                json(0)?.get(string(1)?)
+            } else {
+                json(0)?.item(index(integer(1)?)?)
+            }
+            .cloned()
+            .map(crate::JsonValue::subvalue)
+            .map(D::Json)
+            .map(domain),
+        ),
+        JsonText => optional(
+            OptionalType::Text,
+            json(0)?
+                .get(string(1)?)
+                .and_then(serde_json::Value::as_str)
+                .map(text),
+        ),
+        JsonInteger => optional(
+            OptionalType::Integer,
+            json(0)?
+                .get(string(1)?)
+                .and_then(serde_json::Value::as_i64)
+                .map(Value::Integer),
+        ),
+        JsonBoolean => optional(
+            OptionalType::Boolean,
+            json(0)?
+                .get(string(1)?)
+                .and_then(serde_json::Value::as_bool)
+                .map(Value::Boolean),
+        ),
+        JsonHas => Value::Boolean(json(0)?.get(string(1)?).is_some()),
+        JsonString => return bounded(json(0)?.serialize()?),
+        RegexMatch => {
+            let D::RegularExpression(regex) = host(1)? else {
+                return Err(RuntimeError::Invalid);
+            };
+            Value::Boolean(regex.is_match(string(0)?))
+        }
         WarningCount => Value::Integer(
             globals
                 .get(&warning_key(host(0)?, ctx, false)?)
@@ -2704,6 +2874,16 @@ fn grammar_catalog() -> Vec<SyntaxInfo> {
             "body",
             "none",
             "Repeat while a typed condition remains true.",
+            []
+        ),
+        grammar!(
+            Expression,
+            "regex",
+            "strings",
+            "regex <constant text> -> regular-expression",
+            "any",
+            "none",
+            "Compile a bounded regular expression from static source.",
             []
         ),
         grammar!(
