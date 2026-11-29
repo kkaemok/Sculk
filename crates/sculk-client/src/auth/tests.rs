@@ -817,7 +817,11 @@ async fn first_login_discovery_pins_account_and_rejects_refresh_mismatch() {
     p.expected = 0;
     let (_tx, cancel) = watch::channel(false);
     let credentials = p
-        .login("owner@example.invalid", "synthetic-password", cancel.clone())
+        .login(
+            "owner@example.invalid",
+            "synthetic-password",
+            cancel.clone(),
+        )
         .await
         .unwrap()
         .unwrap();

@@ -483,7 +483,8 @@ impl Job {
         self.phase("connecting");
         let mut session = authorized.connect(&self.progress, cancel.clone()).await?;
         if let Err(error) = self.pin_verified_account(&state, authorized.user_id(), &cancel) {
-            let _ = tokio::time::timeout(Duration::from_secs(6), session.disconnect_checked()).await;
+            let _ =
+                tokio::time::timeout(Duration::from_secs(6), session.disconnect_checked()).await;
             return Err(error);
         }
         self.probe(state, authorized, session, receiver, cancel)
