@@ -1,5 +1,8 @@
 name: Native Linux validation
-on: workflow_dispatch
+on:
+  workflow_dispatch:
+  push:
+    branches: [work]
 permissions:
   contents: read
 
@@ -10,6 +13,7 @@ jobs:
       matrix:
         runner: [ubuntu-24.04, ubuntu-24.04-arm]
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master

@@ -1,8 +1,9 @@
 # Ubuntu on Oracle Cloud
 
 Build on native x86-64 or AArch64 Linux. The current workspace was tested on
-x86-64. The manual Native Linux validation workflow builds, tests and runs
-the storage benchmark on both Ubuntu runner architectures when dispatched.
+x86-64. The Native Linux validation workflow builds, tests and runs
+the storage benchmark on both Ubuntu runner architectures on pushes to
+`work` or a manual dispatch.
 
 ~~~sh
 uname -m
@@ -113,9 +114,9 @@ sudo systemctl stop sculk.service
 sudo systemctl is-active sculk.service
 ~~~
 
-Confirm the process stopped before copying the owner-private SQLite database,
-the primary checkpoint and its write-attempts checkpoint. Keep both checkpoint
-files together, plus the device identity in a separate private backup. Preserve
+Confirm the process stopped before copying the owner-private SQLite database
+and the complete checkpoint tree, including write-attempts and any effect
+subdirectories. Keep the device identity in a separate private backup. Preserve
 file ownership, restrictive permissions and version-2 contents. The root-private
 /run approval and lock/temp files are transient. After a hard crash, verify
 there is no remaining owner process before following the checkpoint lock recovery
