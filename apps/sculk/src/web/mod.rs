@@ -876,14 +876,39 @@ fn save_profile(state: &State, input: Profile) -> Api {
             .ok_or_else(|| ApiError::bad("profile-ids-must-be-positive-decimal-strings"))?;
         fields.insert(key.to_owned(), Value::from(number));
     }
-    if state
+    let prior: Option<Value> = if state
         .files
         .private
-        .exists("device")
+        .exists(PROFILE)
         .map_err(|_| ApiError::internal())?
     {
-        let old = sculk_auth_client::browser_profile(&state.files.private_path.join(PROFILE))
-            .map_err(|_| ApiError::conflict("registered-device-profile-unavailable"))?;
+        let current =
+            sculk_client::auth::read_private_file(&state.files.private_path.join(PROFILE), 16_384)
+                .map_err(|_| ApiError::conflict("private-profile-unavailable"))?;
+        Some(
+            serde_json::from_slice(&current)
+                .map_err(|_| ApiError::conflict("private-profile-unavailable"))?,
+        )
+    } else {
+        None
+    };
+    // Paths are inherited only from an operator-owned file already on disk.
+    // The request schema never accepts a device or key file path.
+    let device = prior
+        .as_ref()
+        .and_then(|current| current["device_file"].as_str())
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .unwrap_or_else(|| state.files.private_path.join("device"));
+    let registered = match device.symlink_metadata() {
+        Ok(_) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(_) => return Err(ApiError::conflict("registered-device-profile-unavailable")),
+    };
+    if registered {
+        let old = prior
+            .as_ref()
+            .ok_or_else(|| ApiError::conflict("registered-device-profile-unavailable"))?;
         for name in [
             "expected_user_id",
             "email",
@@ -893,10 +918,12 @@ fn save_profile(state: &State, input: Profile) -> Api {
             "api_level",
             "device_name",
         ] {
-            let matches = if name == "expected_user_id" {
-                old[name].as_str().and_then(|id| id.parse::<i64>().ok()) == data[name].as_i64()
-            } else {
-                old[name] == data[name]
+            let matches = match name {
+                "protocol_profile" => {
+                    old[name].as_str().unwrap_or("android-legacy")
+                        == data[name].as_str().unwrap_or("android-legacy")
+                }
+                _ => old[name] == data[name],
             };
             if !matches {
                 return Err(ApiError::conflict(
@@ -910,6 +937,16 @@ fn save_profile(state: &State, input: Profile) -> Api {
         .filter(|pin| pin.len() == 64 && pin.bytes().all(|b| b.is_ascii_hexdigit()))
         .ok_or_else(|| ApiError::bad("independent-key-fingerprint-required"))?;
     let key_name = format!("loco-{}.der", pin.to_ascii_lowercase());
+    let inherited_key = prior
+        .as_ref()
+        .filter(|current| {
+            current["server_key_sha256"]
+                .as_str()
+                .is_some_and(|existing| existing.eq_ignore_ascii_case(pin))
+        })
+        .and_then(|current| current["server_key_file"].as_str())
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute());
     let mut key_created = false;
     if let Some(encoded) = input.key {
         let data = STANDARD
@@ -918,11 +955,12 @@ fn save_profile(state: &State, input: Profile) -> Api {
         if !(1..=4096).contains(&data.len()) || !version(&data).eq_ignore_ascii_case(pin) {
             return Err(ApiError::bad("public-key-fingerprint-mismatch"));
         }
-        if !state
-            .files
-            .private
-            .exists(&key_name)
-            .map_err(|_| ApiError::internal())?
+        if inherited_key.is_none()
+            && !state
+                .files
+                .private
+                .exists(&key_name)
+                .map_err(|_| ApiError::internal())?
         {
             if state
                 .files
@@ -944,13 +982,10 @@ fn save_profile(state: &State, input: Profile) -> Api {
             key_created = true;
         }
     }
+    let key_path = inherited_key.unwrap_or_else(|| state.files.private_path.join(&key_name));
     let result = (|| -> Api {
-        let config = sculk_auth_client::browser_configuration(
-            data,
-            &state.files.private_path.join("device"),
-            &state.files.private_path.join(&key_name),
-        )
-        .map_err(|_| ApiError::bad("invalid-profile-fields"))?;
+        let config = sculk_auth_client::browser_configuration(data, &device, &key_path)
+            .map_err(|_| ApiError::bad("invalid-profile-fields"))?;
         let candidate = format!(
             "profile-{}.staged",
             security::token().map_err(|_| ApiError::internal())?
@@ -983,7 +1018,7 @@ fn save_profile(state: &State, input: Profile) -> Api {
     if result.as_ref().is_ok_and(|result| result["ok"] == true) {
         if let Ok(keys) = state.files.private.entries("loco-", ".der") {
             for previous in keys {
-                if previous != key_name
+                if state.files.private_path.join(&previous) != key_path
                     && previous.len() == 73
                     && previous[5..69].bytes().all(|byte| byte.is_ascii_hexdigit())
                 {

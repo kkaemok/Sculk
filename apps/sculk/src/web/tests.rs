@@ -312,6 +312,54 @@ async fn profile_browser_keeps_exact_ids_and_requires_independent_pin_and_owner_
         .await;
     assert_eq!(saved.code, 200);
     assert_eq!(saved.value["ok"], true);
+    let legacy_device = fixture.state.files.private_path.join("legacy-device");
+    sculk_client::auth::DeviceIdentity::load_or_create(&legacy_device).unwrap();
+    let legacy_key = fixture.state.files.private_path.join("operator-public.der");
+    fixture
+        .state
+        .files
+        .private
+        .atomic("operator-public.der", key, false)
+        .unwrap();
+    let mut from_cli: Value =
+        serde_json::from_slice(&fixture.state.files.private.read(PROFILE, 16_384).unwrap())
+            .unwrap();
+    from_cli["device_file"] = json!(&legacy_device);
+    from_cli["server_key_file"] = json!(&legacy_key);
+    from_cli["protocol_profile"] = Value::Null;
+    fixture
+        .state
+        .files
+        .private
+        .atomic(PROFILE, &serde_json::to_vec(&from_cli).unwrap(), true)
+        .unwrap();
+    let resaved = fixture
+        .http(
+            "/api/profile/save",
+            Some(json!({"settings":profile,"key":null,"trust_approved":true})),
+            &headers,
+        )
+        .await;
+    assert_eq!(resaved.code, 200);
+    assert_eq!(resaved.value["ok"], true);
+    let preserved: Value =
+        serde_json::from_slice(&fixture.state.files.private.read(PROFILE, 16_384).unwrap())
+            .unwrap();
+    assert_eq!(preserved["device_file"], json!(&legacy_device));
+    assert_eq!(preserved["server_key_file"], json!(&legacy_key));
+    let mut different = profile.clone();
+    different["expected_user_id"] = "9007199254740994".into();
+    assert_eq!(
+        fixture
+            .http(
+                "/api/profile/save",
+                Some(json!({"settings":different,"key":null,"trust_approved":true})),
+                &headers
+            )
+            .await
+            .code,
+        409
+    );
     let viewed = fixture.http("/api/profile", None, &headers).await;
     assert_eq!(viewed.value["profile"]["test_room_id"], "9007199254740995");
     assert_eq!(

@@ -71,7 +71,9 @@ registered device name and identity availability are returned to the browser.
 The managed key path, device path and profile attestation are controlled by
 Sculk. An administrator must supply independent key provenance and the approved
 route list. An existing device configuration cannot be reassigned to a
-different account or profile through the browser. The first-use registration
+different account or profile through the browser. When editing an existing
+operator-owned CLI profile placed at the managed location, Sculk retains the
+configured device path and the existing key path for the same fingerprint. The first-use registration
 sequence requires approval before challenge creation and uses the existing
 bounded confirmation and login operations. Its code appears only to the
 authorizing administrator session.
