@@ -193,6 +193,7 @@ pub struct Statement {
 pub enum StatementKind {
     Reply(Expr),
     Quote(Expr, Expr),
+    Kick(Expr),
     Send(Expr, Expr),
     Set(String, Expr),
     UpdateGlobal(String, Expr, bool),

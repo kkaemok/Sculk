@@ -690,6 +690,8 @@ impl Parser<'_, '_, '_> {
                         "set requires a local variable or global counter",
                     ),
                 }
+            } else if word(&t[0], "kick") && self.registry.resolve(t, Group::Effect).is_none() {
+                self.warning_target(&t[1..], span).map(StatementKind::Kick)
             } else if word(&t[0], "warn") && self.registry.resolve(t, Group::Effect).is_none() {
                 self.warning_target(&t[1..], span).map(|member| {
                     StatementKind::Warning(

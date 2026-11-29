@@ -50,6 +50,7 @@ pub enum Operation {
     Typing,
     Forward,
     Thread,
+    Kick,
 }
 impl TextRequest {
     /// Local policy: nonempty text, at most 16 KiB UTF-8, no NUL. This is not a
@@ -237,7 +238,7 @@ impl MessageSender {
     /// Check availability before issuing a mutation, without touching the network.
     pub fn require(&self, operation: Operation) -> Result<(), SendError> {
         match operation {
-            Operation::Text | Operation::Mention | Operation::Quote => Ok(()),
+            Operation::Text | Operation::Mention | Operation::Quote | Operation::Kick => Ok(()),
             other => Err(SendError::Unsupported(other)),
         }
     }
@@ -295,6 +296,54 @@ impl MessageSender {
         self.send(room, text, kind, extra, cancel).await
     }
 
+    /// One explicitly authorized open-chat kick. Resolve the room/link binding
+    /// from CHATINFO, never from caller-supplied link IDs. No automatic retry.
+    pub async fn kick_member(
+        &self,
+        room: RoomId,
+        member: crate::read_only::RoomMemberId,
+        mut cancel: watch::Receiver<bool>,
+    ) -> Result<(), SendError> {
+        if *cancel.borrow() || cancel.has_changed().is_err() {
+            return Err(SendError::Cancelled);
+        }
+        if *self.state.borrow() != State::Authenticated
+            || self.deadline <= Instant::now()
+            || self.client.state() != crate::ConnectionState::Connected
+        {
+            return Err(SendError::NotSent);
+        }
+        let query = Packet::from_document(0, Command::new("CHATINFO").expect("constant command"), &bson::doc! {"chatId": room.get()})
+            .map_err(|_| SendError::InvalidRequest)?;
+        let response = tokio::select! {
+            biased;
+            _ = crate::recovery::cancelled(&mut cancel) => return Err(SendError::Cancelled),
+            result = tokio::time::timeout_at(self.deadline, self.client.request(query)) => result.map_err(|_| SendError::NotSent)?.map_err(|_| SendError::NotSent)?,
+        };
+        let link = kick_link(room, &response)?;
+        let packet = Packet::from_document(0, Command::new("KICKMEM").expect("constant command"), &bson::doc! {"c":room.get(),"li":link,"mid":member.get()})
+            .map_err(|_| SendError::InvalidRequest)?;
+        if *cancel.borrow() || cancel.has_changed().is_err() {
+            return Err(SendError::Cancelled);
+        }
+        if *self.state.borrow() != State::Authenticated || self.deadline <= Instant::now() {
+            return Err(SendError::NotSent);
+        }
+        let response = self.client.submit(packet).map_err(|_| SendError::NotSent)?;
+        tokio::select! {
+            biased;
+            _ = crate::recovery::cancelled(&mut cancel) => Err(SendError::DeliveryUnknown),
+            result = tokio::time::timeout_at(self.deadline, response) => {
+                let packet = result.map_err(|_| SendError::TimeoutUnknown)?.map_err(|error| match error {
+                    crate::Error::Rejected(n) => SendError::Rejected(i64::from(n as i16)),
+                    crate::Error::Timeout => SendError::TimeoutUnknown,
+                    _ => SendError::DeliveryUnknown,
+                })?;
+                kick_status(&packet)
+            }
+        }
+    }
+
     async fn send(
         &self,
         room: RoomId,
@@ -328,6 +377,48 @@ impl MessageSender {
             }
         }
     }
+}
+
+// KICKMEM fields are corroborated by node-kakao stable and Agent Messenger.
+fn kick_link(room: RoomId, packet: &Packet) -> Result<i64, SendError> {
+    if packet.command.as_str() != "CHATINFO" || packet.status != 0 {
+        return Err(SendError::NotSent);
+    }
+    let doc = body(packet).map_err(|_| SendError::NotSent)?;
+    fields(doc).map_err(|_| SendError::NotSent)?;
+    if value(doc, "status").map_err(|_| SendError::NotSent)?.is_some()
+        && integer(doc, "status").map_err(|_| SendError::NotSent)? != 0
+    {
+        return Err(SendError::NotSent);
+    }
+    let info = doc.get_document("chatInfo").map_err(|_| SendError::NotSent)?;
+    fields(info).map_err(|_| SendError::NotSent)?;
+    if integer(info, "chatId").map_err(|_| SendError::NotSent)? != room.get() {
+        return Err(SendError::NotSent);
+    }
+    let link = integer(info, "li").map_err(|_| SendError::NotSent)?;
+    if link <= 0 {
+        return Err(SendError::NotSent);
+    }
+    Ok(link)
+}
+
+fn kick_status(packet: &Packet) -> Result<(), SendError> {
+    if packet.command.as_str() != "KICKMEM" {
+        return Err(SendError::DeliveryUnknown);
+    }
+    if packet.status != 0 {
+        return Err(SendError::Rejected(i64::from(packet.status as i16)));
+    }
+    let doc = body(packet).map_err(|_| SendError::DeliveryUnknown)?;
+    fields(doc).map_err(|_| SendError::DeliveryUnknown)?;
+    if value(doc, "status").map_err(|_| SendError::DeliveryUnknown)?.is_some() {
+        let status = integer(doc, "status").map_err(|_| SendError::DeliveryUnknown)?;
+        if status != 0 {
+            return Err(SendError::Rejected(status));
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn validate_text(text: &str) -> Result<(), SendError> {

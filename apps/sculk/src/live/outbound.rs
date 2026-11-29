@@ -13,6 +13,7 @@ use tokio::sync::watch;
 pub(super) enum Outcome {
     Pending,
     Acknowledged(MessageId),
+    ModerationAcknowledged,
     Rejected(i64),
     NotSubmitted,
     Unknown,
@@ -54,7 +55,7 @@ impl EventWrites {
             if outcomes.len() >= self.admission.limit()
                 || outcomes
                     .last()
-                    .is_some_and(|value| !matches!(value, Outcome::Acknowledged(_)))
+                    .is_some_and(|value| !matches!(value, Outcome::Acknowledged(_) | Outcome::ModerationAcknowledged))
             {
                 return Err(OutboundError::NotSent);
             }
@@ -75,6 +76,7 @@ impl EventWrites {
         let result = request.await;
         let observed = match &result {
             Ok(OutboundReceipt::ServerAcknowledged(receipt)) => Outcome::Acknowledged(receipt.id),
+            Ok(OutboundReceipt::ModerationAcknowledged) => Outcome::ModerationAcknowledged,
             Err(OutboundError::Rejected(status)) => Outcome::Rejected(*status),
             Err(OutboundError::NotSent | OutboundError::Unavailable | OutboundError::Cancelled) => {
                 Outcome::NotSubmitted
@@ -89,6 +91,13 @@ impl EventWrites {
 }
 
 impl Outbound for EventWrites {
+    fn kick_member<'a>(&'a self, room: RoomId, member: sculk_bot::RoomMemberId, cancel: watch::Receiver<bool>) -> BoxFuture<'a, Result<OutboundReceipt, OutboundError>> {
+        if room != self.admission.room() {
+            return Box::pin(async { Err(OutboundError::NotSent) });
+        }
+        Box::pin(self.attempt(self.adapter.kick_member(room, member, cancel)))
+    }
+
     fn send<'a>(
         &'a self,
         room: RoomId,

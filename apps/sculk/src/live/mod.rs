@@ -1078,6 +1078,10 @@ impl<'a> Runner<'a> {
                     }
                     self.echoes.push_back(id);
                 }
+                Outcome::ModerationAcknowledged => {
+                    acknowledged += 1;
+                    self.health.writes = self.health.writes.saturating_add(1);
+                }
                 Outcome::StorageFailed => {
                     self.progress.stage.set(Stage::Checkpoint);
                     self.health("write-fence-failed");

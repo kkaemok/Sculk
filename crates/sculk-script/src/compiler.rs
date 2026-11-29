@@ -45,6 +45,7 @@ pub(crate) enum Expression {
 pub(crate) enum Operation {
     Reply(Expression),
     Quote(Expression, Expression),
+    Kick(Expression),
     Send(Expression, Expression),
     Set(usize, Expression),
     UpdateGlobal(Arc<str>, Expression, bool),
@@ -1038,6 +1039,18 @@ impl Semantic<'_, '_> {
                 }
                 StatementKind::DeleteState(name, ty) => {
                     self.emit(span, Operation::DeleteState(name.as_str().into(), *ty))
+                }
+                StatementKind::Kick(target) => {
+                    if !self.kind.has_message() || self.return_type.is_some() {
+                        self.d.push(span, Category::Scope, "kick requires a room message actor");
+                        continue;
+                    }
+                    let Some((target, ty)) = self.expr(target, 1) else { continue; };
+                    if !matches!(ty, Type::Integer | Type::Domain(crate::DomainType::RoomMember) | Type::Optional(crate::OptionalType::Domain(crate::DomainType::RoomMember))) {
+                        self.d.push(span, Category::Type, "kick requires an exact integer ID or a room member");
+                        continue;
+                    }
+                    self.emit(span, Operation::Kick(target));
                 }
                 StatementKind::Warning(member, amount) => {
                     if !self.kind.has_message() || self.return_type.is_some() {

@@ -686,6 +686,7 @@ enum Action<'a> {
     Return(Option<Value>),
     Reply(&'a Expression),
     Quote(&'a Expression, &'a Expression),
+    Kick(&'a Expression),
     Send(&'a Expression, &'a Expression),
     Wait(Duration),
     Log(&'static str, &'a str),
@@ -736,6 +737,7 @@ impl Frame {
             Operation::Log(level, text) => return Ok(Action::Log(level, text)),
             Operation::Reply(expr) => return Ok(Action::Reply(expr)),
             Operation::Quote(target, text) => return Ok(Action::Quote(target, text)),
+            Operation::Kick(target) => return Ok(Action::Kick(target)),
             Operation::Send(value, room) => return Ok(Action::Send(value, room)),
             Operation::Addon(entry, args) => return Ok(Action::Addon(entry, args)),
             Operation::Stop => return Ok(Action::Stop),
@@ -988,6 +990,26 @@ impl CompiledScripts {
                         let reply = ctx.reply(&text).await;
                         reply.map_err(|e| failure(RuntimeError::Outbound(e)))?;
                         execution.replies += 1;
+                    }
+                    Action::Kick(target) => {
+                        let room = ctx.room().ok_or_else(|| failure(RuntimeError::Context))?;
+                        let target = eval(target, ctx, &frame.locals, &mut budget).map_err(failure)?.owned(limits).map_err(failure)?;
+                        let target = match target {
+                            Value::Domain(ref domain) => match &**domain {
+                                crate::DomainValue::Optional(_, Some(value)) => value.clone(),
+                                _ => target,
+                            },
+                            _ => target,
+                        };
+                        let member = match target {
+                            Value::Integer(id) => sculk_bot::RoomMemberId::new(id).map_err(|_| failure(RuntimeError::Argument))?,
+                            Value::Domain(domain) => match &*domain {
+                                crate::DomainValue::RoomMember(member) if member.room == room => member.id,
+                                _ => return Err(failure(RuntimeError::Outbound(OutboundError::NotSent))),
+                            },
+                            _ => return Err(failure(RuntimeError::Outbound(OutboundError::NotSent))),
+                        };
+                        ctx.kick_member(room, member).await.map_err(|error| failure(RuntimeError::Outbound(error)))?;
                     }
                     Action::Quote(target, e) => {
                         let target =

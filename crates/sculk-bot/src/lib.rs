@@ -250,6 +250,8 @@ pub enum OutboundReceipt {
     MockAccepted,
     /// The authenticated peer acknowledged one WRITE with room-bound evidence.
     ServerAcknowledged(TextReceipt),
+    /// A correlated KICKMEM acknowledgment, not a message/log receipt.
+    ModerationAcknowledged,
 }
 /// No raw payload/error source is included in default diagnostics.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -283,6 +285,16 @@ pub trait Outbound: Send + Sync {
         text: &'a str,
         cancel: watch::Receiver<bool>,
     ) -> BoxFuture<'a, Result<OutboundReceipt, OutboundError>>;
+
+    /// Submit one room-scoped moderation request. Default adapters refuse it.
+    fn kick_member<'a>(
+        &'a self,
+        _room: RoomId,
+        _member: RoomMemberId,
+        _cancel: watch::Receiver<bool>,
+    ) -> BoxFuture<'a, Result<OutboundReceipt, OutboundError>> {
+        Box::pin(async { Err(OutboundError::Unavailable) })
+    }
 
     /// Submit validated structured content. Older text-only adapters refuse it.
     fn send_message<'a>(
@@ -452,6 +464,23 @@ impl Context {
             .build()
             .map_err(|_| OutboundError::NotSent)?;
         self.send_structured(source.room, &message).await
+    }
+
+    /// Script actor must have the explicitly configured room-local permission.
+    /// The peer independently enforces the bot account's moderation role.
+    pub async fn kick_member(&self, room: RoomId, member: RoomMemberId) -> Result<OutboundReceipt, OutboundError> {
+        if self.is_cancelled() {
+            return Err(OutboundError::Cancelled);
+        }
+        if self.room() != Some(room) || !self.has_permission(&PermissionId::new("moderation.kick").expect("constant permission")) {
+            return Err(OutboundError::NotSent);
+        }
+        let mut cancel = self.cancel.clone();
+        tokio::select! {
+            biased;
+            _ = runtime::cancelled(&mut cancel) => Err(OutboundError::DeliveryUnknown),
+            result = self.outbound.kick_member(room, member, self.cancel.clone()) => result,
+        }
     }
 
     /// Send a structured message through the same attempt fence as plain text.

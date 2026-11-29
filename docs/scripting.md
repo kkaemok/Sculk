@@ -686,3 +686,14 @@ previous ID when supplied. It does not fetch pre-start chat history.
 A reconnect, known gap, malformed message or room reactivation invalidates
 cached history. Messages exceeding 64 KiB are not cached. Quoted replies use
 the existing room-scoped structured send path and write policy. The remaining-text argument preserves multiword replies.
+
+## Open-chat moderation
+
+```vb
+command !강퇴 <id: integer>:
+    permission: moderation.kick
+    trigger:
+        kick arg-1
+```
+
+The `kick` effect requires an explicit `moderation.kick` permission for the current actor and room, and live writes. The bot account must have the KakaoTalk host/co-host role. It accepts an exact positive integer ID or a room-scoped member (including an available optional member). The client resolves the open link via CHATINFO and sends one KICKMEM request; it does not retry ambiguous delivery or pretend a message log ID exists. A kick consumes one existing per-event write slot. Exact protocol fields are corroborated by node-kakao stable and Agent Messenger; live Sculk compatibility is not verified. Whether the peer accepts a departed user ID remains unverified. No local blocklist entry is misrepresented as a server kick.
