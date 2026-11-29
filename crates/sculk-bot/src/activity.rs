@@ -2,6 +2,7 @@
 use crate::{
     Event, MembershipKind, MessageId, MessageType, RegistrationError, RoomId, RoomMemberId,
 };
+use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     sync::Mutex,
@@ -11,7 +12,7 @@ use time::{OffsetDateTime, UtcOffset};
 
 const RECENT: usize = 4096;
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct MemberActivity {
     pub messages: u64,
     pub images: u64,
@@ -37,7 +38,7 @@ pub struct RoomActivity {
     pub saturated: bool,
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, Serialize, Deserialize)]
 struct Window {
     key: i64,
     count: u64,
@@ -59,7 +60,7 @@ impl Window {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
 struct Member {
     observations: MemberActivity,
     day: Window,
@@ -82,8 +83,20 @@ struct State {
     order: VecDeque<(RoomId, MessageId)>,
 }
 
-/// Host-owned, opt-in activity totals for authorized rooms. Storage is bounded
-/// and intentionally in memory. Time windows use the configured UTC offset.
+/// Versioned room snapshot for host-owned persistence. No message content.
+#[derive(Serialize, Deserialize)]
+pub struct ActivitySnapshot {
+    version: u8,
+    offset_minutes: i16,
+    started_ms: i64,
+    messages: Window,
+    saturated: bool,
+    members: Vec<(i64, Member)>,
+    recent: Vec<i64>,
+}
+
+/// Host-owned, opt-in activity totals for authorized rooms. The SDK keeps
+/// bounded memory; a host may persist and restore room snapshots.
 pub struct Activity {
     state: Mutex<State>,
     capacity: usize,
@@ -129,6 +142,112 @@ impl Activity {
             offset: UtcOffset::from_whole_seconds(i32::from(offset_minutes) * 60)
                 .map_err(|_| RegistrationError::Invalid)?,
         })
+    }
+
+    pub fn snapshot_room(&self, room: RoomId) -> Result<ActivitySnapshot, RegistrationError> {
+        let state = self.state.lock().map_err(|_| RegistrationError::Invalid)?;
+        let scoped = state.rooms.get(&room).ok_or(RegistrationError::Invalid)?;
+        let mut members: Vec<_> = scoped
+            .members
+            .iter()
+            .map(|(id, member)| {
+                (
+                    id.get(),
+                    Member {
+                        observations: member.observations,
+                        day: member.day,
+                        week: member.week,
+                        month: member.month,
+                    },
+                )
+            })
+            .collect();
+        members.sort_unstable_by_key(|(id, _)| *id);
+        Ok(ActivitySnapshot {
+            version: 1,
+            offset_minutes: (self.offset.whole_seconds() / 60) as i16,
+            started_ms: scoped.started_ms,
+            messages: scoped.messages,
+            saturated: scoped.saturated,
+            members,
+            recent: state
+                .order
+                .iter()
+                .filter(|(candidate, _)| *candidate == room)
+                .map(|(_, id)| id.get())
+                .collect(),
+        })
+    }
+
+    pub fn restore_room(
+        &self,
+        room: RoomId,
+        snapshot: ActivitySnapshot,
+    ) -> Result<(), RegistrationError> {
+        if snapshot.version != 1
+            || snapshot.members.len() > self.capacity
+            || snapshot.recent.len() > RECENT
+            || snapshot.started_ms < 0
+        {
+            return Err(RegistrationError::Invalid);
+        }
+        let same_offset = i32::from(snapshot.offset_minutes) * 60 == self.offset.whole_seconds();
+        let mut members = HashMap::new();
+        for (id, mut member) in snapshot.members {
+            let id = RoomMemberId::new(id).map_err(|_| RegistrationError::Invalid)?;
+            if !same_offset {
+                member.day = Window::default();
+                member.week = Window::default();
+                member.month = Window::default();
+            }
+            if members.insert(id, member).is_some() {
+                return Err(RegistrationError::Duplicate);
+            }
+        }
+        let mut recent = Vec::new();
+        let mut unique = HashSet::new();
+        for id in snapshot.recent {
+            let id = MessageId::new(id).map_err(|_| RegistrationError::Invalid)?;
+            if !unique.insert(id) {
+                return Err(RegistrationError::Duplicate);
+            }
+            recent.push((room, id));
+        }
+        let mut state = self.state.lock().map_err(|_| RegistrationError::Invalid)?;
+        let old_count = state
+            .rooms
+            .get(&room)
+            .ok_or(RegistrationError::Invalid)?
+            .members
+            .len();
+        if state.count - old_count + members.len() > self.capacity {
+            return Err(RegistrationError::Limit);
+        }
+        state.count = state.count - old_count + members.len();
+        state.rooms.insert(
+            room,
+            Room {
+                messages: if same_offset {
+                    snapshot.messages
+                } else {
+                    Window::default()
+                },
+                members,
+                saturated: snapshot.saturated,
+                started_ms: snapshot.started_ms,
+            },
+        );
+        state.recent.retain(|(candidate, _)| *candidate != room);
+        state.order.retain(|(candidate, _)| *candidate != room);
+        for key in recent {
+            if state.order.len() == RECENT {
+                let oldest = state.order.pop_front().expect("bounded window");
+                state.recent.remove(&oldest);
+            }
+            state.recent.insert(key);
+            state.order.push_back(key);
+        }
+        Ok(())
     }
 
     fn windows(&self, ms: i64) -> Option<(i64, i64, i64)> {

@@ -460,6 +460,27 @@ impl Tracker {
         Ok(())
     }
 
+    /// Resume a best-effort stream at a verified watermark without replay.
+    /// The cursor never moves backward, even when the peer's watermark is stale.
+    pub fn resume_live_at(
+        &mut self,
+        watermark: Option<MessageId>,
+        store: &mut impl CheckpointStore,
+    ) -> Result<(), Error> {
+        if self.active.is_some() {
+            return Err(Error::Boundary);
+        }
+        let next = Cursor(watermark.map_or(0, MessageId::get).max(self.cursor.get()));
+        if next != self.cursor {
+            store
+                .commit(self.room, self.cursor, next)
+                .map_err(|_| Error::Storage)?;
+            self.cursor = next;
+        }
+        self.gap = Gap::None;
+        Ok(())
+    }
+
     /// Classify without marking a message processed. Processing failure must not
     /// populate the dedup set or advance the cursor.
     pub fn observe(&self, message: &Message) -> Result<Observation, Error> {
@@ -494,7 +515,7 @@ impl Tracker {
         message: &Message,
         store: &mut impl CheckpointStore,
     ) -> Result<(), Error> {
-        if self.active.is_some() || self.gap != Gap::None {
+        if self.active.is_some() {
             return Err(Error::Boundary);
         }
         if self.observe(message)? != Observation::New {
@@ -505,6 +526,7 @@ impl Tracker {
             .commit(self.room, self.cursor, next)
             .map_err(|_| Error::Storage)?;
         self.cursor = next;
+        self.gap = Gap::None;
         self.remember(message.id);
         Ok(())
     }

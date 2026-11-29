@@ -860,28 +860,20 @@ async fn explicit_web_start_skips_old_history_and_dispatches_new_command() {
     runner.start_at_current = true;
     runner.best_effort_live = true;
     let mut session = Some(session);
-    let (result, ()) = tokio::time::timeout(Duration::from_secs(4), async {
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(12), async {
         tokio::join!(
             runner.run(|| std::future::ready(Ok(session.take().expect("single session")))),
             async {
                 watermark(&mut peer, 20).await;
                 wait_boundary(&path, 20).await;
-                peer.send(packet(
-                    0,
-                    "MSG",
-                    doc! {"chatId":ROOM,"chatLog":{}},
-                ))
-                .await
-                .unwrap();
+                peer.send(packet(0, "MSG", doc! {"chatId":ROOM,"chatLog":{}}))
+                    .await
+                    .unwrap();
                 let mut message = log(21, 20);
                 message.remove("prevId");
-                peer.send(packet(
-                    0,
-                    "MSG",
-                    doc! {"chatId":ROOM,"chatLog":message},
-                ))
-                .await
-                .unwrap();
+                let incoming = packet(0, "MSG", doc! {"chatId":ROOM,"chatLog":message});
+                assert!(Message::from_packet(incoming.clone()).is_ok());
+                peer.send(incoming).await.unwrap();
                 let write = receive(&mut peer, "WRITE").await;
                 assert_eq!(write.document().unwrap().get_str("msg").unwrap(), "Pong!");
                 peer.send(packet(

@@ -356,7 +356,11 @@ fn best_effort_live_acknowledges_observed_ids_without_a_predecessor() {
         .unwrap();
     assert_eq!(store.load(room()).unwrap(), cursor(ID + 30));
     tracker.suspect_gap();
-    assert!(tracker
+    tracker
         .acknowledge_observed_live(&live(ID + 40, ID + 30), &mut store)
-        .is_err());
+        .unwrap();
+    tracker
+        .resume_live_at(Some(MessageId::new(ID + 50).unwrap()), &mut store)
+        .unwrap();
+    assert_eq!(store.load(room()).unwrap(), cursor(ID + 50));
 }

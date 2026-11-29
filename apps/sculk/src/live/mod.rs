@@ -173,7 +173,7 @@ fn execute(
                         trigger,
                         reload,
                         observe: None,
-                        start_at_current: false,
+                        start_at_current: true,
                     },
                 )
                 .await
@@ -249,7 +249,7 @@ impl RunSetup {
             allow_multiple,
         } = policy;
         let live = &host.config.live;
-        let state = if durable {
+        let mut state = if durable {
             let directory = host.directory.join(
                 live.checkpoint_dir
                     .as_ref()
@@ -276,6 +276,7 @@ impl RunSetup {
         let (mut bot, program) = compile(state.counters.clone())?;
         let activity = host.config.statistics.open(&[room])?;
         if let Some(activity) = &activity {
+            state.attach_activity(activity.clone())?;
             bot.activity(activity.clone());
         }
         let directory = if live.member_directory {
@@ -717,18 +718,18 @@ impl<'a> Runner<'a> {
         self.progress.stage.set(Stage::Synchronization);
         let value = through.map_or(0, MessageId::get);
         let current = self.room.cursor().get();
-        if value < current {
-            return Err(RuntimeError::Continuity.into());
-        }
-        if value < self.state.attempted.get() {
-            return Err(RuntimeError::UnreconciledWrite.into());
-        }
-        if self.start_at_current && self.state.attempted.get() <= self.state.committed.get() {
+        if self.best_effort_live {
+            // Never replay messages that arrived while disconnected. A durable
+            // attempted event remains fenced even if its delivery was unknown.
             self.room
                 .tracker_mut()
-                .start_live_at(through, &mut self.state.staged)?;
+                .resume_live_at(through, &mut self.state.staged)?;
             self.persist(false).await?;
             self.health("live-start-boundary");
+        } else if value < current {
+            return Err(RuntimeError::Continuity.into());
+        } else if value < self.state.attempted.get() {
+            return Err(RuntimeError::UnreconciledWrite.into());
         } else if value == current || !self.state.initialized {
             self.room.tracker_mut().align_watermark(
                 through,
@@ -886,6 +887,11 @@ impl<'a> Runner<'a> {
                     }
                     self.health("lagged");
                     self.notify(Event::Lagged(count)).await?;
+                    if self.best_effort_live {
+                        // The receiver can resume at its oldest retained push.
+                        // Do not discard it by jumping to the room watermark.
+                        continue;
+                    }
                     if let Some(step) = self.reconcile().await? {
                         return Ok(step);
                     }
@@ -895,13 +901,8 @@ impl<'a> Runner<'a> {
                 Err(error) => return Err(error.into()),
             };
             let mut observation = self.room.tracker().observe(&message)?;
-            if self.best_effort_live
+            if !self.best_effort_live
                 && observation == Observation::New
-                && self.room.tracker().gap() == Gap::None
-                && message.previous_id() != Some(self.room.cursor().get())
-            {
-                self.health("live-predecessor-unverified");
-            } else if observation == Observation::New
                 && (self.room.tracker().gap() != Gap::None
                     || message.previous_id() != Some(self.room.cursor().get()))
             {
