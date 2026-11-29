@@ -14,7 +14,7 @@ const ko = {
   attest:"검증한 프로필 기록", testMessage:"테스트 메시지", review:"전송 내용 확인", sendOnce:"한 번만 전송",
   resolveWrite:"결과 불명 전송 검토 완료", approveWrites:"이번 실행에서 로드된 스크립트가 이 방에 전송하도록 승인합니다.",
   command:"검증할 명령어 (선택)", startRuntime:"봇 시작 또는 명령어 검증", members:"멤버 스냅샷 조회",
-  listRooms:"계정 채팅방 조회", roomScope:"선택한 방에서만 스크립트를 실행합니다. 조회는 읽기 전용입니다.",
+  listRooms:"계정 채팅방 조회", roomScope:"최대 16개 방을 선택한 후 인증에서 봇을 시작하세요. 승인된 방은 실행 중에도 켜거나 끌 수 있습니다.",
   listing:"채팅방 목록", files:"스크립트 파일", open:"열기", create:"새 파일", rename:"이름 변경", delete:"삭제",
   filename:"파일명", find:"다음 찾기", save:"저장", validate:"검증", reload:"실행 중인 스크립트 다시 로드",
   accountId:"정확한 계정 ID", appVersion:"앱 버전", osVersion:"OS 버전", apiLevel:"API 레벨", deviceName:"기기 이름",
@@ -23,6 +23,7 @@ const ko = {
   approveTrust:"이 공개키를 독립적으로 검증했고 모든 엔드포인트를 승인했습니다.",
   saveProfile:"검증 후 설정 저장", preflight:"네트워크 사전 확인", protocolCommand:"프로토콜 명령", refresh:"새로고침",
   runtimePolicy:"런타임 정책",allowPolicyWrites:"실행 때 별도로 승인한 스크립트 전송을 허용합니다.",
+  memberDirectory:"멘션 및 멤버 검색에 필요한 채팅방 멤버 정보 조회를 활성화합니다.",
   prefixPolicy:"선택한 방의 접두사 (줄마다 하나, 비워 두면 기존 설정 유지)",savePolicy:"런타임 정책 저장",
   export:"정제 JSON 내보내기", time:"시각", result:"결과", generation:"연결 세대",
 };
@@ -32,6 +33,7 @@ const text = (en, korean) => language.current === "ko" ? korean : en;
 const local = key => (language.current === "ko" && ko[key]) || original.get(key) || key;
 let csrf = null, setupRequired = false, view = "overview", editor = { name:null, version:null, dirty:false }, review = null;
 let profile = null, status = null, accountView = null, timer = null, polling = false, noticeTimer = null;
+let chosenRooms = new Set();
 
 function notify(message) {
   q("notice").textContent = message;
@@ -48,6 +50,16 @@ const errors = {
   "script-changed-externally-reopen-before-saving":["The script changed on disk. Reopen it before saving.","파일이 외부에서 변경됐습니다. 다시 연 뒤 저장하세요."],
   "complete-identity-room-receive-and-send-tests-first":["Finish identity, room, controlled receive and acknowledged-send tests first.","먼저 계정·방·수신·전송 ACK 검증을 완료하세요."],
   "registered-device-profile-cannot-be-replaced":["This registered device is bound to the current account and profile.","등록된 기기는 현재 계정 및 프로필에 연결돼 있습니다."],
+  "invalid-room-scope":["Choose 1–16 listed rooms. Controlled commands must use the verified room.","조회한 채팅방을 1~16개 선택하세요. 명령어 검증은 검증 대상 방만 사용합니다."],
+  "room-not-approved":["Room is outside this run's approved scope.","이번 실행에서 승인되지 않은 채팅방입니다."],
+  "multi-room-runtime-not-active":["Multi-room runtime is not active.","다중 채팅방 런타임이 실행 중이지 않습니다."],
+  "checkpoint-not-configured":["Configure live.checkpoint_dir.","live.checkpoint_dir 설정이 필요합니다."],
+  "checkpoint-state-unavailable":["Cannot open durable state. Check permissions, locks, checkpoint integrity and storage.","복구 상태를 열 수 없습니다. 경로 권한, 잠금 파일, 체크포인트 무결성 및 저장소를 확인하세요."],
+  "script-setup-failed":["Script compilation or registration failed. Check Scripts diagnostics.","스크립트 컴파일 또는 등록 실패. 스크립트 진단을 확인하세요."],
+  "activity-setup-failed":["Activity configuration failed.","활동 통계 설정에 실패했습니다."],
+  "invalid-host-configuration":["Invalid sculk.toml configuration.","sculk.toml 설정을 확인하세요."],
+  "runtime-setup-worker-failed":["Runtime setup worker failed.","런타임 초기화 작업에 실패했습니다."],
+  "profile-attestation-required":["Complete the selected room's validation first.","선택한 채팅방의 검증을 먼저 완료하세요."],
   "test-send-review-missing-or-expired":["Review the exact message again before sending.","보낼 메시지를 다시 확인하세요."],
 };
 function describe(code) { const pair = errors[code]; return pair ? text(...pair) : String(code || "request-failed"); }
@@ -133,6 +145,7 @@ async function selectView(selected) {
   if (selected === "configuration") {
     await loadProfile();
     q("policy").elements.writes.checked = Boolean(status?.write_policy);
+    q("policy").elements.member_directory.checked = Boolean(status?.member_directory);
   }
   if (selected === "rooms" || selected === "authentication") await poll();
 }
@@ -184,7 +197,7 @@ function draw() {
   q("resolve-write").hidden = !status.unresolved_test_write;
   q("receive").disabled = operation?.phase !== "ready" || operation.busy;
   q("attest").disabled = !operation?.milestones?.write_acknowledged || !operation?.milestones?.controlled_message || operation.busy;
-  fill(q("last-action"),operation?.action !== "none" && operation ? `${operation.action} · ${operation.outcome}` : "");
+  fill(q("last-action"),operation && (operation.action !== "none" || operation.phase === "failed") ? `${operation.action} · ${describe(operation.outcome)}` : "");
   fill(q("active-script"),operation?.running ? `${text("Active handlers","실행 중인 핸들러")} ${stable.handlers} · ${stable.reload_result || status.operation.stage}` : text("Runtime inactive","실행 중인 봇 없음"));
   q("reload-script").disabled = !operation?.running;
   const room = accountView?.selected;
@@ -199,13 +212,39 @@ function draw() {
   fill(q("listing-status"),listing ? (listing.complete ? text("Complete snapshot","전체 스냅샷") : `${text("Partial snapshot","부분 조회")} · ${listing.limit || "—"}`) : "");
   if (view === "rooms") {
     q("room-list").replaceChildren();
-    for (const item of listing?.rooms || []) {
+    const runtimeRooms = accountView?.runtime_rooms || [];
+    const listed = new Map((listing?.rooms || []).map(item => [String(item.id), item]));
+    if (room?.id) listed.set(String(room.id), {...listed.get(String(room.id)), ...room});
+    for (const entry of runtimeRooms) if (!listed.has(entry.id)) listed.set(entry.id, entry);
+    fill(q("room-selection-count"),operation?.running
+      ? text("Active rooms: ","활성 채팅방: ") + runtimeRooms.filter(item => item.active).length
+      : text("Selected rooms: ","선택한 채팅방: ") + chosenRooms.size + " / 16");
+    for (const item of listed.values()) {
       const entry = document.createElement("div");
       entry.className = "actions";
       const line = document.createElement("span"), select = document.createElement("button");
       fill(line,`${item.id} · ${item.type ?? "—"} · ${item.member_count ?? "—"}`);
-      fill(select,text("Use ID in settings","설정에 ID 입력"));
-      select.addEventListener("click",run(async () => { await selectView("configuration"); q("settings").elements.test_room_id.value = item.id; }));
+      const id = String(item.id);
+      if (item.name) fill(line,`${item.name} · ${id} · ${item.member_count ?? "—"}`);
+      const current = runtimeRooms.find(entry => entry.id === id);
+      const selected = operation?.running ? Boolean(current?.enabled) : chosenRooms.has(id);
+      fill(select,operation?.running
+        ? (current?.enabled ? (current.active ? text("Disable","비활성화") : text("Enabling…","활성화 중…")) : text("Enable","활성화"))
+        : (selected ? text("Selected · Remove","선택됨 · 해제") : text("Select","선택")));
+      select.setAttribute("aria-pressed",String(selected));
+      select.disabled = operation?.running ? !current : operation?.phase !== "ready" || Boolean(operation?.busy);
+      select.addEventListener("click",run(async () => {
+        if (operation?.running) {
+          if (!ask("Change this approved room's runtime state?","이 승인된 채팅방의 실행 상태를 변경할까요?")) return;
+          await api("/api/runtime/room",{room:id,enabled:!current.enabled,confirm:true});
+          await poll();
+        } else {
+          if (chosenRooms.has(id)) chosenRooms.delete(id);
+          else if (chosenRooms.size < 16) chosenRooms.add(id);
+          else throw new Error(describe("invalid-room-scope"));
+          draw();
+        }
+      }));
       entry.append(line,select); q("room-list").append(entry);
     }
   }
@@ -367,6 +406,7 @@ on("account",async () => {
     account_approved:e.account_approved.checked,room_approved:e.room_approved.checked};
   e.password.value = ""; e.account_approved.checked = false; e.room_approved.checked = false;
   dropReview(); accountView = null;
+  chosenRooms = new Set([fields.room]);
   await api("/api/account/start",fields); await poll();
 },"submit");
 for (const [id,path] of [
@@ -401,9 +441,11 @@ on("submit-write",async () => {
 });
 on("activate",async () => {
   const form = q("activate"), writes = form.elements.writes.checked, trigger = form.elements.trigger.value || null;
-  if (!ask("Activate the selected room with the displayed write scope?","표시된 권한으로 선택한 채팅방을 활성화할까요?")) return;
+  const rooms = trigger ? [String(profile.test_room_id)] : [...chosenRooms];
+  if (!rooms.length) throw new Error(describe("invalid-room-scope"));
+  if (!ask("Activate these rooms with the displayed write scope?\n" + rooms.join("\n"),"표시된 권한으로 다음 채팅방을 활성화할까요?\n" + rooms.join("\n"))) return;
   form.reset();
-  await api("/api/runtime/start",{writes,confirm:true,trigger}); await poll();
+  await api("/api/runtime/start",{writes,confirm:true,trigger,rooms}); await poll();
 },"submit");
 on("settings",async () => {
   const e = q("settings").elements, settings = {};
@@ -430,7 +472,7 @@ on("policy",async () => {
   const e=q("policy").elements;
   const prefixes=e.prefixes.value.split("\n").filter(prefix=>prefix.length>0);
   if (!ask("Apply this policy to the configured runtime? Each live run still needs explicit consent.","선택한 런타임에 이 정책을 적용할까요? 실행마다 별도 승인이 필요합니다.")) return;
-  await api("/api/runtime/policy",{writes:e.writes.checked,prefixes:prefixes.length?prefixes:null,confirm:true});
+  await api("/api/runtime/policy",{writes:e.writes.checked,member_directory:e.member_directory.checked,prefixes:prefixes.length?prefixes:null,confirm:true});
   notify(text("Runtime policy saved.","런타임 정책을 저장했습니다.")); await poll();
 },"submit");
 on("open-script",async () => openScript(q("script-list").value));

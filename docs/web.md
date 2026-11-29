@@ -84,9 +84,14 @@ receive, send and command dispatch have independent results. The room metadata
 check validates the selected room ID and read response. The protocol evidence
 does not establish server management roles. The browser can retrieve a bounded
 account room listing and a partial or complete member snapshot for the selected
-room. The selected test room is fixed per authorized run. Choose a different
-room in the profile after disconnecting. Other rooms are never activated
-implicitly.
+room. The test room remains fixed for the controlled receive/send/command
+checks. For regular bot operation, list rooms in the authenticated console,
+select up to 16 room IDs, then explicitly approve that exact scope when
+starting. One authenticated LOCO session drives all approved rooms.
+In the room list, disable or re-enable approved rooms without reconnecting.
+New, unapproved rooms require a new explicitly authorized run. Disabled
+rooms never dispatch messages; re-enabling reconciles their history read-only
+before resuming live processing.
 
 One-shot send review freezes the exact destination and text behind an expiring
 one-use ticket. The write ledger stores only its room and outcome and is
@@ -142,3 +147,7 @@ trust. Entrypoint execution forwards SIGTERM directly to the native binary.
 Native Linux CI builds the web feature on x86-64 and AArch64. Panel deployment,
 actual KakaoTalk compatibility and an Oracle soak require their own tests.
 [Ubuntu and SSH](ubuntu.md) · [Hydrodactyl/Pterodactyl Egg](../deploy/hydrodactyl/README.md)
+
+### Room checkpoint layout
+
+New rooms use `live.checkpoint_dir/room-<id>` for durable checkpoints and write fences. The existing flat checkpoint stays in place for its original room. Never delete old recovery or write-attempt state. Invalid legacy state, stale locks, and ambiguous unbound write directories require operator inspection. The web bot processes up to 16 explicitly approved rooms with independent checkpoints and a shared SQLite state and account-wide rate limit. CLI and controlled command validation remain single-room.

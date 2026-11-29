@@ -95,10 +95,10 @@
       <div class="surface">
         <h2 data-i="selectedRoom">Authorized room ID</h2><dl id="room-details" class="status-list"></dl>
         <div class="actions"><button id="members" data-i="members">Read member snapshot</button><button id="list-rooms" data-i="listRooms">List account rooms</button></div>
-        <p class="muted" data-i="roomScope">Only the selected room can run scripts. Listing requests are read-only.</p>
+        <p class="muted" data-i="roomScope">Select up to 16 rooms, then start the bot under Authentication. Approved rooms can be enabled or disabled during the run.</p>
         <p id="snapshot-status" class="muted"></p>
       </div>
-      <div class="surface"><h2 data-i="listing">Room listing</h2><p id="listing-status" class="muted"></p><div id="room-list"></div></div>
+      <div class="surface"><h2 data-i="listing">Room listing</h2><p id="listing-status" class="muted"></p><p id="room-selection-count" class="muted"></p><div id="room-list"></div></div>
     </section>
     <section id="scripts" class="view" hidden>
       <h1 data-i="scripts">Scripts</h1>
@@ -148,6 +148,7 @@
         <h2 data-i="runtimePolicy">Runtime policy</h2>
         <form id="policy">
           <label class="check"><input type="checkbox" name="writes"><span data-i="allowPolicyWrites">Allow script writes when separately authorized for a run.</span></label>
+          <label class="check"><input type="checkbox" name="member_directory"><span data-i="memberDirectory">Enable room member snapshots for structured mentions and member lookup.</span></label>
           <label><span data-i="prefixPolicy">Selected-room prefixes, one per line (leave blank to keep current settings)</span><textarea name="prefixes" rows="3"></textarea></label>
           <button class="primary" type="submit" data-i="savePolicy">Save runtime policy</button>
         </form>

@@ -9,7 +9,7 @@ use crate::{
     session::{AuthError, Session, State},
     synchronization::{self, CheckpointStore, Cursor, Page, Request, Tracker},
 };
-use std::{future::Future, time::Duration};
+use std::{future::Future, sync::Arc, time::Duration};
 use tokio::sync::watch;
 
 /// Conservative classification: ambiguous LOGINLIST/overall timeouts, TLS trust,
@@ -80,6 +80,7 @@ impl Default for Budget {
 pub struct Room {
     room: RoomId,
     session: Option<Session>,
+    shared_session: Option<Arc<Session>>,
     events: Option<Events>,
     tracker: Tracker,
     budget: Budget,
@@ -104,6 +105,7 @@ impl Room {
         Ok(Self {
             room,
             session: None,
+            shared_session: None,
             events: None,
             tracker: Tracker::new(room, dedup_capacity, store)?,
             budget,
@@ -124,8 +126,41 @@ impl Room {
     }
     /// Actual current session observation, without starting authentication.
     pub fn session_state(&self) -> Option<State> {
-        self.session.as_ref().map(Session::state)
+        self.current_session().map(Session::state)
     }
+    fn current_session(&self) -> Option<&Session> {
+        self.session.as_ref().or(self.shared_session.as_deref())
+    }
+
+    /// Attach a verified account session owned by an external multi-room driver.
+    /// The driver must subscribe once before attaching rooms, verify each room
+    /// watermark before dispatch, and detach every room before closing the peer.
+    pub fn attach_shared(&mut self, session: Arc<Session>) -> Result<(), Error> {
+        if self.closed || self.blocked {
+            return Err(Error::Intervention);
+        }
+        if self.current_session().is_some() {
+            return Err(Error::AlreadyActive);
+        }
+        if session.state() != State::Authenticated {
+            return Err(Error::InvalidSession);
+        }
+        self.tracker.abandon_page();
+        self.generation = self.generation.checked_add(1).ok_or(Error::Intervention)?;
+        self.pages_left = self.budget.pages;
+        self.messages_left = self.budget.messages;
+        self.shared_session = Some(session);
+        Ok(())
+    }
+
+    /// Detach without closing the account connection owned by the driver.
+    pub fn detach_shared(&mut self) {
+        if self.shared_session.take().is_some() {
+            self.tracker.abandon_page();
+            self.tracker.suspect_gap();
+        }
+    }
+
     /// Observe processing/dedup/gap state.
     pub fn tracker(&self) -> &Tracker {
         &self.tracker
@@ -151,6 +186,9 @@ impl Room {
     {
         if self.closed || self.blocked {
             return Err(Error::Intervention);
+        }
+        if self.shared_session.is_some() {
+            return Err(Error::AlreadyActive);
         }
         if policy.attempts > 8
             || attempt_timeout.is_zero()
@@ -224,7 +262,7 @@ impl Room {
             &bson::doc! {},
         )
         .map_err(|_| synchronization::Error::InvalidRequest)?;
-        let session = self.session.as_ref().ok_or(ReceiveError::Inactive)?;
+        let session = self.current_session().ok_or(ReceiveError::Inactive)?;
         let result = tokio::select! { biased;
             _ = crate::recovery::cancelled(&mut cancel) => Err(synchronization::Error::Cancelled),
             reply = session.request(packet) => reply.map(|_| ()).map_err(synchronization::Error::from),
@@ -237,8 +275,7 @@ impl Room {
     /// Expose a text-only handle for the current generation. A host should
     /// independently verify the selected room before enabling any WRITE.
     pub fn text_sender(&self) -> Result<crate::messaging::TextSender, crate::messaging::SendError> {
-        self.session
-            .as_ref()
+        self.current_session()
             .ok_or(crate::messaging::SendError::NotSent)?
             .text_sender()
     }
@@ -248,6 +285,7 @@ impl Room {
     /// Expired credentials remain blocked for this manager.
     pub async fn retire(&mut self) -> Result<(), crate::ShutdownError> {
         self.events = None;
+        self.detach_shared();
         self.tracker.abandon_page();
         if let Some(mut session) = self.session.take() {
             if !matches!(
@@ -274,8 +312,7 @@ impl Room {
         crate::read_only::Error,
     > {
         let session = self
-            .session
-            .as_ref()
+            .current_session()
             .ok_or(crate::session::RequestError::Unauthenticated)?;
         let room = self.room;
         let member_cancel = cancel.clone();
@@ -296,8 +333,7 @@ impl Room {
         cancel: watch::Receiver<bool>,
     ) -> Result<Option<MessageId>, Error> {
         Ok(self
-            .session
-            .as_ref()
+            .current_session()
             .ok_or(ReceiveError::Inactive)?
             .room_watermark(self.room, cancel)
             .await?)
@@ -334,8 +370,7 @@ impl Room {
         self.messages_left -= count;
         self.tracker.suspect_gap();
         Ok(self
-            .session
-            .as_ref()
+            .current_session()
             .ok_or(ReceiveError::Inactive)?
             .synchronize(request, cancel)
             .await?)

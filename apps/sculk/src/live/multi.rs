@@ -1,0 +1,638 @@
+//! A single account transport with independently checkpointed room processors.
+use super::*;
+use std::sync::Mutex;
+
+#[derive(Clone)]
+pub(crate) struct Rooms {
+    approved: Vec<RoomId>,
+    desired: watch::Sender<Vec<RoomId>>,
+    active: Arc<Mutex<Vec<RoomId>>>,
+}
+
+impl Rooms {
+    pub(crate) fn new(approved: Vec<RoomId>) -> Result<Self> {
+        if !(1..=16).contains(&approved.len())
+            || approved
+                .iter()
+                .enumerate()
+                .any(|(i, id)| approved[..i].contains(id))
+        {
+            return Err("invalid room scope".into());
+        }
+        let (desired, _) = watch::channel(approved.clone());
+        Ok(Self {
+            approved,
+            desired,
+            active: Arc::new(Mutex::new(Vec::new())),
+        })
+    }
+
+    pub(crate) fn toggle(&self, room: RoomId, enabled: bool) -> Result<()> {
+        if !self.approved.contains(&room) {
+            return Err("room not approved for this run".into());
+        }
+        self.desired.send_modify(|rooms| {
+            if enabled && !rooms.contains(&room) {
+                rooms.push(room);
+            } else if !enabled {
+                rooms.retain(|id| *id != room);
+            }
+        });
+        Ok(())
+    }
+
+    pub(crate) fn status(&self) -> serde_json::Value {
+        let active = self
+            .active
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        serde_json::json!(self
+            .approved
+            .iter()
+            .map(|id| serde_json::json!({
+                "id": id.get().to_string(),
+                "enabled": self.desired.borrow().contains(id),
+                "active": active.contains(id),
+            }))
+            .collect::<Vec<_>>())
+    }
+
+    fn set_active(&self, rooms: Vec<RoomId>) {
+        *self
+            .active
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = rooms;
+    }
+}
+
+pub(crate) fn prepare(
+    host: &Host<'_>,
+    rooms: &[RoomId],
+    writes: bool,
+    scripts: &crate::web::Folder,
+) -> Result<Vec<RunSetup>> {
+    let progress = Progress::default();
+    let live = &host.config.live;
+    let root = host.directory.join(
+        live.checkpoint_dir
+            .as_ref()
+            .ok_or(SetupError::CheckpointConfiguration)?,
+    );
+    // Resolve the legacy layout before opening any room lock.
+    let paths = rooms
+        .iter()
+        .map(|room| State::scoped_directory(*room, &root))
+        .collect::<Result<Vec<_>>>()
+        .map_err(|_| SetupError::Checkpoint)?;
+    let storage = host
+        .config
+        .storage
+        .enabled
+        .then(|| host.directory.join(&host.config.storage.path));
+    let mut setups: Vec<RunSetup> = Vec::with_capacity(rooms.len());
+    let mut compiled: Option<sculk_script::CompiledScripts> = None;
+    for (&room, path) in rooms.iter().zip(paths) {
+        let mut state = State::open(
+            room,
+            &path,
+            writes,
+            if writes { live.max_writes_per_event } else { 1 },
+            if setups.is_empty() {
+                storage.as_deref()
+            } else {
+                None
+            },
+        )
+        .map_err(|_| SetupError::Checkpoint)?;
+        if let Some(first) = setups.first() {
+            state
+                .share_storage(&first.state)
+                .map_err(|_| SetupError::Checkpoint)?;
+        }
+        let setup = RunSetup::from_state(host, room, writes, state, &progress, |counters| {
+            if let Some(program) = &compiled {
+                return Ok((host.install(program)?, program.clone()));
+            }
+            let (bot, program) = crate::web::installed_snapshot(host, scripts, counters)?;
+            compiled = Some(program.clone());
+            Ok((bot, program))
+        })?;
+        setups.push(setup);
+    }
+    Ok(setups)
+}
+
+pub(crate) async fn run(
+    setups: Vec<RunSetup>,
+    authorized: Authorized,
+    initial: Session,
+    control: RunControl<'_>,
+    rooms: Rooms,
+) -> Result<()> {
+    let mut group = Group {
+        runners: Vec::with_capacity(setups.len()),
+        control,
+        rooms,
+        generation: 0,
+    };
+    for setup in setups {
+        let room = Room::new(
+            setup.room,
+            512,
+            managed::Budget::default(),
+            &setup.state.staged,
+        )?;
+        let mut runner = Runner::new(
+            setup.bot,
+            room,
+            setup.state,
+            group.control.progress,
+            group.control.cancel.clone(),
+            None,
+            setup.interval,
+        );
+        runner.activity = setup.activity;
+        runner.directory = setup.directory;
+        runner.health.handlers = setup.handlers;
+        runner.health.commands = setup.commands;
+        group.runners.push(runner);
+    }
+    let mut next = Some(initial);
+    let mut reconnects = 0;
+    loop {
+        if group.stopping() {
+            return Ok(());
+        }
+        let session = if let Some(initial) = next.take() {
+            initial
+        } else {
+            let policy = RetryPolicy {
+                attempts: 3,
+                initial: Duration::from_secs(1),
+                maximum: Duration::from_secs(8),
+            };
+            let result = sculk_client::recovery::connect_with_retry(
+                policy,
+                group.control.cancel.clone(),
+                || async {
+                    match tokio::time::timeout(
+                        Duration::from_secs(65),
+                        authorized.connect(group.control.progress, group.control.cancel.clone()),
+                    )
+                    .await
+                    {
+                        Ok(Ok(session)) => Ok(session),
+                        Ok(Err(error)) => Err(managed::classify(error)),
+                        Err(_) => Err(AttemptError::Permanent(connect::Error::Timeout)),
+                    }
+                },
+            )
+            .await;
+            match result {
+                Ok(session) => session,
+                Err(AttemptError::Cancelled) => return Ok(()),
+                Err(AttemptError::Transient(error) | AttemptError::Permanent(error)) => {
+                    return Err(error.into())
+                }
+                Err(_) => return Err(RuntimeError::RecoveryLimit.into()),
+            }
+        };
+        let stable_since = Instant::now();
+        let shared = Arc::new(session);
+        group.generation += 1;
+        let result = group.drive(shared.clone()).await;
+        let failed_stage = group.control.progress.stage.get();
+        group.rooms.set_active(Vec::new());
+        for runner in &mut group.runners {
+            runner.room.detach_shared();
+        }
+        let mut session = Arc::try_unwrap(shared).map_err(|_| RuntimeError::Shutdown)?;
+        let closed = matches!(
+            tokio::time::timeout(Duration::from_secs(6), session.disconnect_checked()).await,
+            Ok(Ok(()))
+        );
+        if closed {
+            group.control.progress.completed(Stage::Shutdown);
+        }
+        match result {
+            Ok(()) if closed => {
+                group.status("closed");
+                group.control.progress.stage.set(Stage::Complete);
+                return Ok(());
+            }
+            Ok(()) => return Err(RuntimeError::Shutdown.into()),
+            Err(error) => {
+                let recover = error
+                    .downcast_ref::<managed::Error>()
+                    .is_some_and(recoverable);
+                if !recover {
+                    group.control.progress.stage.set(failed_stage);
+                    return Err(error);
+                }
+                if group.stopping() {
+                    return if closed {
+                        Ok(())
+                    } else {
+                        Err(RuntimeError::Shutdown.into())
+                    };
+                }
+            }
+        }
+        if stable_since.elapsed() >= Duration::from_secs(60) {
+            reconnects = 0;
+        }
+        reconnects += 1;
+        if reconnects > 5 {
+            return Err(RuntimeError::RecoveryLimit.into());
+        }
+        group.control.progress.stage.set(Stage::Recovery);
+        group.status("reconnecting");
+        let mut cancel = group.control.cancel.clone();
+        tokio::select! {
+            _ = wait_cancel(&mut cancel) => return Ok(()),
+            _ = tokio::time::sleep(Duration::from_secs((1_u64 << (reconnects - 1)).min(8))) => {}
+        }
+    }
+}
+
+struct Group<'a> {
+    runners: Vec<Runner<'a>>,
+    control: RunControl<'a>,
+    rooms: Rooms,
+    generation: u64,
+}
+
+impl Group<'_> {
+    fn stopping(&self) -> bool {
+        *self.control.cancel.borrow() || self.control.cancel.has_changed().is_err()
+    }
+
+    fn status(&self, status: &'static str) {
+        if let Some(observer) = &self.control.observe {
+            if let Ok(mut observer) = observer.lock() {
+                let reload_result = match status {
+                    "scripts-reloaded" | "script-reload-rejected" => Some(status),
+                    _ => observer.reload_result,
+                };
+                *observer = RuntimeStatus {
+                    status,
+                    generation: self.generation,
+                    dispatched: self.runners.iter().map(|room| room.health.dispatched).sum(),
+                    history_checked: self.runners.iter().map(|room| room.health.reconciled).sum(),
+                    suppressed: self.runners.iter().map(|room| room.health.suppressed).sum(),
+                    acknowledged_writes: self.runners.iter().map(|room| room.health.writes).sum(),
+                    handlers: self.runners.first().map_or(0, |room| room.health.handlers),
+                    commands: self.runners.first().map_or(0, |room| room.health.commands),
+                    reload_result,
+                };
+            }
+        }
+    }
+
+    async fn apply_rooms(
+        &mut self,
+        desired: &[RoomId],
+        active: &mut Vec<RoomId>,
+        session: &Arc<Session>,
+    ) -> Result<()> {
+        active.retain(|id| desired.contains(id));
+        self.rooms.set_active(active.clone());
+        for runner in &mut self.runners {
+            let id = runner.room.room_id();
+            if !desired.contains(&id) || active.contains(&id) {
+                continue;
+            }
+            // Every enable is a read-only recovery boundary; disabled messages
+            // are never replayed into handlers or outbound effects.
+            runner.room.detach_shared();
+            runner.room.attach_shared(session.clone())?;
+            runner.synchronize().await?;
+            runner.directory_refresh = None;
+            runner.refresh_directory().await;
+            active.push(id);
+            self.rooms.set_active(active.clone());
+        }
+        Ok(())
+    }
+
+    async fn reconcile_all(&mut self, active: &[RoomId]) -> Result<()> {
+        for runner in &mut self.runners {
+            if active.contains(&runner.room.room_id()) {
+                runner.room.tracker_mut().suspect_gap();
+                if let Some(directory) = &runner.directory {
+                    directory.invalidate_members(runner.room.room_id());
+                }
+                runner.synchronize().await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn drive(&mut self, session: Arc<Session>) -> Result<()> {
+        let mut events = session.message_events().map_err(managed::Error::from)?;
+        let mut selection = self.rooms.desired.subscribe();
+        let mut active = Vec::new();
+        for runner in &mut self.runners {
+            // Keep an attached handle for account heartbeat even when all rooms
+            // are disabled. Each enabled room is verified by apply_rooms.
+            runner.room.attach_shared(session.clone())?;
+        }
+        let desired = selection.borrow_and_update().clone();
+        self.apply_rooms(&desired, &mut active, &session).await?;
+        let interval = self.runners.first().and_then(|runner| runner.interval);
+        let adapter = if let Some(interval) = interval {
+            let scope = self
+                .rooms
+                .approved
+                .iter()
+                .map(|id| (*id, interval))
+                .collect::<Vec<_>>();
+            Some(Arc::new(SessionOutbound::new_scoped(
+                session.text_sender()?,
+                &scope,
+                interval,
+            )?))
+        } else {
+            None
+        };
+        self.status("ready");
+        for runner in &mut self.runners {
+            if active.contains(&runner.room.room_id()) {
+                runner
+                    .notify(Event::Connection(Connection::State {
+                        generation: self.generation,
+                        state: SessionState::Authenticated,
+                    }))
+                    .await?;
+            }
+        }
+        let mut heartbeat = Instant::now() + HEARTBEAT;
+        loop {
+            self.control.progress.stage.set(Stage::MessageReception);
+            let mut cancel = self.control.cancel.clone();
+            let event = tokio::select! { biased;
+                _ = wait_cancel(&mut cancel) => return Ok(()),
+                changed = selection.changed() => {
+                    if changed.is_err() { return Ok(()); }
+                    let desired = selection.borrow_and_update().clone();
+                    self.apply_rooms(&desired, &mut active, &session).await?;
+                    self.status("ready");
+                    continue;
+                },
+                _ = hangup(&mut self.control.reload) => {
+                    self.reload().await;
+                    continue;
+                },
+                _ = tokio::time::sleep_until(heartbeat) => {
+                    self.runners[0].room.heartbeat(self.control.cancel.clone()).await?;
+                    for runner in &mut self.runners {
+                        if active.contains(&runner.room.room_id()) {
+                            runner.refresh_directory().await;
+                        }
+                    }
+                    heartbeat = Instant::now() + HEARTBEAT;
+                    self.status("healthy");
+                    continue;
+                },
+                item = events.recv(self.control.cancel.clone()) => item,
+            };
+            match event {
+                Ok(Incoming::Message(message)) => {
+                    if !active.contains(&message.room) {
+                        continue;
+                    }
+                    let Some(runner) = self
+                        .runners
+                        .iter_mut()
+                        .find(|runner| runner.room.room_id() == message.room)
+                    else {
+                        continue;
+                    };
+                    let mut observed = runner.room.tracker().observe(&message)?;
+                    if observed == Observation::New
+                        && (runner.room.tracker().gap() != Gap::None
+                            || message.previous_id() != Some(runner.room.cursor().get()))
+                    {
+                        runner.room.tracker_mut().suspect_gap();
+                        runner.synchronize().await?;
+                        observed = runner.room.tracker().observe(&message)?;
+                        if observed == Observation::New
+                            && message.previous_id() != Some(runner.room.cursor().get())
+                        {
+                            return Err(RuntimeError::Continuity.into());
+                        }
+                    }
+                    if observed != Observation::New {
+                        runner.health.suppressed = runner.health.suppressed.saturating_add(1);
+                    } else if runner.echoes.contains(&message.id)
+                        || message.id.get() <= runner.state.attempted.get()
+                    {
+                        runner.acknowledge(&message, false).await?;
+                        runner.health.suppressed = runner.health.suppressed.saturating_add(1);
+                    } else {
+                        runner.dispatch(&message, adapter.clone()).await?;
+                    }
+                    self.status("healthy");
+                }
+                Ok(Incoming::Malformed(_)) => {
+                    self.status("lagged");
+                    self.reconcile_all(&active).await?;
+                }
+                Err(ReceiveError::Lagged(count)) => {
+                    self.status("lagged");
+                    for runner in &mut self.runners {
+                        if active.contains(&runner.room.room_id()) {
+                            runner.notify(Event::Lagged(count)).await?;
+                        }
+                    }
+                    self.reconcile_all(&active).await?;
+                }
+                Ok(event) => {
+                    if let Some(change) = event.membership().ok().flatten() {
+                        for runner in &mut self.runners {
+                            if runner.room.room_id() == change.room {
+                                if let Some(directory) = &runner.directory {
+                                    directory.invalidate_members(change.room);
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(ReceiveError::Cancelled) => return Ok(()),
+                Err(ReceiveError::Expired) => return Err(RuntimeError::Intervention.into()),
+                Err(error) => return Err(managed::Error::from(error).into()),
+            }
+        }
+    }
+
+    async fn reload(&mut self) {
+        let Some(reload) = &self.control.reload else {
+            return;
+        };
+        let Some(scripts) = reload.scripts.clone() else {
+            return;
+        };
+        let config = reload.config.clone();
+        let directory = reload.directory.clone();
+        let counters = self.runners[0].state.counters.clone();
+        let count = self.runners.len();
+        let replacement = tokio::task::spawn_blocking(move || -> Result<_> {
+            let host = Host {
+                config,
+                directory: &directory,
+            };
+            let (bot, program) = crate::web::installed_snapshot(&host, &scripts, counters)?;
+            let mut bots = vec![bot];
+            for _ in 1..count {
+                bots.push(host.install(&program)?);
+            }
+            let handlers = program.handlers().len();
+            let commands = program.commands().count();
+            Ok((bots, handlers, commands))
+        })
+        .await;
+        if let Ok(Ok((bots, handlers, commands))) = replacement {
+            for (runner, mut bot) in self.runners.iter_mut().zip(bots) {
+                if let Some(activity) = &runner.activity {
+                    bot.activity(activity.clone());
+                }
+                if let Some(directory) = &runner.directory {
+                    bot.directory(directory.clone());
+                }
+                runner.bot = bot;
+                runner.health.handlers = handlers;
+                runner.health.commands = commands;
+            }
+            self.status("scripts-reloaded");
+        } else {
+            self.status("script-reload-rejected");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::live::tests::{connect_pair, program, receive, wait_boundary};
+    use bson::doc;
+    use futures_util::SinkExt;
+    use sculk_protocol::{Command, Packet};
+
+    #[tokio::test]
+    async fn shared_session_routes_two_rooms_and_toggles_without_relogin() {
+        let root = tempfile::tempdir().unwrap();
+        let first = RoomId::new(9_007_199_254_740_993).unwrap();
+        let second = RoomId::new(9_007_199_254_740_994).unwrap();
+        let paths = [root.path().join("first"), root.path().join("second")];
+        let progress = Progress::default();
+        let (stop, cancel) = watch::channel(false);
+        let (session, mut peer) = connect_pair(cancel.clone(), Duration::from_secs(30)).await;
+        let rooms = Rooms::new(vec![first, second]).unwrap();
+        let mut group = Group {
+            runners: Vec::new(),
+            control: RunControl {
+                progress: &progress,
+                cancel: cancel.clone(),
+                trigger: None,
+                reload: None,
+                observe: None,
+            },
+            rooms: rooms.clone(),
+            generation: 1,
+        };
+        for (room, path) in [first, second].into_iter().zip(&paths) {
+            let state = State::open(room, path, true, 1, None).unwrap();
+            let tracker = Room::new(room, 32, managed::Budget::default(), &state.staged).unwrap();
+            group.runners.push(Runner::new(
+                program(1000),
+                tracker,
+                state,
+                &progress,
+                cancel.clone(),
+                None,
+                Some(Duration::from_millis(1)),
+            ));
+        }
+        let shared = Arc::new(session);
+        let packet = |id, name, body: bson::Document| {
+            Packet::from_document(id, Command::new(name).unwrap(), &body).unwrap()
+        };
+        let (result, ()) = tokio::join!(group.drive(shared.clone()), async {
+            for room in [first, second] {
+                let query = receive(&mut peer, "CHATINFO").await;
+                assert_eq!(query.document().unwrap(), doc! {"chatId":room.get()});
+                peer.send(packet(
+                    query.id,
+                    "CHATINFO",
+                    doc! {
+                        "chatInfo":{"chatId":room.get(),"lastLogId":0_i64}
+                    },
+                ))
+                .await
+                .unwrap();
+            }
+            for (room, path) in [first, second].into_iter().zip(&paths) {
+                peer.send(packet(0, "MSG", doc! {
+                    "chatId":room.get(),
+                    "chatLog":{"chatId":room.get(),"logId":1_i64,"prevId":0_i64,"authorId":2_i64,"type":1_i32,"sendAt":10_i64,"message":"!ping"}
+                })).await.unwrap();
+                let write = receive(&mut peer, "WRITE").await;
+                assert_eq!(
+                    write.document().unwrap().get_i64("chatId").unwrap(),
+                    room.get()
+                );
+                peer.send(packet(
+                    write.id,
+                    "WRITE",
+                    doc! {"chatId":room.get(),"logId":2_i64,"sendAt":11_i64},
+                ))
+                .await
+                .unwrap();
+                wait_boundary(path, 1).await;
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            rooms.toggle(second, false).unwrap();
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while rooms.status()[1]["active"] != false {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            // An unapproved/disabled message cannot enter the second handler.
+            peer.send(packet(0, "MSG", doc! {
+                "chatId":second.get(),
+                "chatLog":{"chatId":second.get(),"logId":2_i64,"prevId":1_i64,"authorId":2_i64,"type":1_i32,"sendAt":12_i64,"message":"!ping"}
+            })).await.unwrap();
+            rooms.toggle(second, true).unwrap();
+            let query = receive(&mut peer, "CHATINFO").await;
+            assert_eq!(query.document().unwrap(), doc! {"chatId":second.get()});
+            peer.send(packet(
+                query.id,
+                "CHATINFO",
+                doc! {
+                    "chatInfo":{"chatId":second.get(),"lastLogId":2_i64}
+                },
+            ))
+            .await
+            .unwrap();
+            let sync = receive(&mut peer, "SYNCMSG").await;
+            assert_eq!(
+                sync.document().unwrap().get_i64("chatId").unwrap(),
+                second.get()
+            );
+            peer.send(packet(sync.id, "SYNCMSG", doc! {
+                "isOK":true,"chatLogs":[{"chatId":second.get(),"logId":2_i64,"prevId":1_i64,"authorId":2_i64,"type":1_i32,"sendAt":12_i64,"message":"!ping"}]
+            })).await.unwrap();
+            wait_boundary(&paths[1], 2).await;
+            stop.send_replace(true);
+        });
+        result.unwrap();
+        assert_eq!(group.runners[0].health.writes, 1);
+        assert_eq!(group.runners[1].health.writes, 1);
+        assert_eq!(group.runners[1].health.reconciled, 1);
+        for runner in &mut group.runners {
+            runner.room.detach_shared();
+        }
+    }
+}
