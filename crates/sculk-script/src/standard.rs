@@ -56,6 +56,7 @@ pub(crate) enum Scope {
     Member,
     Room,
     Command,
+    Scheduled,
 }
 impl Scope {
     pub(crate) fn permits(self, kind: EventKind, command: bool) -> bool {
@@ -65,6 +66,7 @@ impl Scope {
             Self::Member => kind.has_member(),
             Self::Room => kind.has_room(),
             Self::Command => command,
+            Self::Scheduled => kind == EventKind::Scheduled,
         }
     }
     fn name(self) -> &'static str {
@@ -74,6 +76,7 @@ impl Scope {
             Self::Member => "membership",
             Self::Room => "room",
             Self::Command => "command",
+            Self::Scheduled => "scheduled",
         }
     }
 }
@@ -83,6 +86,7 @@ pub(crate) enum Op {
     EventMessage,
     SenderMember,
     EventMember,
+    EventTimer,
     CurrentRoom,
     Id,
     Text,
@@ -168,6 +172,7 @@ pub(crate) enum Op {
     VideoCount,
     FileCount,
     CommandCount,
+    WarningCount,
     JoinCount,
     LeaveCount,
     RejoinCount,
@@ -232,6 +237,17 @@ static LIBRARY: &[Spec] = &[
         "room-member",
         [],
         "The member in an admitted membership observation."
+    ),
+    entry!(
+        EventTimer,
+        "event-timer",
+        "scheduler",
+        Expression,
+        Scheduled,
+        1,
+        "timer",
+        [],
+        "The local timer that emitted the event."
     ),
     entry!(
         CurrentRoom,
@@ -1158,6 +1174,17 @@ static LIBRARY: &[Spec] = &[
         "Read a bounded local activity count for this room."
     ),
     entry!(
+        WarningCount,
+        "warning-count",
+        "moderation",
+        Function,
+        Message,
+        2,
+        "room-member -> integer",
+        ["warning count of", "warnings of"],
+        "Read one's own local warning count. Reading another member requires moderation.warn."
+    ),
+    entry!(
         CommandCount,
         "command-count",
         "statistics",
@@ -1379,7 +1406,9 @@ impl Spec {
             (Complete, [Type::Domain(DomainType::MemberSnapshot)]) => BOOL,
             (SnapshotStatus, [Type::Domain(DomainType::MemberSnapshot)]) => TEXT,
             (EventMessage, []) => MESSAGE,
+            (WarningCount, [MEMBER]) => INT,
             (SenderMember | EventMember, []) => MEMBER,
+            (EventTimer, []) => Type::Domain(DomainType::Timer),
             (CurrentRoom, []) => ROOM,
             (Id, [MESSAGE | REFERENCE]) => Type::Domain(DomainType::MessageId),
             (Id, [MEMBER]) => Type::Domain(DomainType::RoomMemberId),
@@ -1514,11 +1543,37 @@ pub(crate) fn work(args: &[Value]) -> usize {
         .sum()
 }
 
+pub(crate) fn warning_key(
+    value: &DomainValue,
+    ctx: &Context,
+    write: bool,
+) -> Result<String, RuntimeError> {
+    let DomainValue::RoomMember(member) = value else {
+        return Err(RuntimeError::Invalid);
+    };
+    if ctx.room() != Some(member.room) {
+        return Err(RuntimeError::Context);
+    }
+    if write || ctx.message().and_then(Message::room_member) != Some(member.id) {
+        let grant =
+            sculk_bot::PermissionId::new("moderation.warn").map_err(|_| RuntimeError::Invalid)?;
+        if !ctx.has_permission(&grant) {
+            return Err(RuntimeError::Permission);
+        }
+    }
+    Ok(format!(
+        "!warning::{}::{}",
+        member.room.get(),
+        member.id.get()
+    ))
+}
+
 pub(crate) fn run(
     op: Op,
     args: &[Value],
     ctx: &Context,
     limit: usize,
+    globals: &crate::GlobalCounters,
 ) -> Result<Value, RuntimeError> {
     use DomainValue as D;
     use Op::*;
@@ -1563,6 +1618,11 @@ pub(crate) fn run(
     };
     let current = || ctx.message().ok_or(RuntimeError::Context);
     Ok(match op {
+        WarningCount => Value::Integer(
+            globals
+                .get(&warning_key(host(0)?, ctx, false)?)
+                .map_err(|_| RuntimeError::State)?,
+        ),
         MessageCount | MessagesToday | MessagesWeek | MessagesMonth | ImageCount | VideoCount
         | FileCount | CommandCount | JoinCount | LeaveCount | RejoinCount | Rank => {
             let D::RoomMember(member) = host(0)? else {
@@ -1766,6 +1826,12 @@ pub(crate) fn run(
         }
         EventMessage => domain(D::Message(current()?.clone())),
         SenderMember => domain(member(current()?)?),
+        EventTimer => {
+            let sculk_bot::Event::Scheduled(event) = ctx.event() else {
+                return Err(RuntimeError::Context);
+            };
+            domain(D::Timer(event.room, event.timer))
+        }
         EventMember => {
             let event = ctx.member_observation().ok_or(RuntimeError::Context)?;
             domain(D::RoomMember(RoomMember {
@@ -2418,6 +2484,36 @@ fn grammar_catalog() -> Vec<SyntaxInfo> {
             "room for room-scoped keys",
             "local state",
             "Add to a named counter with checked arithmetic.",
+            []
+        ),
+        grammar!(
+            Effect,
+            "warn",
+            "moderation",
+            "warn <room-member>",
+            "message",
+            "moderation.warn",
+            "Increment a room-scoped local warning counter by one.",
+            []
+        ),
+        grammar!(
+            Effect,
+            "add-warnings",
+            "moderation",
+            "add <integer> to warnings of <room-member>",
+            "message",
+            "moderation.warn",
+            "Add a positive integer to a local warning counter.",
+            []
+        ),
+        grammar!(
+            Effect,
+            "clear-warnings",
+            "moderation",
+            "clear warnings of <room-member>",
+            "message",
+            "moderation.warn",
+            "Delete the scoped local warning counter.",
             []
         ),
         grammar!(

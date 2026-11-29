@@ -238,10 +238,10 @@ fn compose(
 }
 
 fn counter_key<'a>(name: &'a str, ctx: &Context) -> Result<Cow<'a, str>, RuntimeError> {
-    if let Some(name) = name.strip_prefix("member::") {
+    if let Some(name) = name.strip_prefix("!member::") {
         let (room, member) = ctx.room().zip(ctx.sender()).ok_or(RuntimeError::Context)?;
         return Ok(Cow::Owned(format!(
-            "member::{}::{}::{name}",
+            "!member::{}::{}::{name}",
             room.get(),
             member.get()
         )));
@@ -627,6 +627,7 @@ fn eval<'a>(
                 &values,
                 ctx,
                 budget.limits.string_bytes,
+                budget.globals,
             )?)
         }
         Expression::ValueOr(optional, fallback) => {
@@ -707,6 +708,29 @@ impl Frame {
         let ctx = budget.ctx;
         let limits = budget.limits;
         match operation {
+            Operation::Warning(member, amount) => {
+                let ResultValue::Domain(member) = eval(member, ctx, &self.locals, budget)? else {
+                    return Err(RuntimeError::Invalid);
+                };
+                let key = crate::standard::warning_key(&member, ctx, true)?;
+                if let Some(amount) = amount {
+                    let amount = eval(amount, ctx, &self.locals, budget)?.integer()?;
+                    if !(1..=10_000).contains(&amount) {
+                        return Err(RuntimeError::Argument);
+                    }
+                    budget.globals.update(&key, |count| {
+                        count
+                            .checked_add(amount)
+                            .filter(|count| *count <= 10_000)
+                            .ok_or(RuntimeError::Arithmetic)
+                    })?;
+                } else {
+                    budget
+                        .globals
+                        .delete(&key)
+                        .map_err(|_| RuntimeError::State)?;
+                }
+            }
             Operation::Log(level, text) => return Ok(Action::Log(level, text)),
             Operation::Reply(expr) => return Ok(Action::Reply(expr)),
             Operation::Quote(target, text) => return Ok(Action::Quote(target, text)),

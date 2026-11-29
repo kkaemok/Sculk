@@ -237,3 +237,33 @@ The checkpoint is a bounded record of the latest admitted event per ordinal.
 It contains no message body or receipt. Back up and restore the entire private
 checkpoint directory together, including `write-attempts` and all effect
 subdirectories. [Recovery](recovery.md) · [Ubuntu](ubuntu.md).
+
+## Offline timers
+
+Use the same compiled event dispatcher with the mock adapter. Timers can
+target any explicit offline room. Each tick uses the standard handler limits.
+A monotonic interval starts from the most recent tick and does not replay
+missed events. The run stops after all one-shot timers fire, 256 admitted
+ticks, the configured duration, or Ctrl-C. There is no worker per timer.
+
+```toml
+[[rooms]]
+id = 1
+
+[offline_schedule]
+run_for_ms = 200
+
+[[offline_schedule.timers]]
+room = 1
+after_ms = 10
+# Set every_ms to repeat. Omit it to fire once.
+```
+
+```vb
+on scheduled:
+    reply "Timer %event-timer% in room %room-id%"
+```
+
+Run `sculk run --offline --schedule`. The regular interactive console and
+owner-authorized live mode do not start these timers. Live scheduled mutations
+need a separately authorized durable event admission scheme.

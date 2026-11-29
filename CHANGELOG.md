@@ -12,6 +12,10 @@
   Live membership handlers still need owner-authorized protocol validation.
 - Add opt-in, paced multi-effect sending with an independent durable checkpoint
   per attempt and no replay after ambiguous delivery.
+- Run configured room-scoped one-shot and repeating timers through the offline
+  executable with the same compiled scheduled handlers.
+- Store bounded local warning counts using exact room and member scope, with
+  explicit room permission checks and no native moderation calls.
 
 - Add explicit legacy GCM and tablet TLS Android contracts and bounded
   transport diagnostics.

@@ -690,6 +690,30 @@ impl Parser<'_, '_, '_> {
                         "set requires a local variable or global counter",
                     ),
                 }
+            } else if word(&t[0], "warn") && self.registry.resolve(t, Group::Effect).is_none() {
+                self.warning_target(&t[1..], span).map(|member| {
+                    StatementKind::Warning(
+                        member,
+                        Some(Expr {
+                            kind: ExprKind::Literal(Value::Integer(1)),
+                            span,
+                        }),
+                    )
+                })
+            } else if words(t.get(..3).unwrap_or_default(), &["clear", "warnings", "of"]) {
+                self.warning_target(&t[3..], span)
+                    .map(|member| StatementKind::Warning(member, None))
+            } else if word(&t[0], "add")
+                && t.windows(3)
+                    .any(|tokens| words(tokens, &["to", "warnings", "of"]))
+            {
+                let separator = t
+                    .windows(3)
+                    .position(|tokens| words(tokens, &["to", "warnings", "of"]))
+                    .unwrap();
+                self.warning_target(&t[separator + 3..], span)
+                    .zip(expression(&t[1..separator], self.d, 1, span, self.registry))
+                    .map(|(member, amount)| StatementKind::Warning(member, Some(amount)))
             } else if word(&t[0], "add")
                 && t.len() >= 4
                 && word(&t[t.len() - 2], "to")
@@ -773,6 +797,17 @@ impl Parser<'_, '_, '_> {
             );
         }
         body
+    }
+
+    fn warning_target(&mut self, tokens: &[Token], span: Span) -> Option<Expr> {
+        if words(tokens, &["sender"]) {
+            Some(Expr {
+                kind: ExprKind::Standard(Op::SenderMember, Vec::new()),
+                span,
+            })
+        } else {
+            expression(tokens, self.d, 1, span, self.registry)
+        }
     }
 
     fn conditional(
@@ -1270,6 +1305,7 @@ impl Expression<'_, '_, '_> {
                     | Op::LastJoin
                     | Op::LastLeave
                     | Op::Rank
+                    | Op::WarningCount
             ) && next.is_some_and(|token| word(token, "sender"))
             {
                 Some(Op::SenderMember)

@@ -2,6 +2,7 @@ mod config;
 mod fixtures;
 #[cfg(all(unix, feature = "live-validation"))]
 mod live;
+mod offline_schedule;
 mod storage;
 
 use config::Configuration;
@@ -28,7 +29,7 @@ sculk [--config PATH] script check [--json] | list | commands
 sculk syntax list [--category CATEGORY]
 sculk syntax search QUERY | info NAME
 sculk syntax export --format json
-sculk [--config PATH] run --offline
+sculk [--config PATH] run --offline [--schedule]
 sculk [--config PATH] run --live PRIVATE_JSON [--refresh] [--report NEW_PATH]
 sculk [--config PATH] run --live PRIVATE_JSON --validate-command PRIVATE_TRIGGER_FILE
 sculk [--config PATH] run --live-service PRIVATE_JSON
@@ -131,6 +132,7 @@ fn cli(args: Vec<String>) -> Result<ExitCode> {
         }
         ["script", "list"] => list(&Host::load(path)?.script_paths()?),
         ["run", "--offline"] => Host::load(path)?.run_offline()?,
+        ["run", "--offline", "--schedule"] => offline_schedule::run(&Host::load(path)?)?,
         ["run", mode @ ("--live" | "--live-service"), auth, options @ ..] => {
             return run_live(path, mode, auth, options);
         }
@@ -435,25 +437,33 @@ impl<'a> Host<'a> {
         Ok(bot)
     }
 
-    fn run_offline(&self) -> Result<()> {
-        let (mut storage, counters) = if self.config.storage.enabled {
+    fn open_storage(&self) -> Result<(Option<Storage>, Arc<GlobalCounters>)> {
+        if self.config.storage.enabled {
             let (storage, counters) =
                 Storage::open(&self.directory.join(&self.config.storage.path))?;
-            (Some(storage), Arc::new(counters))
+            Ok((Some(storage), Arc::new(counters)))
         } else {
-            (None, Arc::default())
-        };
+            Ok((None, Arc::default()))
+        }
+    }
+
+    fn offline_rooms(&self) -> Result<Vec<RoomId>> {
+        if self.config.rooms.is_empty() {
+            return Ok(vec![RoomId::new(self.config.bot.offline_room)?]);
+        }
+        Ok(self
+            .config
+            .rooms
+            .iter()
+            .map(|room| RoomId::new(room.id))
+            .collect::<std::result::Result<_, _>>()?)
+    }
+
+    fn run_offline(&self) -> Result<()> {
+        let (mut storage, counters) = self.open_storage()?;
         let (mut bot, _) = self.compile(counters.clone())?;
         bot.outbound(Arc::new(ConsoleMock));
-        let rooms = if self.config.rooms.is_empty() {
-            vec![RoomId::new(self.config.bot.offline_room)?]
-        } else {
-            self.config
-                .rooms
-                .iter()
-                .map(|room| RoomId::new(room.id))
-                .collect::<std::result::Result<Vec<_>, _>>()?
-        };
+        let rooms = self.offline_rooms()?;
         let activity = self.config.statistics.open(&rooms)?;
         let mut fixtures = fixtures::Fixtures::new(&rooms)?;
         if let Some(directory) = &fixtures.directory {

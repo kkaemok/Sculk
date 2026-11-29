@@ -8,6 +8,12 @@ use tokio::{sync::watch, time::Instant};
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct TimerId(u64);
 
+impl TimerId {
+    pub fn get(self) -> u64 {
+        self.0
+    }
+}
+
 /// One locally scheduled event for an explicitly authorized room.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Scheduled {
@@ -86,7 +92,13 @@ impl Schedule {
         self.timers.clear();
     }
 
-    async fn next(&mut self) -> Scheduled {
+    /// Whether all timers have fired or been cancelled.
+    pub fn is_empty(&self) -> bool {
+        self.timers.is_empty()
+    }
+
+    /// Wait for the next due event. Dropping this future leaves the timer intact.
+    pub async fn next(&mut self) -> Scheduled {
         let Some((&id, timer)) = self
             .timers
             .iter()

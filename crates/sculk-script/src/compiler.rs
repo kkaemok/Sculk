@@ -53,6 +53,7 @@ pub(crate) enum Operation {
     DeleteState(Arc<str>, Type),
     Wait(Expression),
     Log(&'static str, Arc<str>),
+    Warning(Expression, Option<Expression>),
     FalseJump(Expression, usize),
     Jump(usize),
     Stop,
@@ -1031,6 +1032,39 @@ impl Semantic<'_, '_> {
                 }
                 StatementKind::DeleteState(name, ty) => {
                     self.emit(span, Operation::DeleteState(name.as_str().into(), *ty))
+                }
+                StatementKind::Warning(member, amount) => {
+                    if !self.kind.has_message() || self.return_type.is_some() {
+                        self.d.push(
+                            span,
+                            Category::Scope,
+                            "local warning changes require a room message actor",
+                        );
+                        continue;
+                    }
+                    let Some((member, Type::Domain(crate::DomainType::RoomMember))) =
+                        self.expr(member, 1)
+                    else {
+                        self.d.push(
+                            span,
+                            Category::Type,
+                            "local warnings require a scoped member",
+                        );
+                        continue;
+                    };
+                    let amount = match amount.as_ref().map(|expr| self.expr(expr, 1)) {
+                        None => None,
+                        Some(Some((amount, Type::Integer))) => Some(amount),
+                        _ => {
+                            self.d.push(
+                                span,
+                                Category::Type,
+                                "warning increment must be an integer",
+                            );
+                            continue;
+                        }
+                    };
+                    self.emit(span, Operation::Warning(member, amount));
                 }
                 StatementKind::Log(level, expression) => {
                     let literal = match &expression.kind {

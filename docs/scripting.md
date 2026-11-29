@@ -519,7 +519,8 @@ The message filters include text, image, video, audio, file, emoticon, sticker a
 quoted reply. `on connect`, `on disconnect`, `on reconnect`, `on synchronization`
 and `on history gap` describe observed runtime transitions. Content metadata
 depends on the packet. `on scheduled` consumes an event from the existing Rust
-scheduler when the host supplies one.
+scheduler when the host supplies one. The standalone offline timer run
+exposes the scoped `event-timer` value. [Timer configuration](runtime.md).
 
 `on member join`, `on member leave`, `on member rejoin`, `on bot join` and
 `on bot ready` accept explicit host-admitted events. The equivalent Korean join
@@ -564,7 +565,7 @@ still use the existing persistence and durability settings.
 `[statistics]` is disabled by default. With it enabled, each process retains only
 bounded room and member counters, observation timestamps and a recent duplicate
 window in memory. It counts admitted live messages, excluding recovered history.
-Commands are counted after successful command dispatch. The collection start is
+Commands are counted when admitted by the command dispatcher, after prefix, permission and cooldown checks. A handler can still fail. The collection start is
 available through `activity-start(current-room)`. The configured UTC offset
 controls day, Monday-to-Sunday week and month boundaries. Restart clears counts.
 At capacity, ranking and active-member totals are unavailable. The Rust host can
@@ -587,3 +588,13 @@ last message establishes observed activity, with no global online-state inferenc
 
 [Runnable Korean example](../examples/openchat-bot/advanced.sculk) ·
 [Runtime setup](runtime.md) · [Protocol capability matrix](advanced-compatibility.md).
+
+
+Local warning counters are separate from KakaoTalk moderation. The sender can
+read their own count with `warnings of sender`. Viewing another member's count,
+`warn <member>`, `add 2 to warnings of <member>` and
+`clear warnings of <member>` require the room's application permission
+`moderation.warn`. The target must be scoped to the current room.
+The counters share the existing bounded state store and persist only when
+SQLite is enabled. No warning reason, nickname, message or server mutation
+is stored as part of a warning. This permission does not grant native roles.

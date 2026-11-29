@@ -197,6 +197,7 @@ pub enum StatementKind {
     DeleteState(String, Type),
     Wait(Expr),
     Log(&'static str, Expr),
+    Warning(Expr, Option<Expr>),
     Stop,
     Break,
     Continue,

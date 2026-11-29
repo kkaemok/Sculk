@@ -446,3 +446,81 @@ fn documented_advanced_example_compiles_and_runs() {
         );
     }
 }
+
+#[test]
+fn offline_scheduler_dispatches_once_and_preserves_explicit_room_scope() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    assert!(command(root).arg("init").status().unwrap().success());
+    let config = root.join("sculk.toml");
+    fs::write(
+        &config,
+        "[[rooms]]\nid = 1\n[[rooms]]\nid = 2\n[offline_schedule]\nrun_for_ms = 250\n\
+         [[offline_schedule.timers]]\nroom = 2\nafter_ms = 10\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("scripts/chat.sculk"),
+        "on scheduled:\n    reply \"timer=%event-timer% room=%room-id%\"\n",
+    )
+    .unwrap();
+    let output = command(root)
+        .args(["run", "--offline", "--schedule"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(stdout.matches("Bot (mock): timer=1 room=2").count(), 1);
+    assert!(stdout.contains("Events completed=1"));
+
+    let settings = fs::read_to_string(&config).unwrap();
+    fs::write(config, settings.replace("room = 2", "room = 999")).unwrap();
+    assert!(!command(root)
+        .args(["run", "--offline", "--schedule"])
+        .status()
+        .unwrap()
+        .success());
+}
+
+#[test]
+#[cfg(unix)]
+fn local_warnings_are_permission_checked_room_scoped_and_persisted() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    assert!(command(root).arg("init").status().unwrap().success());
+    fs::write(
+        root.join("sculk.toml"),
+        "[storage]\nenabled = true\n[[rooms]]\nid = 1\n[[rooms]]\nid = 2\n\
+        [[permissions]]\nname = \"moderation.warn\"\n\
+        [[permissions.rules]]\nroom = 1\nsender = 2\ngrant = true\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("scripts/chat.sculk"),
+        r#"
+command warning:
+    trigger:
+        warn sender
+        add 2 to warnings of sender
+        set {global::member::counter} to 9
+        add 1 to {user::%sender-id%::counter}
+command info:
+    trigger:
+        reply "%warnings of sender%:%{global::member::counter}%:%{user::%sender-id%::counter}%"
+command clear:
+    trigger:
+        clear warnings of sender
+"#,
+    )
+    .unwrap();
+    let first = run(root, b"!warning\n!info\n:room 2\n!warning\n!info\n");
+    assert!(first.status.success(), "{first:?}");
+    let out = String::from_utf8(first.stdout).unwrap();
+    assert!(out.contains("Bot (mock): 3:9:1"), "{out}");
+    assert!(out.contains("Bot (mock): 0:9:0"), "{out}");
+    let second = run(root, b"!info\n!clear\n!info\n");
+    assert!(second.status.success(), "{second:?}");
+    let out = String::from_utf8(second.stdout).unwrap();
+    assert!(out.contains("Bot (mock): 3:9:1"), "{out}");
+    assert!(out.contains("Bot (mock): 0:9:1"), "{out}");
+}

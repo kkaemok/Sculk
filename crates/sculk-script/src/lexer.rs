@@ -40,6 +40,35 @@ fn at(columns: &[usize], base: Span, start: usize, end: usize) -> Span {
         column: base.column + columns.partition_point(|i| *i < start),
     }
 }
+// A variable can carry a placeholder in its key. Quotes inside an expression
+// can also contain percent signs. Neither closes the outer interpolation.
+fn interpolation_end(text: &str) -> Option<usize> {
+    let (mut quoted, mut escaped, mut variable) = (false, false, false);
+    for (index, byte) in text.bytes().enumerate() {
+        if quoted {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                quoted = false;
+            }
+        } else if variable {
+            if byte == b'}' {
+                variable = false;
+            }
+        } else {
+            match byte {
+                b'"' => quoted = true,
+                b'{' => variable = true,
+                b'%' => return Some(index),
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
 pub fn tokens(text: &str, base: Span, d: &mut Diagnostics<'_>) -> Vec<Token> {
     let columns: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
     let mut out = Vec::new();
@@ -91,7 +120,7 @@ pub fn tokens(text: &str, base: Span, d: &mut Diagnostics<'_>) -> Vec<Token> {
                     .strip_prefix("user::%sender-id%::")
                     .filter(|key| key.len() <= 76 && crate::globals::valid_script_name(key))
                 {
-                    Kind::Global(format!("member::{key}"))
+                    Kind::Global(format!("!member::{key}"))
                 } else if let Some((ty, key)) = name
                     .strip_prefix("state::")
                     .and_then(|name| name.split_once("::"))
@@ -147,7 +176,7 @@ pub fn tokens(text: &str, base: Span, d: &mut Diagnostics<'_>) -> Vec<Token> {
                                 pieces.push(Piece::Text(std::mem::take(&mut literal)));
                             }
                             let begin = i;
-                            let Some(end) = text[i..].find('%') else {
+                            let Some(end) = interpolation_end(&text[i..]) else {
                                 d.push(
                                     at(&columns, base, begin - 1, i),
                                     Category::Syntax,
