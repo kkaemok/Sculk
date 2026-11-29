@@ -142,3 +142,7 @@ trust. Entrypoint execution forwards SIGTERM directly to the native binary.
 Native Linux CI builds the web feature on x86-64 and AArch64. Panel deployment,
 actual KakaoTalk compatibility and an Oracle soak require their own tests.
 [Ubuntu and SSH](ubuntu.md) · [Hydrodactyl/Pterodactyl Egg](../deploy/hydrodactyl/README.md)
+
+### Room checkpoint layout
+
+New rooms use `live.checkpoint_dir/room-<id>` for durable checkpoints and write fences. The existing flat checkpoint stays in place for its original room. Never delete old recovery or write-attempt state. Invalid legacy state, stale locks, and ambiguous unbound write directories require operator inspection. The runtime still processes one room at a time.
