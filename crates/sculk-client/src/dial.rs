@@ -1,7 +1,11 @@
 //! Explicit TCP routes for native LOCO byte streams. Each route enforces the same
 //! destination policy and never falls back to another route.
 use crate::connect::{Endpoint, Stage};
-use std::{io, net::{Ipv4Addr, SocketAddr}, time::Duration};
+use std::{
+    io,
+    net::{Ipv4Addr, SocketAddr},
+    time::Duration,
+};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
@@ -110,9 +114,7 @@ fn checked_public_addresses(mut addresses: Vec<SocketAddr>) -> io::Result<Vec<So
     // A mixed A/AAAA answer is normal. Never connect to an excluded address,
     // but do not reject the eligible IPv4 addresses merely because AAAA or
     // special-use addresses were also present.
-    addresses.retain(|address| {
-        matches!(address.ip(), std::net::IpAddr::V4(ip) if public_ipv4(ip))
-    });
+    addresses.retain(|address| matches!(address.ip(), std::net::IpAddr::V4(ip) if public_ipv4(ip)));
     if addresses.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -286,10 +288,12 @@ mod tests {
             checked_public_addresses(input).unwrap(),
             vec!["8.8.8.8:995".parse::<SocketAddr>().unwrap()]
         );
-        let error = checked_public_addresses(vec!["127.0.0.1:995".parse().unwrap()])
-            .unwrap_err();
+        let error = checked_public_addresses(vec!["127.0.0.1:995".parse().unwrap()]).unwrap_err();
         assert_eq!(
-            error.get_ref().unwrap().downcast_ref::<AssignedRouteError>(),
+            error
+                .get_ref()
+                .unwrap()
+                .downcast_ref::<AssignedRouteError>(),
             Some(&AssignedRouteError::NoPublicAddress)
         );
     }

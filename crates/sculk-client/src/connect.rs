@@ -547,18 +547,16 @@ impl Options {
         Fut: Future<Output = Result<S, std::io::Error>>,
     {
         tokio::time::timeout(self.stage_timeout, async {
-            let stream = dial(stage, endpoint.clone())
-                .await
-                .map_err(|error| {
-                    if let Some(reason) = error
-                        .get_ref()
-                        .and_then(|source| source.downcast_ref::<crate::dial::AssignedRouteError>())
-                    {
-                        Error::AssignedRoute(stage, *reason)
-                    } else {
-                        Error::DialIo(stage, error.kind())
-                    }
-                })?;
+            let stream = dial(stage, endpoint.clone()).await.map_err(|error| {
+                if let Some(reason) = error
+                    .get_ref()
+                    .and_then(|source| source.downcast_ref::<crate::dial::AssignedRouteError>())
+                {
+                    Error::AssignedRoute(stage, *reason)
+                } else {
+                    Error::DialIo(stage, error.kind())
+                }
+            })?;
             let (protection, tls_name) = security;
             let client = match protection {
                 Protection::Tls => {
