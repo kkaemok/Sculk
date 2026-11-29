@@ -1,12 +1,23 @@
 //! A single account transport with independently checkpointed room processors.
 use super::*;
 use std::sync::Mutex;
+use tokio::sync::{mpsc, oneshot};
+use zeroize::Zeroizing;
+
+struct TestSend {
+    room: RoomId,
+    text: Zeroizing<String>,
+    result: oneshot::Sender<&'static str>,
+}
 
 #[derive(Clone)]
 pub(crate) struct Rooms {
     approved: Vec<RoomId>,
     desired: watch::Sender<Vec<RoomId>>,
     active: Arc<Mutex<Vec<RoomId>>>,
+    writes: bool,
+    tests: mpsc::Sender<TestSend>,
+    test_receiver: Arc<tokio::sync::Mutex<mpsc::Receiver<TestSend>>>,
 }
 
 impl Rooms {
@@ -20,13 +31,33 @@ impl Rooms {
             return Err("invalid room scope".into());
         }
         let (desired, _) = watch::channel(approved.clone());
+        let (tests, test_receiver) = mpsc::channel(1);
         Ok(Self {
             approved,
             desired,
             active: Arc::new(Mutex::new(Vec::new())),
+            writes: false,
+            tests,
+            test_receiver: Arc::new(tokio::sync::Mutex::new(test_receiver)),
         })
     }
 
+    pub(crate) fn with_writes(mut self, writes: bool) -> Self {
+        self.writes = writes;
+        self
+    }
+    pub(crate) fn can_test(&self, room: RoomId) -> bool {
+        self.writes && self.desired.borrow().contains(&room) && self.active.lock().is_ok_and(|rooms| rooms.contains(&room))
+    }
+    pub(crate) fn queue_test(&self, room: RoomId, text: Zeroizing<String>) -> Result<oneshot::Receiver<&'static str>> {
+        if !self.can_test(room) { return Err("test-room-not-active-or-read-only".into()); }
+        let (result, receiver) = oneshot::channel();
+        self.tests.try_send(TestSend { room, text, result }).map_err(|_| "test-send-unavailable")?;
+        Ok(receiver)
+    }
+    async fn next_test(&self) -> Option<TestSend> {
+        self.test_receiver.lock().await.recv().await
+    }
     pub(crate) fn toggle(&self, room: RoomId, enabled: bool) -> Result<()> {
         if !self.approved.contains(&room) {
             return Err("room not approved for this run".into());
@@ -53,6 +84,7 @@ impl Rooms {
                 "id": id.get().to_string(),
                 "enabled": self.desired.borrow().contains(id),
                 "active": active.contains(id),
+                "test_allowed": self.writes && active.contains(id) && self.desired.borrow().contains(id),
             }))
             .collect::<Vec<_>>())
     }
@@ -128,12 +160,14 @@ pub(crate) async fn run(
     initial: Session,
     control: RunControl<'_>,
     rooms: Rooms,
+    test_dir: &crate::web::Folder,
 ) -> Result<()> {
     let mut group = Group {
         runners: Vec::with_capacity(setups.len()),
         control,
         rooms,
         generation: 0,
+        test_dir: Some(test_dir),
     };
     for setup in setups {
         let room = Room::new(
@@ -262,6 +296,7 @@ struct Group<'a> {
     control: RunControl<'a>,
     rooms: Rooms,
     generation: u64,
+    test_dir: Option<&'a crate::web::Folder>,
 }
 
 impl Group<'_> {
@@ -383,6 +418,17 @@ impl Group<'_> {
                     let desired = selection.borrow_and_update().clone();
                     self.apply_rooms(&desired, &mut active, &session).await?;
                     self.status("ready");
+                    continue;
+                },
+                request = self.rooms.next_test() => {
+                    if let Some(request) = request {
+                        let outcome = if self.rooms.can_test(request.room) {
+                            if let (Some(dir), Some(adapter)) = (self.test_dir, adapter.as_ref()) {
+                                crate::web::send_runtime_test(dir, adapter, request.room, &request.text, self.control.cancel.clone(), self.control.progress).await
+                            } else { "not-submitted" }
+                        } else { "not-submitted" };
+                        let _ = request.result.send(outcome);
+                    }
                     continue;
                 },
                 _ = hangup(&mut self.control.reload) => {
@@ -554,6 +600,7 @@ mod tests {
             },
             rooms: rooms.clone(),
             generation: 1,
+            test_dir: None,
         };
         for (room, path) in [first, second].into_iter().zip(&paths) {
             let state = State::open(room, path, true, 1, None).unwrap();

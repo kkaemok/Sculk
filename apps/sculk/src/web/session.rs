@@ -43,7 +43,7 @@ pub enum Request {
     Select(RoomId),
     Members,
     Receive,
-    Send(Zeroizing<String>),
+    Send(RoomId, Zeroizing<String>),
     Activate {
         writes: bool,
         trigger: Option<Zeroizing<String>>,
@@ -52,6 +52,7 @@ pub enum Request {
 }
 
 struct Review {
+    room: RoomId,
     token: Zeroizing<String>,
     text: Zeroizing<String>,
     expires: Instant,
@@ -373,21 +374,28 @@ impl Job {
         &self,
         epoch: u64,
         text: Zeroizing<String>,
+        requested: Option<RoomId>,
     ) -> std::result::Result<Value, ApiError> {
         self.check_owner(epoch)?;
         if text.trim().is_empty() || text.len() > 4096 || text.contains('\0') {
             return Err(ApiError::bad("invalid-test-message"));
         }
         let mut details = self.details.lock().map_err(|_| ApiError::internal())?;
-        if details.phase != "ready" || details.busy || details.test_write_used {
+        if !matches!(details.phase, "ready" | "running") || details.busy || details.test_write_used {
             return Err(ApiError::conflict("test-send-unavailable"));
         }
+        let room = requested.or_else(|| self.room()).ok_or_else(|| ApiError::conflict("select-a-room-first"))?;
+        if details.phase == "running" {
+            if !self.room_control.lock().map_err(|_| ApiError::internal())?.as_ref().is_some_and(|control| control.can_test(room)) {
+                return Err(ApiError::conflict("test-room-not-active-or-read-only"));
+            }
+        } else if Some(room) != self.room() && !details.rooms.as_ref().and_then(|listing| listing["rooms"].as_array()).is_some_and(|rooms| rooms.iter().any(|item| item["id"].as_str() == Some(room.get().to_string().as_str()))) {
+            return Err(ApiError::bad("invalid-room-scope"));
+        }
         let token = Zeroizing::new(super::security::token().map_err(|_| ApiError::internal())?);
-        let room = self
-            .room()
-            .ok_or_else(|| ApiError::conflict("select-a-room-first"))?;
         let preview = json!({"room": room.get().to_string(),"text":&*text,"ticket":&*token});
         details.review = Some(Review {
+            room,
             token,
             text,
             expires: Instant::now() + Duration::from_secs(60),
@@ -395,11 +403,11 @@ impl Job {
         Ok(preview)
     }
 
-    pub fn submit(&self, epoch: u64, ticket: &str) -> std::result::Result<(), ApiError> {
+    pub fn submit(self: &Arc<Self>, epoch: u64, ticket: &str) -> std::result::Result<(), ApiError> {
         use subtle::ConstantTimeEq;
         self.check_owner(epoch)?;
         let mut details = self.details.lock().map_err(|_| ApiError::internal())?;
-        if details.phase != "ready" || details.busy || details.test_write_used {
+        if !matches!(details.phase, "ready" | "running") || details.busy || details.test_write_used {
             return Err(ApiError::conflict("test-send-unavailable"));
         }
         let review = details
@@ -410,9 +418,24 @@ impl Job {
                     && bool::from(review.token.as_bytes().ct_eq(ticket.as_bytes()))
             })
             .ok_or_else(|| ApiError::conflict("test-send-review-missing-or-expired"))?;
-        self.requests
-            .try_send(Request::Send(review.text))
-            .map_err(|_| ApiError::conflict("operation-unavailable"))?;
+        if details.phase == "running" {
+            let control = self.room_control.lock().map_err(|_| ApiError::internal())?;
+            let response = control.as_ref().ok_or_else(|| ApiError::conflict("test-send-unavailable"))?
+                .queue_test(review.room, review.text).map_err(|_| ApiError::conflict("test-send-unavailable"))?;
+            let job = self.clone();
+            tokio::spawn(async move {
+                let outcome = response.await.unwrap_or("not-submitted");
+                if let Ok(mut details) = job.details.lock() {
+                    details.test_write_used = false;
+                    details.busy = false;
+                    details.action = "send";
+                    details.outcome = outcome;
+                }
+            });
+        } else {
+            self.requests.try_send(Request::Send(review.room, review.text))
+                .map_err(|_| ApiError::conflict("operation-unavailable"))?;
+        }
         details.busy = true;
         details.test_write_used = true;
         Ok(())
@@ -653,6 +676,9 @@ impl Job {
                     self.progress.completed(Stage::RoomSelection);
                     self.details.lock().map_err(|_| "room status unavailable")?.selected = Some(details);
                     self.phase("ready");
+                if self.details.lock().map_err(|_| "room status unavailable")?.rooms.is_none() {
+                    self.list_rooms(&session, cancel.clone()).await;
+                }
                 } else {
                     self.phase("listing-rooms");
                     self.list_rooms(&session, cancel.clone()).await;
@@ -720,8 +746,10 @@ impl Job {
                             println!("controlled-receive outcome={outcome}");
                             self.complete_action("receive", outcome);
                         }
-                        Request::Send(text) => {
-                            let result = self.send_once(&state.files, &session, &text, cancel.clone()).await;
+                        Request::Send(room, text) => {
+                            let result = if self.verify_room(&session, room, cancel.clone()).await.is_ok() {
+                                self.send_once(&state.files, &session, room, &text, cancel.clone()).await
+                            } else { "room-verification-failed" };
                             if let Ok(mut details) = self.details.lock() {
                                 details.test_write_used = false;
                             }
@@ -753,7 +781,7 @@ impl Job {
             let control = if single {
                 None
             } else {
-                Some(multi::Rooms::new(rooms.clone())?)
+                Some(multi::Rooms::new(rooms.clone())?.with_writes(writes))
             };
             let room = self.room().ok_or("selected room required")?;
             let setup = tokio::task::spawn_blocking(move || {
@@ -842,7 +870,7 @@ impl Job {
                         best_effort_live: true,
                     };
                     if let Some(control) = control {
-                        multi::run(setups, &authorized, session, run_control, control).await
+                        multi::run(setups, &authorized, session, run_control, control, &state.files.private).await
                     } else {
                         setups
                             .pop()
@@ -991,12 +1019,10 @@ impl Job {
         &self,
         files: &Files,
         session: &Session,
+        room: RoomId,
         text: &str,
         cancel: watch::Receiver<bool>,
     ) -> &'static str {
-        let Some(room) = self.room() else {
-            return "not-submitted";
-        };
         if *cancel.borrow() {
             return "cancelled-before-submission";
         }
@@ -1088,10 +1114,13 @@ pub fn stamp(bytes: &[u8]) -> [u8; 32] {
 }
 
 pub fn pending_test(files: &Files) -> Result<bool> {
-    if !files.private.exists(WRITE_LEDGER)? {
+    pending_test_in(&files.private)
+}
+fn pending_test_in(private: &super::Folder) -> Result<bool> {
+    if !private.exists(WRITE_LEDGER)? {
         return Ok(false);
     }
-    let value: Value = serde_json::from_slice(&files.private.read(WRITE_LEDGER, 512)?)?;
+    let value: Value = serde_json::from_slice(&private.read(WRITE_LEDGER, 512)?)?;
     match value.get("outcome").and_then(Value::as_str) {
         Some("pending") => Ok(true),
         Some(
@@ -1105,7 +1134,10 @@ pub fn pending_test(files: &Files) -> Result<bool> {
     }
 }
 fn record_test(files: &Files, room: RoomId, outcome: &str) -> Result<()> {
-    files.private.atomic(
+    record_test_in(&files.private, room, outcome)
+}
+fn record_test_in(private: &super::Folder, room: RoomId, outcome: &str) -> Result<()> {
+    private.atomic(
         WRITE_LEDGER,
         &serde_json::to_vec(&json!({"version":1,"room":room.get().to_string(),"outcome":outcome}))?,
         true,
@@ -1129,3 +1161,31 @@ pub fn review_unknown(files: &Files) -> Result<()> {
 #[cfg(test)]
 #[path = "session_tests.rs"]
 mod tests;
+
+// Share the same ledger and outbound rate policy with the running bot.
+pub(crate) async fn send_runtime_test(
+    private: &super::Folder,
+    adapter: &sculk_bot::SessionOutbound,
+    room: RoomId,
+    text: &str,
+    cancel: watch::Receiver<bool>,
+    progress: &Progress,
+) -> &'static str {
+    use sculk_bot::{Outbound, OutboundError};
+    if *cancel.borrow() { return "cancelled-before-submission"; }
+    match pending_test_in(private) {
+        Ok(false) => {}
+        Ok(true) => return "unresolved-prior-write",
+        Err(_) => return "write-ledger-unavailable",
+    }
+    if record_test_in(private, room, "pending").is_err() { return "write-ledger-unavailable"; }
+    let outcome = match adapter.send(room, text, cancel).await {
+        Ok(_) => { progress.completed(Stage::MessageSend); "acknowledged" }
+        Err(OutboundError::NotSent | OutboundError::Unavailable) => "not-submitted",
+        Err(OutboundError::Cancelled) => "cancelled-before-submission",
+        Err(OutboundError::Rejected(_)) => "rejected",
+        Err(_) => return "delivery-unknown",
+    };
+    if record_test_in(private, room, outcome).is_err() { return "write-ledger-unconfirmed"; }
+    outcome
+}

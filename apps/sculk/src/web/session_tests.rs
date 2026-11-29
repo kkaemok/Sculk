@@ -82,7 +82,7 @@ async fn browser_review_binds_text_and_room_and_uncertain_tls_write_cannot_resen
         let (job, mut queue) = fixture();
         job.phase("ready");
         let preview = job
-            .review(7, Zeroizing::new("합성 메시지 😀".to_owned()))
+            .review(7, Zeroizing::new("합성 메시지 😀".to_owned()), None)
             .unwrap();
         let ticket = preview["ticket"].as_str().unwrap();
         assert_eq!(preview["room"], "9007199254740993");
@@ -90,7 +90,7 @@ async fn browser_review_binds_text_and_room_and_uncertain_tls_write_cannot_resen
         assert!(job.submit(8, ticket).is_err());
         job.submit(7, ticket).unwrap();
         assert!(job.submit(7, ticket).is_err());
-        let Request::Send(message) = queue.recv().await.unwrap() else {
+        let Request::Send(room, message) = queue.recv().await.unwrap() else {
             panic!("expected reviewed send")
         };
 
@@ -133,7 +133,7 @@ async fn browser_review_binds_text_and_room_and_uncertain_tls_write_cannot_resen
             .unwrap();
         let mut peer = Framed::new(peer.unwrap(), LocoCodec::default());
         let (outcome, peer) = tokio::join!(
-            job.send_once(&files, &session, &message, cancel.clone()),
+            job.send_once(&files, &session, room, &message, cancel.clone()),
             async {
                 let write = peer.next().await.unwrap().unwrap();
                 let body = write.document().unwrap();
@@ -204,7 +204,7 @@ fn discovery_is_read_only_until_an_explicit_listed_room_is_selected() {
             }
         )
         .is_err());
-    assert!(job.review(7, Zeroizing::new("fixture".into())).is_err());
+    assert!(job.review(7, Zeroizing::new("fixture".into()), None).is_err());
     assert!(job.submit(7, "fixture").is_err());
     assert!(job.enqueue(7, Request::Select(room)).is_err());
     job.details.lock().unwrap().rooms = Some(json!({"rooms":[{"id":room.get().to_string()}]}));

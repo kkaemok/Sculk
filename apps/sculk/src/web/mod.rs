@@ -3,6 +3,7 @@ mod files;
 pub(crate) use files::Folder;
 mod security;
 mod session;
+pub(crate) use session::send_runtime_test;
 #[cfg(test)]
 mod tests;
 
@@ -282,6 +283,7 @@ struct RoomToggle {
 #[serde(deny_unknown_fields)]
 struct SendReview {
     text: Zeroizing<String>,
+    room: Option<String>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -595,6 +597,12 @@ async fn route(state: Arc<State>, request: Request) -> Api<Response> {
             job(&state)?.enqueue(user.epoch, operation)?;
             json!({"started":true})
         }
+        "/api/rooms/preferences" => {
+            let input: RoomPreferences = parse(request).await?;
+            let rooms = parse_room_ids(&input.rooms)?;
+            state.files.private.atomic("web-rooms.json", &serde_json::to_vec(&rooms.iter().map(|room| room.get().to_string()).collect::<Vec<_>>()).map_err(|_| ApiError::internal())?, true).map_err(|_| ApiError::internal())?;
+            json!({"ok":true})
+        }
         "/api/rooms/select" => {
             let input: SelectRoom = parse(request).await?;
             if !input.confirm {
@@ -612,7 +620,8 @@ async fn route(state: Arc<State>, request: Request) -> Api<Response> {
         }
         "/api/test/review" => {
             let input: SendReview = parse(request).await?;
-            job(&state)?.review(user.epoch, input.text)?
+            let room = input.room.as_deref().map(parse_room_id).transpose()?;
+            job(&state)?.review(user.epoch, input.text, room)?
         }
         "/api/test/send" => {
             let input: SendConfirm = parse(request).await?;
@@ -957,21 +966,43 @@ fn save_bot_policy(state: &State, policy: BotPolicy) -> Api {
     Ok(json!({"ok":true}))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RoomPreferences {
+    rooms: Vec<String>,
+}
+fn parse_room_id(id: &str) -> Api<RoomId> {
+    id.parse::<i64>().ok().and_then(|id| RoomId::new(id).ok()).ok_or_else(|| ApiError::bad("invalid-room-id"))
+}
+fn parse_room_ids(ids: &[String]) -> Api<Vec<RoomId>> {
+    if ids.len() > 16 { return Err(ApiError::bad("invalid-room-scope")); }
+    let mut rooms = Vec::new();
+    for id in ids {
+        let room = parse_room_id(id)?;
+        if rooms.contains(&room) { return Err(ApiError::bad("invalid-room-scope")); }
+        rooms.push(room);
+    }
+    Ok(rooms)
+}
 fn profile_view(state: &State) -> Api {
+    let room_ids: Vec<String> = if state.files.private.exists("web-rooms.json").map_err(|_| ApiError::internal())? {
+        serde_json::from_slice(&state.files.private.read("web-rooms.json", 4096).map_err(|_| ApiError::internal())?).map_err(|_| ApiError::internal())?
+    } else { Vec::new() };
+    parse_room_ids(&room_ids)?;
     if !state
         .files
         .private
         .exists(PROFILE)
         .map_err(|_| ApiError::internal())?
     {
-        return Ok(json!({"profile":null,"device_identity_present":false}));
+        return Ok(json!({"profile":null,"device_identity_present":false,"room_ids":room_ids}));
     }
     let path = state.files.private_path.join(PROFILE);
     let profile = sculk_auth_client::browser_profile(&path)
         .map_err(|_| ApiError::unavailable("private-profile-unavailable"))?;
     let identity = Prepared::load_web(&path, &Progress::default(), false)
         .is_ok_and(|prepared| prepared.has_device_identity());
-    Ok(json!({"profile":profile,"device_identity_present":identity}))
+    Ok(json!({"profile":profile,"device_identity_present":identity,"room_ids":room_ids}))
 }
 fn validate_profile(state: &State) -> Value {
     let progress = Progress::default();
