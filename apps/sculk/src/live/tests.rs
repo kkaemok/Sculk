@@ -665,15 +665,17 @@ async fn multiple_writes_have_separate_durable_fences_and_never_replay_an_ambigu
         let state = State::open(id, &path, true, 2, None).unwrap();
         let room = Room::new(id, 32, managed::Budget::default(), &state.staged).unwrap();
         let progress = Progress::default();
-        let bot = Compiler::default()
-            .compile(&[Source {
-                filename: "multi.sc",
-                text:
-                    "command ping:\n    trigger:\n        reply \"첫째\"\n        reply \"둘째\"\n",
-            }])
-            .unwrap()
-            .install(Bot::new(Default::default()).unwrap())
-            .unwrap();
+        let bot = Compiler::new(Limits {
+            handler_time: Duration::from_secs(2),
+            ..Limits::default()
+        })
+        .compile(&[Source {
+            filename: "multi.sc",
+            text: "command ping:\n    trigger:\n        reply \"첫째\"\n        reply \"둘째\"\n",
+        }])
+        .unwrap()
+        .install(Bot::new(Default::default()).unwrap())
+        .unwrap();
         let mut session = Some(session);
         let runner = Runner::new(
             bot,
