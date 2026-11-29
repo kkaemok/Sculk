@@ -223,7 +223,7 @@ pub(crate) async fn run(
                 || async {
                     match tokio::time::timeout(
                         Duration::from_secs(65),
-                        authorized.connect(group.control.progress, group.control.cancel.clone()),
+                        authorized.connect_persistent(group.control.progress, group.control.cancel.clone()),
                     )
                     .await
                     {
@@ -237,9 +237,16 @@ pub(crate) async fn run(
             match result {
                 Ok(session) => session,
                 Err(AttemptError::Cancelled) => return Ok(()),
-                Err(AttemptError::Transient(error) | AttemptError::Permanent(error)) => {
-                    return Err(error.into())
+                Err(AttemptError::Transient(_)) => {
+                    group.status("reconnecting");
+                    let mut cancel = group.control.cancel.clone();
+                    tokio::select! {
+                        _ = wait_cancel(&mut cancel) => return Ok(()),
+                        _ = tokio::time::sleep(Duration::from_secs(30)) => {}
+                    }
+                    continue;
                 }
+                Err(AttemptError::Permanent(error)) => return Err(error.into()),
                 Err(_) => return Err(RuntimeError::RecoveryLimit.into()),
             }
         };
@@ -270,7 +277,9 @@ pub(crate) async fn run(
             Err(error) => {
                 let recover = error
                     .downcast_ref::<managed::Error>()
-                    .is_some_and(recoverable);
+                    .is_some_and(recoverable)
+                    || error.downcast_ref::<ReceiveError>().is_some_and(|error| matches!(error, ReceiveError::Expired))
+                    || error.downcast_ref::<RequestError>().is_some_and(|error| matches!(error, RequestError::Expired));
                 if !recover {
                     group.control.progress.stage.set(failed_stage);
                     return Err(error);
@@ -287,16 +296,13 @@ pub(crate) async fn run(
         if stable_since.elapsed() >= Duration::from_secs(60) {
             reconnects = 0;
         }
-        reconnects += 1;
-        if reconnects > 5 {
-            return Err(RuntimeError::RecoveryLimit.into());
-        }
+        reconnects = (reconnects + 1).min(6);
         group.control.progress.stage.set(Stage::Recovery);
         group.status("reconnecting");
         let mut cancel = group.control.cancel.clone();
         tokio::select! {
             _ = wait_cancel(&mut cancel) => return Ok(()),
-            _ = tokio::time::sleep(Duration::from_secs((1_u64 << (reconnects - 1)).min(8))) => {}
+            _ = tokio::time::sleep(Duration::from_secs((1_u64 << (reconnects - 1)).min(30))) => {}
         }
     }
 }
@@ -528,7 +534,7 @@ impl Group<'_> {
                     }
                 }
                 Err(ReceiveError::Cancelled) => return Ok(()),
-                Err(ReceiveError::Expired) => return Err(RuntimeError::Intervention.into()),
+                Err(error @ ReceiveError::Expired) => return Err(error.into()),
                 Err(error) => return Err(managed::Error::from(error).into()),
             }
         }

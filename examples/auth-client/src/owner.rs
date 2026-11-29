@@ -261,7 +261,8 @@ impl Drop for ClearChallenge<'_> {
 
 /// Owner-approved credentials and the exact route/profile bound to their UUID.
 pub struct Authorized {
-    credentials: Credentials,
+    user_id: u64,
+    authorization: tokio::sync::Mutex<(Provider, Credentials)>,
     device: Zeroizing<String>,
     connector: Connector,
     route: Route,
@@ -653,9 +654,11 @@ impl Prepared {
                 "local-cap"
             }
         );
+        let device = Zeroizing::new(provider.device_uuid().to_owned());
         Ok(Authorized {
-            credentials,
-            device: Zeroizing::new(provider.device_uuid().to_owned()),
+            user_id: credentials.user_id(),
+            authorization: tokio::sync::Mutex::new((provider, credentials)),
+            device,
             connector: self.connector,
             route: self.route,
             _device_lock: device_lock,
@@ -701,7 +704,7 @@ fn lock_device(_: &Path) -> Result<std::fs::File, Failure> {
 impl Authorized {
     /// Exact identity returned by the HTTPS provider and checked by LOGINLIST.
     pub fn user_id(&self) -> u64 {
-        self.credentials.user_id()
+        self.user_id
     }
 
     /// Open one verified session with the same in-memory credentials and exact route.
@@ -711,9 +714,7 @@ impl Authorized {
         progress: &Progress,
         cancel: watch::Receiver<bool>,
     ) -> Result<Session, connect::Error> {
-        let token = self
-            .credentials
-            .protocol_token()
+        let token = self.authorization.lock().await.1.protocol_token()
             .map_err(|error| match error {
                 auth::Error::Expired => connect::Error::Expired,
                 _ => connect::Error::Config,
@@ -733,6 +734,25 @@ impl Authorized {
         progress.completed(Stage::Loginlist);
         println!("protocol/account-identity-verified");
         Ok(session)
+    }
+
+    /// Web account lifetime: renew only when the existing credential has
+    /// actually expired. Never save passwords or bypass rejected credentials.
+    pub async fn connect_persistent(
+        &self,
+        progress: &Progress,
+        cancel: watch::Receiver<bool>,
+    ) -> Result<Session, connect::Error> {
+        {
+            let mut authorization = self.authorization.lock().await;
+            let (provider, credentials) = &mut *authorization;
+            if credentials.expires_at() <= tokio::time::Instant::now() {
+                progress.stage.set(Stage::ExplicitRefresh);
+                *credentials = provider.renew_expired(credentials, cancel.clone()).await
+                    .map_err(|_| connect::Error::Expired)?;
+            }
+        }
+        self.connect(progress, cancel).await
     }
 }
 

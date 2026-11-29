@@ -753,7 +753,7 @@ impl Job {
                                 SessionState::Authenticated => continue,
                                 SessionState::Closed => return Err(sculk_client::session::AuthError::Interrupted.into()),
                                 SessionState::Failed(sculk_client::session::AuthError::Expired) => {
-                                    return Err(RuntimeError::Intervention.into());
+                                    return Err(sculk_client::session::AuthError::Expired.into());
                                 }
                                 SessionState::Failed(error) => return Err(error.clone().into()),
                                 _ => return Err(sculk_client::session::AuthError::State.into()),
@@ -832,6 +832,14 @@ impl Job {
                             .await;
                     if matches!(closed, Ok(Ok(()))) {
                         self.progress.completed(Stage::Shutdown);
+                    }
+                    if !*cancel.borrow() && other.as_ref().err().is_some_and(|error| {
+                        matches!(error.downcast_ref::<sculk_client::session::AuthError>(), Some(sculk_client::session::AuthError::Interrupted | sculk_client::session::AuthError::Expired))
+                    }) {
+                        self.phase("connecting");
+                        self.complete_action("account", "reconnecting");
+                        session = self.reconnect_account(&authorized, cancel.clone()).await?;
+                        continue;
                     }
                     return other.map(|_| ());
                 }
@@ -977,7 +985,30 @@ impl Job {
             // in-memory authorization and reconnect without a password login.
             self.phase("connecting");
             self.complete_action("bot-stop", reason);
-            session = authorized.connect(&self.progress, cancel.clone()).await?;
+            session = self.reconnect_account(&authorized, cancel.clone()).await?;
+        }
+    }
+
+    async fn reconnect_account(
+        &self,
+        authorized: &sculk_auth_client::Authorized,
+        mut cancel: watch::Receiver<bool>,
+    ) -> Result<Session> {
+        use sculk_client::recovery::AttemptError;
+        loop {
+            match authorized.connect_persistent(&self.progress, cancel.clone()).await {
+                Ok(session) => return Ok(session),
+                Err(error) => match sculk_client::managed::classify(error) {
+                    AttemptError::Transient(_) => {
+                        tokio::select! {
+                            _ = crate::live::wait_cancel(&mut cancel) => return Err(sculk_client::connect::Error::Cancelled.into()),
+                            _ = tokio::time::sleep(Duration::from_secs(15)) => {}
+                        }
+                    }
+                    AttemptError::Permanent(error) => return Err(error.into()),
+                    _ => return Err(sculk_client::connect::Error::Cancelled.into()),
+                },
+            }
         }
     }
 

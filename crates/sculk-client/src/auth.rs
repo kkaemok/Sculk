@@ -826,6 +826,25 @@ impl Provider {
         }
         self.finish(guard, result, State::CredentialsReady)
     }
+    /// Renew only the current, expired credential generation. A successful
+    /// refresh supplies a new deadline; an ambiguous or rejected refresh is
+    /// terminal and never retried. This does not perform password login.
+    pub async fn renew_expired(
+        &mut self,
+        credentials: &Credentials,
+        cancel: watch::Receiver<bool>,
+    ) -> Result<Credentials, Error> {
+        if self.state() != State::Expired
+            || self.credential_deadline != Some(credentials.expires)
+            || credentials.user != self.expected
+            || credentials.device.as_str() != self.device_uuid()
+        {
+            return Err(Error::State);
+        }
+        self.refreshed = false;
+        self.refresh(credentials, cancel).await
+    }
+
     /// Mark expiration when known credentials have aged out. No network operation.
     pub fn check_expiration(&mut self, credentials: &Credentials) -> Result<(), Error> {
         if !matches!(self.state(), State::CredentialsReady | State::Expired) {
