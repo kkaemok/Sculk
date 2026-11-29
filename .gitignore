@@ -9,3 +9,10 @@
 .env
 *.credentials.json
 *.device-identity
+
+# State created by local browser management or the hosting-panel launcher.
+/private/
+/data/
+/.sculk/
+/sculk.toml
+/web-admin.json

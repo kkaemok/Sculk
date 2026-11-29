@@ -19,9 +19,33 @@ pub struct Configuration {
     pub storage: StorageSettings,
     pub live: LiveSettings,
     pub statistics: StatisticsSettings,
+    pub web: WebSettings,
     pub offline_schedule: OfflineSchedule,
     pub permissions: Vec<Permission>,
     pub rooms: Vec<RoomSettings>,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WebSettings {
+    pub enabled: bool,
+    pub bind: std::net::IpAddr,
+    pub port: u16,
+    pub public_origin: Option<String>,
+    pub trusted_proxy: Option<std::net::IpAddr>,
+    pub session_timeout_minutes: u64,
+}
+impl Default for WebSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            bind: std::net::Ipv4Addr::LOCALHOST.into(),
+            port: 8080,
+            public_origin: None,
+            trusted_proxy: None,
+            session_timeout_minutes: 30,
+        }
+    }
 }
 
 #[derive(Clone, Deserialize)]
@@ -193,6 +217,19 @@ impl Configuration {
         }
         let text = std::str::from_utf8(&bytes)?;
         let config: Self = toml::from_str(text).map_err(|_| "invalid Sculk TOML configuration")?;
+        if config.web.port == 0
+            || !(5..=120).contains(&config.web.session_timeout_minutes)
+            || config
+                .web
+                .public_origin
+                .as_ref()
+                .is_some_and(|origin| origin.len() > 256)
+            || (config.web.enabled
+                && !config.web.bind.is_loopback()
+                && config.web.trusted_proxy.is_none())
+        {
+            return Err("invalid web port, origin, proxy or session timeout".into());
+        }
         if !(1..=128).contains(&config.limits.event_capacity)
             || !(1..=30_000).contains(&config.limits.handler_ms)
             || config.permissions.len() > 128

@@ -5,7 +5,7 @@ mod tests;
 
 use crate::{Host, Result};
 use outbound::{EventWrites, Outcome, ReadOnly};
-use sculk_auth_client::{permit_service, signal_channel, Prepared, Progress, Stage};
+use sculk_auth_client::{permit_service, signal_channel, Authorized, Prepared, Progress, Stage};
 use sculk_bot::{
     Bot, Connection, Event, Failure, Gap, HandlerError, Message, MessageId, OutboundError,
     SessionOutbound, SessionState, StopReason, Synchronization,
@@ -132,46 +132,11 @@ fn execute(
             Ok(text)
         })
         .transpose()?;
-    let live = &host.config.live;
-    let writes = live.enable_write || trigger.is_some();
-    let state = if trigger.is_some() {
-        State::probe(room)
-    } else {
+    let writes = host.config.live.enable_write || trigger.is_some();
+    if trigger.is_none() {
         prepared.require_validated_profile()?;
-        let directory = host.directory.join(
-            live.checkpoint_dir
-                .as_ref()
-                .ok_or("live.checkpoint_dir is required")?,
-        );
-        let storage = &host.config.storage;
-        let storage_path = storage.enabled.then(|| host.directory.join(&storage.path));
-        progress.stage.set(Stage::Checkpoint);
-        State::open(
-            room,
-            &directory,
-            writes,
-            live.max_writes_per_event,
-            storage_path.as_deref(),
-        )?
-    };
-    progress.stage.set(Stage::Configuration);
-    let (mut bot, _) = host.compile(state.counters.clone())?;
-    let activity = host.config.statistics.open(&[room])?;
-    if let Some(activity) = &activity {
-        bot.activity(activity.clone());
     }
-    let directory = if live.member_directory {
-        Some(Arc::new(sculk_bot::Directory::new(
-            &[room],
-            1024,
-            Duration::from_secs(360),
-        )?))
-    } else {
-        None
-    };
-    if let Some(directory) = &directory {
-        bot.directory(directory.clone());
-    }
+    let setup = RunSetup::open(host, room, writes, trigger.is_none(), progress)?;
     let approval = if service {
         permit_service(&prepared, writes, progress)?
     } else {
@@ -184,7 +149,10 @@ fn execute(
         let (shutdown_signal, cancel) = signal_channel()?;
         let reload = if trigger.is_none() {
             Some(Reload {
-                signal: signal(SignalKind::hangup())?,
+                signal: Some(signal(SignalKind::hangup())?),
+                requests: None,
+                #[cfg(feature = "web")]
+                scripts: None,
                 config: host.config.clone(),
                 directory: host.directory.to_path_buf(),
             })
@@ -195,27 +163,195 @@ fn execute(
             let authorized = prepared
                 .authorize(approval, options.refresh, progress, cancel.clone())
                 .await?;
-            let manager = Room::new(room, 512, managed::Budget::default(), &state.staged)?;
-            let mut runner = Runner::new(
-                bot,
-                manager,
-                state,
-                progress,
-                cancel.clone(),
-                trigger,
-                writes.then(|| Duration::from_secs(live.write_interval_seconds)),
-            );
-            runner.reload = reload;
-            runner.activity = activity;
-            runner.directory = directory;
-            runner
-                .run(|| authorized.connect(progress, cancel.clone()))
+            setup
+                .run(
+                    authorized,
+                    None,
+                    RunControl {
+                        progress,
+                        cancel,
+                        trigger,
+                        reload,
+                        observe: None,
+                    },
+                )
                 .await
         }
         .await;
         shutdown_signal.abort();
         result
     })
+}
+
+use sculk_bot::RoomId;
+
+pub(super) struct RunSetup {
+    bot: Bot,
+    state: State,
+    room: RoomId,
+    interval: Option<Duration>,
+    activity: Option<Arc<sculk_bot::Activity>>,
+    directory: Option<Arc<sculk_bot::Directory>>,
+    handlers: usize,
+    commands: usize,
+}
+
+pub(super) struct RunPolicy {
+    pub writes: bool,
+    pub durable: bool,
+    pub allow_multiple: bool,
+}
+
+pub(super) struct RunControl<'a> {
+    pub progress: &'a Progress,
+    pub cancel: watch::Receiver<bool>,
+    pub trigger: Option<&'a str>,
+    pub reload: Option<Reload>,
+    pub observe: Option<Arc<std::sync::Mutex<RuntimeStatus>>>,
+}
+
+impl RunSetup {
+    pub fn open(
+        host: &Host<'_>,
+        room: RoomId,
+        writes: bool,
+        durable: bool,
+        progress: &Progress,
+    ) -> Result<Self> {
+        Self::prepare(
+            host,
+            room,
+            RunPolicy {
+                writes,
+                durable,
+                allow_multiple: durable,
+            },
+            progress,
+            |counters| host.compile(counters),
+        )
+    }
+
+    pub fn prepare(
+        host: &Host<'_>,
+        room: RoomId,
+        policy: RunPolicy,
+        progress: &Progress,
+        compile: impl FnOnce(
+            Arc<sculk_script::GlobalCounters>,
+        ) -> Result<(Bot, sculk_script::CompiledScripts)>,
+    ) -> Result<Self> {
+        let RunPolicy {
+            writes,
+            durable,
+            allow_multiple,
+        } = policy;
+        let live = &host.config.live;
+        let state = if durable {
+            let directory = host.directory.join(
+                live.checkpoint_dir
+                    .as_ref()
+                    .ok_or("live.checkpoint_dir is required")?,
+            );
+            let storage = &host.config.storage;
+            let storage_path = storage.enabled.then(|| host.directory.join(&storage.path));
+            progress.stage.set(Stage::Checkpoint);
+            State::open(
+                room,
+                &directory,
+                writes,
+                if writes && allow_multiple {
+                    live.max_writes_per_event
+                } else {
+                    1
+                },
+                storage_path.as_deref(),
+            )?
+        } else {
+            State::probe(room)
+        };
+        progress.stage.set(Stage::Configuration);
+        let (mut bot, program) = compile(state.counters.clone())?;
+        let activity = host.config.statistics.open(&[room])?;
+        if let Some(activity) = &activity {
+            bot.activity(activity.clone());
+        }
+        let directory = if live.member_directory {
+            Some(Arc::new(sculk_bot::Directory::new(
+                &[room],
+                1024,
+                Duration::from_secs(360),
+            )?))
+        } else {
+            None
+        };
+        if let Some(directory) = &directory {
+            bot.directory(directory.clone());
+        }
+
+        let handlers = program.handlers().len();
+        let commands = program.commands().count();
+        Ok(Self {
+            bot,
+            state,
+            room,
+            interval: writes.then(|| Duration::from_secs(live.write_interval_seconds)),
+            activity,
+            directory,
+            handlers,
+            commands,
+        })
+    }
+
+    pub async fn run(
+        self,
+        authorized: Authorized,
+        initial: Option<Session>,
+        control: RunControl<'_>,
+    ) -> Result<()> {
+        let RunControl {
+            progress,
+            cancel,
+            trigger,
+            reload,
+            observe,
+        } = control;
+        let manager = Room::new(
+            self.room,
+            512,
+            managed::Budget::default(),
+            &self.state.staged,
+        )?;
+        let mut runner = Runner::new(
+            self.bot,
+            manager,
+            self.state,
+            progress,
+            cancel.clone(),
+            trigger,
+            self.interval,
+        );
+        runner.reload = reload;
+        runner.activity = self.activity;
+        runner.directory = self.directory;
+        runner.observe = observe;
+        runner.health.handlers = self.handlers;
+        runner.health.commands = self.commands;
+        let mut initial = initial;
+        runner
+            .run(|| {
+                let session = initial.take();
+                let cancel = cancel.clone();
+                let authorized = &authorized;
+                async move {
+                    if let Some(session) = session {
+                        Ok(session)
+                    } else {
+                        authorized.connect(progress, cancel).await
+                    }
+                }
+            })
+            .await
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -283,6 +419,21 @@ struct Health {
     reconciled: u64,
     suppressed: u64,
     writes: u64,
+    handlers: usize,
+    commands: usize,
+}
+
+#[derive(Clone, Default, serde::Serialize)]
+pub(super) struct RuntimeStatus {
+    pub status: &'static str,
+    generation: u64,
+    dispatched: u64,
+    history_checked: u64,
+    suppressed: u64,
+    acknowledged_writes: u64,
+    handlers: usize,
+    commands: usize,
+    reload_result: Option<&'static str>,
 }
 
 struct Runner<'a> {
@@ -299,21 +450,36 @@ struct Runner<'a> {
     activity: Option<Arc<sculk_bot::Activity>>,
     directory: Option<Arc<sculk_bot::Directory>>,
     directory_refresh: Option<Instant>,
+    observe: Option<Arc<std::sync::Mutex<RuntimeStatus>>>,
 }
 
-struct Reload {
-    signal: Signal,
-    config: crate::config::Configuration,
-    directory: PathBuf,
+pub(super) struct Reload {
+    pub signal: Option<Signal>,
+    pub requests: Option<watch::Receiver<u64>>,
+    #[cfg(feature = "web")]
+    pub scripts: Option<Arc<crate::web::Folder>>,
+    pub config: crate::config::Configuration,
+    pub directory: PathBuf,
 }
 
 async fn hangup(reload: &mut Option<Reload>) {
-    if let Some(reload) = reload {
-        if reload.signal.recv().await.is_some() {
-            return;
-        }
+    let Some(reload) = reload else {
+        return std::future::pending().await;
+    };
+    tokio::select! {
+        _ = async {
+            if let Some(signal) = &mut reload.signal {
+                if signal.recv().await.is_some() { return; }
+            }
+            std::future::pending().await
+        } => {},
+        _ = async {
+            if let Some(requests) = &mut reload.requests {
+                if requests.changed().await.is_ok() { return; }
+            }
+            std::future::pending().await
+        } => {},
     }
-    std::future::pending().await
 }
 
 impl<'a> Runner<'a> {
@@ -340,6 +506,7 @@ impl<'a> Runner<'a> {
             activity: None,
             directory: None,
             directory_refresh: None,
+            observe: None,
         }
     }
 
@@ -347,7 +514,26 @@ impl<'a> Runner<'a> {
         *self.cancel.borrow() || self.cancel.has_changed().is_err()
     }
 
-    fn health(&self, status: &str) {
+    fn health(&self, status: &'static str) {
+        if let Some(observer) = &self.observe {
+            if let Ok(mut observer) = observer.lock() {
+                let reload_result = match status {
+                    "scripts-reloaded" | "script-reload-rejected" => Some(status),
+                    _ => observer.reload_result,
+                };
+                *observer = RuntimeStatus {
+                    status,
+                    generation: self.room.generation(),
+                    dispatched: self.health.dispatched,
+                    history_checked: self.health.reconciled,
+                    suppressed: self.health.suppressed,
+                    acknowledged_writes: self.health.writes,
+                    handlers: self.health.handlers,
+                    commands: self.health.commands,
+                    reload_result,
+                };
+            }
+        }
         println!("live/{status} generation={} dispatched={} history-checked={} suppressed={} acknowledged-writes={}",
             self.room.generation(), self.health.dispatched, self.health.reconciled, self.health.suppressed, self.health.writes);
     }
@@ -708,16 +894,29 @@ impl<'a> Runner<'a> {
 
     async fn reload_scripts(&mut self, config: crate::config::Configuration, directory: PathBuf) {
         let counters = self.state.counters.clone();
+        #[cfg(feature = "web")]
+        let scripts = self
+            .reload
+            .as_ref()
+            .and_then(|reload| reload.scripts.clone());
         let replacement = tokio::task::spawn_blocking(move || {
-            Host {
+            let host = Host {
                 config,
                 directory: &directory,
+            };
+            #[cfg(feature = "web")]
+            if let Some(scripts) = scripts {
+                return crate::web::installed_snapshot(&host, &scripts, counters).map(
+                    |(bot, program)| (bot, program.handlers().len(), program.commands().count()),
+                );
             }
-            .compile(counters)
-            .map(|(bot, _)| bot)
+            host.compile(counters)
+                .map(|(bot, program)| (bot, program.handlers().len(), program.commands().count()))
         })
         .await;
-        if let Ok(Ok(mut bot)) = replacement {
+        if let Ok(Ok((mut bot, handlers, commands))) = replacement {
+            self.health.handlers = handlers;
+            self.health.commands = commands;
             if let Some(activity) = &self.activity {
                 bot.activity(activity.clone());
             }
@@ -825,6 +1024,13 @@ impl<'a> Runner<'a> {
         }
         self.acknowledge(message, true).await?;
         self.health.dispatched = self.health.dispatched.saturating_add(1);
+        if let Some(observer) = &self.observe {
+            if let Ok(mut observer) = observer.lock() {
+                observer.dispatched = self.health.dispatched;
+                observer.suppressed = self.health.suppressed;
+                observer.acknowledged_writes = self.health.writes;
+            }
+        }
         Ok(self.trigger.is_some())
     }
 
@@ -888,7 +1094,7 @@ async fn until(deadline: Option<Instant>) {
     }
 }
 
-async fn wait_cancel(cancel: &mut watch::Receiver<bool>) {
+pub(super) async fn wait_cancel(cancel: &mut watch::Receiver<bool>) {
     while !*cancel.borrow_and_update() {
         if cancel.changed().await.is_err() {
             break;

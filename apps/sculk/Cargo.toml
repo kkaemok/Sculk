@@ -9,7 +9,17 @@ repository.workspace = true
 [features]
 live-validation = ["dep:sculk-auth-client", "dep:sculk-client", "sculk-client/session-recovery", "sculk-client/checkpoint-file"]
 
+web = ["live-validation", "dep:axum", "dep:base64", "dep:hyper", "dep:hyper-util", "dep:ring", "dep:subtle", "dep:toml_edit", "dep:zeroize"]
+
 [dependencies]
+base64 = { version = "0.22", optional = true }
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"], optional = true }
+hyper = { version = "1", default-features = false, features = ["http1", "server"], optional = true }
+hyper-util = { version = "0.1", default-features = false, features = ["tokio", "service"], optional = true }
+ring = { version = "0.17", optional = true }
+subtle = { version = "2", optional = true }
+toml_edit = { version = "0.25", optional = true }
+zeroize = { version = "1", optional = true, features = ["serde"] }
 sculk-client = { workspace = true, optional = true }
 sculk-auth-client = { path = "../../examples/auth-client", features = ["live"], optional = true }
 bson.workspace = true

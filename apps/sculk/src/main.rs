@@ -4,6 +4,12 @@ mod fixtures;
 mod live;
 mod offline_schedule;
 mod storage;
+#[cfg(all(unix, feature = "web"))]
+mod web;
+
+#[cfg(all(test, unix, feature = "live-validation"))]
+#[path = "../../../crates/sculk-client/tests/support/mod.rs"]
+mod tls_support;
 
 use config::Configuration;
 use sculk_bot::{Bot, BoxFuture, Event, Message, Outbound, OutboundError, OutboundReceipt, RoomId};
@@ -30,6 +36,7 @@ sculk syntax list [--category CATEGORY]
 sculk syntax search QUERY | info NAME
 sculk syntax export --format json
 sculk [--config PATH] run --offline [--schedule]
+sculk [--config PATH] web | run --web
 sculk [--config PATH] run --live PRIVATE_JSON [--refresh] [--report NEW_PATH]
 sculk [--config PATH] run --live PRIVATE_JSON --validate-command PRIVATE_TRIGGER_FILE
 sculk [--config PATH] run --live-service PRIVATE_JSON
@@ -131,6 +138,12 @@ fn cli(args: Vec<String>) -> Result<ExitCode> {
             syntax(action, options)?;
         }
         ["script", "list"] => list(&Host::load(path)?.script_paths()?),
+        ["web"] | ["run", "--web"] => {
+            #[cfg(all(unix, feature = "web"))]
+            return web::launch(path);
+            #[cfg(not(all(unix, feature = "web")))]
+            return Err("web management requires a Unix build with --features web".into());
+        }
         ["run", "--offline"] => Host::load(path)?.run_offline()?,
         ["run", "--offline", "--schedule"] => offline_schedule::run(&Host::load(path)?)?,
         ["run", mode @ ("--live" | "--live-service"), auth, options @ ..] => {

@@ -1,0 +1,373 @@
+use super::*;
+use std::{fs, os::unix::fs::symlink};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+struct Fixture {
+    _root: tempfile::TempDir,
+    state: Arc<State>,
+    address: SocketAddr,
+    stop: watch::Sender<bool>,
+    task: tokio::task::JoinHandle<Result<()>>,
+    token: Zeroizing<String>,
+}
+
+impl Fixture {
+    async fn open() -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        fs::create_dir(root.path().join("scripts")).unwrap();
+        fs::write(
+            root.path().join("scripts/초기.sc"),
+            "command ping:\n    trigger:\n        reply \"안녕\"\n",
+        )
+        .unwrap();
+        fs::write(
+            root.path().join("sculk.toml"),
+            format!("[web]\nenabled = true\nport = {}\n", address.port()),
+        )
+        .unwrap();
+        let config = Configuration::read(&root.path().join("sculk.toml")).unwrap();
+        let files = Files::open(root.path(), &config.bot.scripts).unwrap();
+        let (admin, token) = Admin::open(&files.private, 5).unwrap();
+        let (stop, shutdown) = watch::channel(false);
+        let state = Arc::new(State {
+            root: root.path().to_owned(),
+            config_name: "sculk.toml".to_owned(),
+            origin: Origin::load(&config.web).unwrap(),
+            config,
+            files,
+            admin,
+            coordinator: Coordinator::default(),
+            changes: tokio::sync::Mutex::new(()),
+            preflight: Mutex::default(),
+            started: Instant::now(),
+            shutdown: shutdown.clone(),
+        });
+        let task = tokio::spawn(serve(listener, state.clone(), shutdown));
+        Self {
+            _root: root,
+            state,
+            address,
+            stop,
+            task,
+            token: token.unwrap(),
+        }
+    }
+
+    async fn http(&self, path: &str, data: Option<Value>, headers: &[(&str, &str)]) -> Http {
+        let data = data.map(|value| serde_json::to_vec(&value).unwrap());
+        let method = if data.is_some() { "POST" } else { "GET" };
+        let mut stream = tokio::net::TcpStream::connect(self.address).await.unwrap();
+        let mut req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n",
+            self.address
+        );
+        for (key, value) in headers {
+            req.push_str(&format!("{key}: {value}\r\n"));
+        }
+        if let Some(data) = &data {
+            req.push_str(&format!(
+                "Content-Type: application/json\r\nContent-Length: {}\r\n",
+                data.len()
+            ));
+        }
+        req.push_str("\r\n");
+        stream.write_all(req.as_bytes()).await.unwrap();
+        if let Some(data) = data {
+            stream.write_all(&data).await.unwrap();
+        }
+        let mut output = String::new();
+        tokio::time::timeout(Duration::from_secs(15), stream.read_to_string(&mut output))
+            .await
+            .unwrap()
+            .unwrap();
+        let (headers, body) = output.split_once("\r\n\r\n").unwrap();
+        Http {
+            code: headers
+                .split_ascii_whitespace()
+                .nth(1)
+                .unwrap()
+                .parse()
+                .unwrap(),
+            headers: headers.to_owned(),
+            value: serde_json::from_str(body).unwrap_or(Value::Null),
+        }
+    }
+
+    async fn setup(&self) -> (String, String, String) {
+        let origin = format!("http://{}", self.address);
+        let setup = self
+            .http(
+                "/api/login",
+                Some(json!({"password":"fixture-admin-password","setup":&*self.token})),
+                &[("Origin", &origin)],
+            )
+            .await;
+        assert_eq!(setup.code, 200);
+        let cookie = setup
+            .headers
+            .lines()
+            .find_map(|line| line.strip_prefix("set-cookie: "))
+            .unwrap();
+        assert!(cookie.contains("HttpOnly") && cookie.contains("SameSite=Strict"));
+        let cookie = cookie.split(';').next().unwrap().to_owned();
+        let session = self
+            .http("/api/session", None, &[("Cookie", &cookie)])
+            .await;
+        let csrf = session.value["csrf"].as_str().unwrap().to_owned();
+        (cookie, csrf, origin)
+    }
+
+    async fn finish(self) {
+        self.stop.send_replace(true);
+        self.task.await.unwrap().unwrap();
+    }
+}
+
+struct Http {
+    code: u16,
+    headers: String,
+    value: Value,
+}
+
+#[tokio::test]
+async fn loopback_bootstrap_requires_origin_single_use_csrf_and_revokes_logout() {
+    let fixture = Fixture::open().await;
+    assert_eq!(fixture.http("/api/status", None, &[]).await.code, 401);
+    let response = fixture.http("/api/bootstrap", None, &[]).await;
+    assert_eq!(response.value["setup_required"], true);
+    assert!(response.headers.contains("cache-control: no-store"));
+    let denied = fixture
+        .http(
+            "/api/login",
+            Some(json!({"password":"fixture-admin-password","setup":&*fixture.token})),
+            &[("Origin", "https://foreign.example")],
+        )
+        .await;
+    assert_eq!(denied.code, 403);
+    let (cookie, csrf, origin) = fixture.setup().await;
+    assert_eq!(
+        fixture
+            .http(
+                "/api/logout",
+                Some(json!({"confirm":true})),
+                &[("Origin", &origin), ("Cookie", &cookie)]
+            )
+            .await
+            .code,
+        403
+    );
+    let headers = [
+        ("Origin", origin.as_str()),
+        ("Cookie", cookie.as_str()),
+        ("X-Sculk-CSRF", csrf.as_str()),
+    ];
+    assert_eq!(
+        fixture
+            .http("/api/logout", Some(json!({"confirm":true})), &headers)
+            .await
+            .code,
+        200
+    );
+    assert_eq!(
+        fixture
+            .http("/api/status", None, &[("Cookie", &cookie)])
+            .await
+            .code,
+        401
+    );
+    assert_eq!(
+        fixture.http("/api/bootstrap", None, &[]).await.value["setup_required"],
+        false
+    );
+    tokio::time::sleep(Duration::from_millis(1050)).await;
+    let second = fixture
+        .http(
+            "/api/login",
+            Some(json!({"password":"fixture-admin-password","setup":&*fixture.token})),
+            &[("Origin", &origin)],
+        )
+        .await;
+    assert_eq!(second.code, 403);
+    tokio::time::sleep(Duration::from_millis(1050)).await;
+    let authenticated = fixture
+        .http(
+            "/api/login",
+            Some(json!({"password":"fixture-admin-password"})),
+            &[("Origin", &origin)],
+        )
+        .await;
+    assert_eq!(authenticated.code, 200);
+    assert!(!authenticated.headers.contains(&cookie));
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn authenticated_script_edit_rename_delete_and_compile_never_follow_symlinks() {
+    let fixture = Fixture::open().await;
+    let (cookie, csrf, origin) = fixture.setup().await;
+    let headers = [
+        ("Origin", origin.as_str()),
+        ("Cookie", cookie.as_str()),
+        ("X-Sculk-CSRF", csrf.as_str()),
+    ];
+    let list = fixture.http("/api/scripts", None, &headers).await;
+    assert_eq!(list.value["scripts"][0], "초기.sc");
+    let open = fixture
+        .http(
+            "/api/scripts/open",
+            Some(json!({"name":"초기.sc"})),
+            &headers,
+        )
+        .await;
+    assert_eq!(open.code, 200);
+    let rejected = fixture
+        .http(
+            "/api/scripts/save",
+            Some(json!({"name":"../private/web-admin.sc","text":"unexpected"})),
+            &headers,
+        )
+        .await;
+    assert_eq!(rejected.code, 400);
+    let external = fixture.state.root.join("outside.sc");
+    fs::write(&external, "fixture").unwrap();
+    symlink(&external, fixture.state.root.join("scripts/link.sc")).unwrap();
+    let rejected = fixture
+        .http(
+            "/api/scripts/open",
+            Some(json!({"name":"link.sc"})),
+            &headers,
+        )
+        .await;
+    assert_eq!(rejected.code, 422);
+    fs::remove_file(fixture.state.root.join("scripts/link.sc")).unwrap();
+    let edited = fixture
+        .http(
+            "/api/scripts/save",
+            Some(json!({"name":"초기.sc","version":open.value["version"],"text":"not a script\n"})),
+            &headers,
+        )
+        .await;
+    assert_eq!(edited.code, 200);
+    let diagnostics = fixture
+        .http(
+            "/api/scripts/validate",
+            Some(json!({"confirm":true})),
+            &headers,
+        )
+        .await;
+    assert_eq!(diagnostics.value["ok"], false);
+    assert_eq!(diagnostics.value["diagnostics"][0]["filename"], "초기.sc");
+    let stale = fixture
+        .http(
+            "/api/scripts/delete",
+            Some(json!({"name":"초기.sc","version":open.value["version"],"confirm":true})),
+            &headers,
+        )
+        .await;
+    assert_eq!(stale.code, 409);
+    let rename=fixture.http("/api/scripts/rename",Some(json!({"name":"초기.sc","to":"새 이름.sculk","version":edited.value["version"],"confirm":true})),&headers).await;
+    assert_eq!(rename.code, 200);
+    let deleted = fixture
+        .http(
+            "/api/scripts/delete",
+            Some(json!({"name":"새 이름.sculk","version":edited.value["version"],"confirm":true})),
+            &headers,
+        )
+        .await;
+    assert_eq!(deleted.code, 200);
+    assert_eq!(fs::read_to_string(&external).unwrap(), "fixture");
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn profile_browser_keeps_exact_ids_and_requires_independent_pin_and_owner_consent() {
+    let fixture = Fixture::open().await;
+    let (cookie, csrf, origin) = fixture.setup().await;
+    let headers = [
+        ("Origin", origin.as_str()),
+        ("Cookie", cookie.as_str()),
+        ("X-Sculk-CSRF", csrf.as_str()),
+    ];
+    let key = include_bytes!("../../../../tests/fixtures/documented-server-public.der");
+    let profile = json!({"expected_user_id":"9007199254740993","email":"fixture@example.invalid","connection_mode":"direct",
+        "allowed_endpoints":[{"host":"booking-loco.kakao.com","port":443}],
+        "app_version":"1.2.3","os_version":"13","api_level":"33","device_name":"합성",
+        "protocol_profile":"android-legacy","test_room_id":"9007199254740995","server_key_sha256":version(key)});
+    let attempt = fixture
+        .http(
+            "/api/profile/save",
+            Some(json!({"settings":profile,"key":STANDARD.encode(key),"trust_approved":false})),
+            &headers,
+        )
+        .await;
+    assert_eq!(attempt.code, 400);
+    let saved = fixture
+        .http(
+            "/api/profile/save",
+            Some(json!({"settings":profile,"key":STANDARD.encode(key),"trust_approved":true})),
+            &headers,
+        )
+        .await;
+    assert_eq!(saved.code, 200);
+    assert_eq!(saved.value["ok"], true);
+    let viewed = fixture.http("/api/profile", None, &headers).await;
+    assert_eq!(viewed.value["profile"]["test_room_id"], "9007199254740995");
+    assert_eq!(
+        viewed.value["profile"]["expected_user_id"],
+        "9007199254740993"
+    );
+    assert_eq!(viewed.value["profile"]["profile_validated"], false);
+    assert!(viewed.value["profile"].get("server_key_file").is_none());
+    for (room, approved) in [("9007199254740995", false), ("42", true)] {
+        let response=fixture.http("/api/account/start",Some(json!({"email":"fixture@example.invalid","password":"synthetic-never-submitted","room":room,
+            "account_approved":approved,"room_approved":true})),&headers).await;
+        assert!(response.code == 400 || response.code == 403);
+    }
+    let policy = fixture
+        .http(
+            "/api/runtime/policy",
+            Some(json!({"writes":true,"prefixes":["봇아 "],"confirm":true})),
+            &headers,
+        )
+        .await;
+    assert_eq!(policy.code, 200);
+    let host = fixture.state.runtime_config().unwrap();
+    assert!(host.live.enable_write);
+    assert!(host
+        .rooms
+        .iter()
+        .any(|room| room.id == 9_007_199_254_740_995 && room.prefixes == ["봇아 "]));
+    assert!(host
+        .rooms
+        .iter()
+        .any(|room| room.id == host.bot.offline_room));
+    assert!(!fixture.state.coordinator.pending());
+    let report = fixture.http("/api/diagnostics", None, &headers).await;
+    assert!(!report.value.to_string().contains("fixture@example.invalid"));
+    fixture.finish().await;
+}
+
+#[test]
+fn panel_egg_matches_install_script_and_has_no_credential_variables() {
+    let egg: Value = serde_json::from_str(include_str!(
+        "../../../../deploy/hydrodactyl/egg-sculk.json"
+    ))
+    .unwrap();
+    assert_eq!(egg["meta"]["version"], "PTDL_v2");
+    assert_eq!(egg["startup"], "exec ./.sculk/current/start");
+    assert_eq!(egg["config"]["stop"], "^C");
+    assert_eq!(
+        egg["scripts"]["installation"]["script"],
+        include_str!("../../../../deploy/hydrodactyl/install.sh")
+    );
+    assert_eq!(
+        egg["scripts"]["installation"]["container"],
+        "rust:1.100.0-bookworm"
+    );
+    assert!(egg["variables"].as_array().unwrap().iter().all(|variable| {
+        let name = variable["env_variable"].as_str().unwrap();
+        !name.contains("PASSWORD") && !name.contains("SECRET") && !name.contains("TOKEN")
+    }));
+}

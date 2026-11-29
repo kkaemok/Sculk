@@ -1,5 +1,4 @@
-#[path = "../../../../crates/sculk-client/tests/support/mod.rs"]
-mod tls_support;
+use crate::tls_support;
 
 use super::*;
 use bson::doc;
