@@ -984,26 +984,41 @@ impl Job {
                 })).collect();
                 // Enrich returned rooms in bounded groups without creating sessions.
                 async fn name(session: &Session, room: RoomId) -> Option<String> {
-                    let details = tokio::time::timeout(Duration::from_secs(4), session.room_details(room)).await.ok()?.ok()?;
-                    if details.name.is_some() { return details.name; }
+                    let details =
+                        tokio::time::timeout(Duration::from_secs(4), session.room_details(room))
+                            .await
+                            .ok()?
+                            .ok()?;
+                    if details.name.is_some() {
+                        return details.name;
+                    }
                     let link = details.link?;
-                    tokio::time::timeout(Duration::from_secs(3), session.open_link_info(link)).await.ok()?.ok()?.map(|link| link.name)
+                    tokio::time::timeout(Duration::from_secs(3), session.open_link_info(link))
+                        .await
+                        .ok()?
+                        .ok()?
+                        .map(|link| link.name)
                 }
                 let _ = tokio::time::timeout(Duration::from_secs(30), async {
                     for (summaries, values) in listing.rooms.chunks(4).zip(rooms.chunks_mut(4)) {
-                        if *cancel.borrow() { break; }
+                        if *cancel.borrow() {
+                            break;
+                        }
                         let get = |index| async move {
                             match summaries.get(index) {
                                 Some(summary) => name(session, summary.id).await,
                                 None => None,
                             }
                         };
-                        let (a,b,c,d) = tokio::join!(get(0),get(1),get(2),get(3));
-                        for (value, name) in values.iter_mut().zip([a,b,c,d]) {
-                            if let Some(name) = name { value["name"] = json!(name); }
+                        let (a, b, c, d) = tokio::join!(get(0), get(1), get(2), get(3));
+                        for (value, name) in values.iter_mut().zip([a, b, c, d]) {
+                            if let Some(name) = name {
+                                value["name"] = json!(name);
+                            }
                         }
                     }
-                }).await;
+                })
+                .await;
                 if let Ok(mut details) = self.details.lock() {
                     details.rooms = Some(json!({
                         "rooms":rooms,"complete":listing.status.is_ok(),
