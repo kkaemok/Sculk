@@ -155,12 +155,22 @@ impl AddonContext {
         if body.len() > self.string_limit {
             return Err(AddonError::StringLimit);
         }
-        self.meter.http.lock().map_err(|_| AddonError::Failed)?.response = Some((status, body));
+        self.meter
+            .http
+            .lock()
+            .map_err(|_| AddonError::Failed)?
+            .response = Some((status, body));
         Ok(())
     }
     pub fn http_response(&self) -> Result<(u16, String), AddonError> {
         self.require(Capability::Http)?;
-        self.meter.http.lock().map_err(|_| AddonError::Failed)?.response.clone().ok_or(AddonError::Context)
+        self.meter
+            .http
+            .lock()
+            .map_err(|_| AddonError::Failed)?
+            .response
+            .clone()
+            .ok_or(AddonError::Context)
     }
     pub fn message(&self) -> Result<&str, AddonError> {
         self.require(Capability::ReadMessage)?;
