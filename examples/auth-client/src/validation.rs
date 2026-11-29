@@ -229,17 +229,13 @@ mod tests {
                 room.get()
             );
             peer.send(room_reply(query.id, room)).await.unwrap();
-            peer.send(
-                Packet::from_document(0, Command::new("NEWMEM").unwrap(), &bson::doc! {})
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-            peer.send(
-                Packet::from_document(0, Command::new("MSG").unwrap(), &bson::doc! {}).unwrap(),
-            )
-            .await
-            .unwrap();
+            let mut empty = fixture().document().unwrap();
+            empty.clear();
+            for command in ["NEWMEM", "MSG"] {
+                peer.send(Packet::from_document(0, Command::new(command).unwrap(), &empty).unwrap())
+                    .await
+                    .unwrap();
+            }
             peer.send(fresh_message()).await.unwrap();
             assert!(peer.next().await.is_none());
         });
