@@ -733,7 +733,7 @@ impl Job {
     ) -> Result<()> {
         loop {
             let mut session_state = session.subscribe();
-            let outcome = tokio::select! {
+            let outcome: Result<_> = tokio::select! {
                 result = async {
                 if let Some(room) = self.room() {
                     let details = self.verify_room(&session, room, cancel.clone()).await?;
