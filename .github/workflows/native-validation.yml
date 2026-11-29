@@ -21,5 +21,5 @@ jobs:
           toolchain: 1.100.0
       - run: uname -m && rustc -Vv
       - run: cargo test --workspace --all-features --locked
-      - run: cargo build -p sculk --release --features live-validation --locked
+      - run: cargo build -p sculk --release --features web --locked
       - run: scripts/benchmark-storage.sh target/release/sculk

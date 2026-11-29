@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Add optional native web management with administrator bootstrap, signed-out
+  startup, browser account and device approval, staged room and message tests,
+  and shared runtime activation and recovery.
+- Add an English and Korean script editor with bounded file management,
+  compiler diagnostics, atomic reload and sanitized protocol reporting.
+- Add the Hydrodactyl/Pterodactyl Egg, persistent native release installer,
+  non-root container recipe and Korean HTTPS setup guide.
+
 - Add typed room, member, message and identifier values while preserving the
   legacy script expressions. Validate availability and event context during compilation.
 - Add the built-in syntax catalog and JSON export, typed file options, collection

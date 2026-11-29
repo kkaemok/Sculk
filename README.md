@@ -36,6 +36,15 @@ synthetic score example:
 cargo run -p sculk-addon-bot --locked
 ```
 
+## Optional web management
+
+Build with `cargo build -p sculk --release --locked --features web` to use
+the embedded administration console. The browser and CLI use the same account
+approval, device lock, LOCO session and durable script runtime. A dedicated
+HTTPS reverse proxy is required for remote use.
+[Web deployment](docs/web.md) · [Hydrodactyl and Korean setup](deploy/hydrodactyl/README.md) ·
+[Importable Egg](deploy/hydrodactyl/egg-sculk.json).
+
 ## Find script syntax
 
 ```sh
