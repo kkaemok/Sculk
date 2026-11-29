@@ -486,6 +486,7 @@ impl Job {
             "events":stats.events, "generations":stats.generations, "pending_peak":stats.pending_peak,
             "queued_peak":stats.queued_peak, "dropped":stats.dropped,"overwritten":stats.overwritten,
             "entries":entries,
+            "runtime": &*self.runtime.lock().unwrap_or_else(|err| err.into_inner()),
         })
     }
 
