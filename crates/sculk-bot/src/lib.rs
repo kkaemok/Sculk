@@ -468,11 +468,18 @@ impl Context {
 
     /// Script actor must have the explicitly configured room-local permission.
     /// The peer independently enforces the bot account's moderation role.
-    pub async fn kick_member(&self, room: RoomId, member: RoomMemberId) -> Result<OutboundReceipt, OutboundError> {
+    pub async fn kick_member(
+        &self,
+        room: RoomId,
+        member: RoomMemberId,
+    ) -> Result<OutboundReceipt, OutboundError> {
         if self.is_cancelled() {
             return Err(OutboundError::Cancelled);
         }
-        if self.room() != Some(room) || !self.has_permission(&PermissionId::new("moderation.kick").expect("constant permission")) {
+        if self.room() != Some(room)
+            || !self
+                .has_permission(&PermissionId::new("moderation.kick").expect("constant permission"))
+        {
             return Err(OutboundError::NotSent);
         }
         let mut cancel = self.cancel.clone();

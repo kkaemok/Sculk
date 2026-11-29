@@ -993,7 +993,10 @@ impl CompiledScripts {
                     }
                     Action::Kick(target) => {
                         let room = ctx.room().ok_or_else(|| failure(RuntimeError::Context))?;
-                        let target = eval(target, ctx, &frame.locals, &mut budget).map_err(failure)?.owned(limits).map_err(failure)?;
+                        let target = eval(target, ctx, &frame.locals, &mut budget)
+                            .map_err(failure)?
+                            .owned(limits)
+                            .map_err(failure)?;
                         let target = match target {
                             Value::Domain(ref domain) => match &**domain {
                                 crate::DomainValue::Optional(_, Some(value)) => value.clone(),
@@ -1002,14 +1005,25 @@ impl CompiledScripts {
                             _ => target,
                         };
                         let member = match target {
-                            Value::Integer(id) => sculk_bot::RoomMemberId::new(id).map_err(|_| failure(RuntimeError::Argument))?,
+                            Value::Integer(id) => sculk_bot::RoomMemberId::new(id)
+                                .map_err(|_| failure(RuntimeError::Argument))?,
                             Value::Domain(domain) => match &*domain {
-                                crate::DomainValue::RoomMember(member) if member.room == room => member.id,
-                                _ => return Err(failure(RuntimeError::Outbound(OutboundError::NotSent))),
+                                crate::DomainValue::RoomMember(member) if member.room == room => {
+                                    member.id
+                                }
+                                _ => {
+                                    return Err(failure(RuntimeError::Outbound(
+                                        OutboundError::NotSent,
+                                    )))
+                                }
                             },
-                            _ => return Err(failure(RuntimeError::Outbound(OutboundError::NotSent))),
+                            _ => {
+                                return Err(failure(RuntimeError::Outbound(OutboundError::NotSent)))
+                            }
                         };
-                        ctx.kick_member(room, member).await.map_err(|error| failure(RuntimeError::Outbound(error)))?;
+                        ctx.kick_member(room, member)
+                            .await
+                            .map_err(|error| failure(RuntimeError::Outbound(error)))?;
                     }
                     Action::Quote(target, e) => {
                         let target =

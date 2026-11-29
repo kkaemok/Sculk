@@ -313,16 +313,24 @@ impl MessageSender {
         {
             return Err(SendError::NotSent);
         }
-        let query = Packet::from_document(0, Command::new("CHATINFO").expect("constant command"), &bson::doc! {"chatId": room.get()})
-            .map_err(|_| SendError::InvalidRequest)?;
+        let query = Packet::from_document(
+            0,
+            Command::new("CHATINFO").expect("constant command"),
+            &bson::doc! {"chatId": room.get()},
+        )
+        .map_err(|_| SendError::InvalidRequest)?;
         let response = tokio::select! {
             biased;
             _ = crate::recovery::cancelled(&mut cancel) => return Err(SendError::Cancelled),
             result = tokio::time::timeout_at(self.deadline, self.client.request(query)) => result.map_err(|_| SendError::NotSent)?.map_err(|_| SendError::NotSent)?,
         };
         let link = kick_link(room, &response)?;
-        let packet = Packet::from_document(0, Command::new("KICKMEM").expect("constant command"), &bson::doc! {"c":room.get(),"li":link,"mid":member.get()})
-            .map_err(|_| SendError::InvalidRequest)?;
+        let packet = Packet::from_document(
+            0,
+            Command::new("KICKMEM").expect("constant command"),
+            &bson::doc! {"c":room.get(),"li":link,"mid":member.get()},
+        )
+        .map_err(|_| SendError::InvalidRequest)?;
         if *cancel.borrow() || cancel.has_changed().is_err() {
             return Err(SendError::Cancelled);
         }
@@ -386,12 +394,16 @@ fn kick_link(room: RoomId, packet: &Packet) -> Result<i64, SendError> {
     }
     let doc = body(packet).map_err(|_| SendError::NotSent)?;
     fields(doc).map_err(|_| SendError::NotSent)?;
-    if value(doc, "status").map_err(|_| SendError::NotSent)?.is_some()
+    if value(doc, "status")
+        .map_err(|_| SendError::NotSent)?
+        .is_some()
         && integer(doc, "status").map_err(|_| SendError::NotSent)? != 0
     {
         return Err(SendError::NotSent);
     }
-    let info = doc.get_document("chatInfo").map_err(|_| SendError::NotSent)?;
+    let info = doc
+        .get_document("chatInfo")
+        .map_err(|_| SendError::NotSent)?;
     fields(info).map_err(|_| SendError::NotSent)?;
     if integer(info, "chatId").map_err(|_| SendError::NotSent)? != room.get() {
         return Err(SendError::NotSent);
@@ -412,7 +424,10 @@ fn kick_status(packet: &Packet) -> Result<(), SendError> {
     }
     let doc = body(packet).map_err(|_| SendError::DeliveryUnknown)?;
     fields(doc).map_err(|_| SendError::DeliveryUnknown)?;
-    if value(doc, "status").map_err(|_| SendError::DeliveryUnknown)?.is_some() {
+    if value(doc, "status")
+        .map_err(|_| SendError::DeliveryUnknown)?
+        .is_some()
+    {
         let status = integer(doc, "status").map_err(|_| SendError::DeliveryUnknown)?;
         if status != 0 {
             return Err(SendError::Rejected(status));
@@ -447,13 +462,40 @@ mod tests {
     #[test]
     fn kick_requires_room_link_and_correlated_status() {
         let room = RoomId::new(42).unwrap();
-        let packet = |name, doc| Packet::from_document(0, Command::new(name).unwrap(), &doc).unwrap();
-        assert_eq!(kick_link(room, &packet("CHATINFO", bson::doc! {"chatInfo":{"chatId":42_i64,"li":99_i64}})), Ok(99));
-        assert!(kick_link(room, &packet("CHATINFO", bson::doc! {"chatInfo":{"chatId":43_i64,"li":99_i64}})).is_err());
-        assert!(kick_link(room, &packet("CHATINFO", bson::doc! {"chatInfo":{"chatId":42_i64}})).is_err());
+        let packet =
+            |name, doc| Packet::from_document(0, Command::new(name).unwrap(), &doc).unwrap();
+        assert_eq!(
+            kick_link(
+                room,
+                &packet(
+                    "CHATINFO",
+                    bson::doc! {"chatInfo":{"chatId":42_i64,"li":99_i64}}
+                )
+            ),
+            Ok(99)
+        );
+        assert!(kick_link(
+            room,
+            &packet(
+                "CHATINFO",
+                bson::doc! {"chatInfo":{"chatId":43_i64,"li":99_i64}}
+            )
+        )
+        .is_err());
+        assert!(kick_link(
+            room,
+            &packet("CHATINFO", bson::doc! {"chatInfo":{"chatId":42_i64}})
+        )
+        .is_err());
         assert_eq!(kick_status(&packet("KICKMEM", bson::doc! {})), Ok(()));
-        assert_eq!(kick_status(&packet("KICKMEM", bson::doc! {"status":-1_i32})), Err(SendError::Rejected(-1)));
-        assert_eq!(kick_status(&packet("WRITE", bson::doc! {})), Err(SendError::DeliveryUnknown));
+        assert_eq!(
+            kick_status(&packet("KICKMEM", bson::doc! {"status":-1_i32})),
+            Err(SendError::Rejected(-1))
+        );
+        assert_eq!(
+            kick_status(&packet("WRITE", bson::doc! {})),
+            Err(SendError::DeliveryUnknown)
+        );
     }
 
     #[test]

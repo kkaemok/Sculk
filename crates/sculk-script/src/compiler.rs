@@ -1042,12 +1042,26 @@ impl Semantic<'_, '_> {
                 }
                 StatementKind::Kick(target) => {
                     if !self.kind.has_message() || self.return_type.is_some() {
-                        self.d.push(span, Category::Scope, "kick requires a room message actor");
+                        self.d
+                            .push(span, Category::Scope, "kick requires a room message actor");
                         continue;
                     }
-                    let Some((target, ty)) = self.expr(target, 1) else { continue; };
-                    if !matches!(ty, Type::Integer | Type::Domain(crate::DomainType::RoomMember) | Type::Optional(crate::OptionalType::Domain(crate::DomainType::RoomMember))) {
-                        self.d.push(span, Category::Type, "kick requires an exact integer ID or a room member");
+                    let Some((target, ty)) = self.expr(target, 1) else {
+                        continue;
+                    };
+                    if !matches!(
+                        ty,
+                        Type::Integer
+                            | Type::Domain(crate::DomainType::RoomMember)
+                            | Type::Optional(crate::OptionalType::Domain(
+                                crate::DomainType::RoomMember
+                            ))
+                    ) {
+                        self.d.push(
+                            span,
+                            Category::Type,
+                            "kick requires an exact integer ID or a room member",
+                        );
                         continue;
                     }
                     self.emit(span, Operation::Kick(target));

@@ -1203,7 +1203,11 @@ async fn kick_effect_requires_room_permission_even_without_command_permission() 
     for allowed in [false, true] {
         let mock = Arc::new(Moderation::default());
         let mut bot = Bot::new(Config::default()).unwrap();
-        bot.permission(sculk_bot::PermissionId::new("moderation.kick").unwrap(), allowed).unwrap();
+        bot.permission(
+            sculk_bot::PermissionId::new("moderation.kick").unwrap(),
+            allowed,
+        )
+        .unwrap();
         bot.outbound(mock.clone());
         let bot = p.install(bot).unwrap();
         let (tx, source) = sculk_bot::channel(1).unwrap();

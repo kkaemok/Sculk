@@ -250,13 +250,22 @@ fn outcome(error: SendError) -> OutboundError {
 }
 
 impl Outbound for SessionOutbound {
-    fn kick_member<'a>(&'a self, room: RoomId, member: crate::RoomMemberId, cancel: watch::Receiver<bool>) -> BoxFuture<'a, Result<OutboundReceipt, OutboundError>> {
+    fn kick_member<'a>(
+        &'a self,
+        room: RoomId,
+        member: crate::RoomMemberId,
+        cancel: watch::Receiver<bool>,
+    ) -> BoxFuture<'a, Result<OutboundReceipt, OutboundError>> {
         Box::pin(async move {
             self.admit(room, &cancel)?;
-            self.sender.kick_member(room, member, cancel).await.map(|()| OutboundReceipt::ModerationAcknowledged).map_err(|error| match error {
-                SendError::Rejected(_) => OutboundError::NotSent,
-                other => outcome(other),
-            })
+            self.sender
+                .kick_member(room, member, cancel)
+                .await
+                .map(|()| OutboundReceipt::ModerationAcknowledged)
+                .map_err(|error| match error {
+                    SendError::Rejected(_) => OutboundError::NotSent,
+                    other => outcome(other),
+                })
         })
     }
 

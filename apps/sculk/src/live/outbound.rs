@@ -53,9 +53,12 @@ impl EventWrites {
         let index = {
             let mut outcomes = self.outcomes.lock().map_err(|_| OutboundError::NotSent)?;
             if outcomes.len() >= self.admission.limit()
-                || outcomes
-                    .last()
-                    .is_some_and(|value| !matches!(value, Outcome::Acknowledged(_) | Outcome::ModerationAcknowledged))
+                || outcomes.last().is_some_and(|value| {
+                    !matches!(
+                        value,
+                        Outcome::Acknowledged(_) | Outcome::ModerationAcknowledged
+                    )
+                })
             {
                 return Err(OutboundError::NotSent);
             }
@@ -91,7 +94,12 @@ impl EventWrites {
 }
 
 impl Outbound for EventWrites {
-    fn kick_member<'a>(&'a self, room: RoomId, member: sculk_bot::RoomMemberId, cancel: watch::Receiver<bool>) -> BoxFuture<'a, Result<OutboundReceipt, OutboundError>> {
+    fn kick_member<'a>(
+        &'a self,
+        room: RoomId,
+        member: sculk_bot::RoomMemberId,
+        cancel: watch::Receiver<bool>,
+    ) -> BoxFuture<'a, Result<OutboundReceipt, OutboundError>> {
         if room != self.admission.room() {
             return Box::pin(async { Err(OutboundError::NotSent) });
         }
