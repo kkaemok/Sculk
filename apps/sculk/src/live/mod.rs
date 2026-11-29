@@ -255,8 +255,8 @@ impl RunSetup {
             let storage = &host.config.storage;
             let storage_path = storage.enabled.then(|| host.directory.join(&storage.path));
             progress.stage.set(Stage::Checkpoint);
-            let directory = State::scoped_directory(room, &directory)
-                .map_err(|_| SetupError::Checkpoint)?;
+            let directory =
+                State::scoped_directory(room, &directory).map_err(|_| SetupError::Checkpoint)?;
             State::open(
                 room,
                 &directory,
