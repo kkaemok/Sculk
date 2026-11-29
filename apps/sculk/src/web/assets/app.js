@@ -29,6 +29,7 @@ const ko = {
   assignedHelp:"자동 주소 사용 시 Booking 주소만 입력하면 됩니다. CHECKIN과 채팅 서버는 인증된 이전 단계에서 받아오며 공개키 및 TLS 검증은 유지합니다.",
   approveTrust:"공개키를 검증했고 선택한 연결 정책을 승인합니다.",
   saveProfile:"검증 후 설정 저장", preflight:"네트워크 사전 확인", protocolCommand:"프로토콜 명령", refresh:"새로고침",
+  kickPermissions:"강퇴 권한",kickHelp:"채팅방과 관리자를 지정하면 해당 방에서만 강퇴 명령을 사용할 수 있습니다. 봇 계정에는 방장 또는 부방장 권한이 필요합니다.",kickMemberId:"관리자 유저 ID",grantKick:"강퇴 권한 부여",
   runtimePolicy:"런타임 정책",allowPolicyWrites:"실행 때 별도로 승인한 스크립트 전송을 허용합니다.",
   memberDirectory:"멘션 및 멤버 검색에 필요한 채팅방 멤버 정보 조회를 활성화합니다.",
   prefixPolicy:"선택한 방의 접두사 (줄마다 하나, 비워 두면 기존 설정 유지)",savePolicy:"런타임 정책 저장",
@@ -41,6 +42,7 @@ const local = key => (language.current === "ko" && ko[key]) || original.get(key)
 let csrf = null, setupRequired = false, view = "overview", editor = { name:null, version:null, dirty:false }, review = null;
 let profile = null, status = null, accountView = null, timer = null, polling = false, noticeTimer = null;
 let chosenRooms = new Set(), selectionInitialized = false, savedRooms = [], roomUpdating = false;
+let kickPolicy = null, kickSaving = false;
 
 function notify(message) {
   q("notice").textContent = message;
@@ -114,6 +116,7 @@ async function showGate() {
   profile = null;
   accountView = null;
   chosenRooms.clear(); selectionInitialized = false; roomUpdating = false;
+  kickPolicy = null; kickSaving = false; q("kick-permission").reset(); q("kick-rules").replaceChildren();
   dropReview();
   clearTimeout(timer);
   q("login").reset();
@@ -157,6 +160,9 @@ async function selectView(selected) {
     await loadProfile();
     q("policy").elements.writes.checked = Boolean(status?.write_policy);
     q("policy").elements.member_directory.checked = Boolean(status?.member_directory);
+    kickPolicy = await api("/api/permissions/kick");
+    await poll();
+    draw();
   }
   if (selected === "rooms" || selected === "authentication") await poll();
 }
@@ -319,6 +325,7 @@ function draw() {
     }
   }
   renderRooms(q("operating-rooms"),sorted.filter(item => operatingIds.has(String(item.id))),text("No operating rooms selected. Open room management to select rooms.","선택한 운영 채팅방이 없습니다. 채팅방 관리에서 선택하세요."));
+  if (view === "configuration") drawKickPermissions(listed,operation);
   const target = q("send-review").elements.room;
   const previousTarget = target.value;
   const targets = [...listed.values()].filter(item => operation?.running
@@ -352,7 +359,7 @@ async function poll() {
       await loadProfile();
       await selectView("rooms");
     }
-    if (operation?.owner && (view === "rooms" || view === "overview" || operation.challenge_available)) {
+    if (operation?.owner && (["rooms","overview","configuration"].includes(view) || operation.challenge_available)) {
       try { accountView = await api("/api/private"); }
       catch { accountView = null; }
     } else if (!operation?.challenge_available) {
@@ -652,6 +659,54 @@ on("room-preferences",async () => {
   selectionInitialized = true;
   notify(text("Operating rooms saved.","운영 채팅방 저장 완료"));
   draw();
+},"submit");
+function drawKickPermissions(listed,operation) {
+  const form = q("kick-permission"), select = form.elements.room, selected = select.value;
+  const rooms = new Map(listed);
+  for (const rule of kickPolicy?.rules || []) if (!rooms.has(rule.room)) rooms.set(rule.room,{id:rule.room});
+  select.replaceChildren();
+  for (const room of [...rooms.values()].sort((a,b) => (a.name || a.id).localeCompare(b.name || b.id,language.current))) {
+    const option = document.createElement("option"); option.value = String(room.id);
+    fill(option,room.name ? room.name + " · " + room.id : String(room.id)); select.append(option);
+  }
+  if ([...select.options].some(option => option.value === selected)) select.value = selected;
+  const locked = kickSaving || !kickPolicy || Boolean(operation?.running || operation?.busy);
+  select.disabled = locked || !select.options.length;
+  form.elements.sender.disabled = locked;
+  form.querySelector('button[type="submit"]').disabled = locked || !select.options.length;
+  fill(q("kick-note"),locked && !kickSaving
+    ? text("Stop the bot before changing permissions.","권한 변경 전 봇을 중지하세요. 계정 인증은 유지됩니다.")
+    : kickPolicy?.default
+      ? text("Warning: existing configuration grants permission by default.","주의: 기존 설정에 모든 사용자 기본 허용이 설정되어 있습니다.")
+      : text("Only explicitly granted members can kick.","지정한 관리자만 강퇴할 수 있습니다."));
+  const list = q("kick-rules"); list.replaceChildren();
+  for (const rule of kickPolicy?.rules || []) {
+    const entry = document.createElement("div"), info = document.createElement("div"), title = document.createElement("strong"), meta = document.createElement("div"), button = document.createElement("button");
+    entry.className = "room-row"; info.className = "room-info"; meta.className = "muted";
+    fill(title,rooms.get(rule.room)?.name || rule.room);
+    fill(meta,rule.sender + " · " + (rule.grant ? text("Granted","허용") : text("Denied","차단")));
+    button.type = "button"; button.disabled = locked;
+    fill(button,rule.grant ? text("Revoke","권한 해제") : text("Grant","권한 부여"));
+    button.addEventListener("click",run(async () => changeKickPermission(rule.room,rule.sender,!rule.grant)));
+    info.append(title,meta); entry.append(info,button); list.append(entry);
+  }
+  if (!list.children.length) {
+    const p = document.createElement("p"); p.className = "muted room-empty";
+    fill(p,text("No explicit permissions.","등록된 강퇴 권한이 없습니다.")); list.append(p);
+  }
+}
+async function changeKickPermission(room,sender,grant) {
+  if (kickSaving) return;
+  if (!ask((grant?"Grant":"Revoke") + " kick permission for " + sender + " in " + room + "?",room + " 채팅방에서 " + sender + "의 강퇴 권한을 " + (grant?"부여":"해제") + "할까요?")) return;
+  kickSaving = true; draw();
+  try {
+    kickPolicy = await api("/api/permissions/kick",{room,sender,grant,confirm:true});
+    notify(text("Permission saved.","강퇴 권한 저장 완료"));
+  } finally { kickSaving = false; draw(); }
+}
+on("kick-permission",async () => {
+  const e=q("kick-permission").elements;
+  await changeKickPermission(e.room.value,e.sender.value,true);
 },"submit");
 on("policy",async () => {
   const e=q("policy").elements;

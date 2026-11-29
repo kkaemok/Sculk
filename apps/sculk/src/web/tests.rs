@@ -447,6 +447,19 @@ async fn profile_browser_keeps_exact_ids_and_requires_independent_pin_and_owner_
         .rooms
         .iter()
         .any(|room| room.id == host.bot.offline_room));
+    let room = "9007199254740995";
+    let sender = "9007199254740993";
+    let input = |grant, confirm| json!({"room":room,"sender":sender,"grant":grant,"confirm":confirm});
+    assert_eq!(fixture.http("/api/permissions/kick",Some(input(true,false)),&headers).await.code,400);
+    let granted = fixture.http("/api/permissions/kick",Some(input(true,true)),&headers).await;
+    assert_eq!(granted.code,200);
+    assert_eq!(granted.value["rules"][0],json!({"room":room,"sender":sender,"grant":true}));
+    let revoked = fixture.http("/api/permissions/kick",Some(input(false,true)),&headers).await;
+    assert_eq!(revoked.code,200);
+    assert_eq!(revoked.value["rules"][0]["grant"],false);
+    let viewed = fixture.http("/api/permissions/kick",None,&headers).await;
+    assert_eq!(viewed.value,revoked.value);
+    assert!(fixture.state.runtime_config().unwrap().live.enable_write);
     assert!(!fixture.state.coordinator.pending());
     let report = fixture.http("/api/diagnostics", None, &headers).await;
     assert!(!report.value.to_string().contains("fixture@example.invalid"));

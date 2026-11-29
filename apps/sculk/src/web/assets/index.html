@@ -168,6 +168,17 @@
         <button type="button" id="open-connection" data-i="advancedConnection">Advanced connection settings</button>
       </div>
       <div class="surface">
+        <h2 data-i="kickPermissions">Kick permissions</h2>
+        <p class="muted" data-i="kickHelp">Choose a room and grant kick access to a trusted member. The bot account still needs host or co-host rights.</p>
+        <p id="kick-note" class="muted"></p>
+        <form id="kick-permission">
+          <label><span data-i="rooms">Rooms</span><select name="room" required></select></label>
+          <label><span data-i="kickMemberId">Administrator member ID</span><input name="sender" inputmode="numeric" pattern="[1-9][0-9]{0,18}" maxlength="19" required autocomplete="off"></label>
+          <button class="primary" type="submit" data-i="grantKick">Grant kick permission</button>
+        </form>
+        <div id="kick-rules" class="room-list"></div>
+      </div>
+      <div class="surface">
         <h2 data-i="runtimePolicy">Runtime policy</h2>
         <form id="policy">
           <label class="check"><input type="checkbox" name="writes"><span data-i="allowPolicyWrites">Allow script writes when separately authorized for a run.</span></label>
