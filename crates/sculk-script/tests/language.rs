@@ -1092,3 +1092,14 @@ command inspect:
             .is_err());
     }
 }
+
+#[tokio::test]
+async fn previous_message_is_optional_and_excludes_current_event() {
+    let program = compile(
+        "command previous:\n    trigger:\n        set {_target} to previous message of event-room\n        if {_target} is available:\n            reply \"available\"\n        else:\n            reply \"missing\"\n",
+    );
+    let (out, _, errors) = run(&program, &["!previous", "hello", "!previous"]).await;
+    assert_eq!(out, ["missing", "available"]);
+    assert!(errors.is_empty());
+    compile("command !답장하기 <text>:\n    trigger:\n        set {_target} to last message of event-room\n        if {_target} is available:\n            reply to {_target} with arg-1\n");
+}

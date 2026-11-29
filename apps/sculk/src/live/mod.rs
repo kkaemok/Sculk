@@ -501,6 +501,7 @@ struct Runner<'a> {
     trigger: Option<&'a str>,
     interval: Option<Duration>,
     echoes: VecDeque<MessageId>,
+    previous_message: Option<Message>,
     health: Health,
     reload: Option<Reload>,
     activity: Option<Arc<sculk_bot::Activity>>,
@@ -558,6 +559,7 @@ impl<'a> Runner<'a> {
             trigger,
             interval,
             echoes: VecDeque::new(),
+            previous_message: None,
             health: Health::default(),
             reload: None,
             activity: None,
@@ -755,6 +757,7 @@ impl<'a> Runner<'a> {
     }
 
     async fn synchronize(&mut self) -> Result<()> {
+        self.previous_message = None;
         self.progress.stage.set(Stage::RoomSelection);
         // This is a room-bound CHATINFO request, requiring its exact echoed ID.
         let through = self.room.watermark(self.cancel.clone()).await?;
@@ -896,6 +899,7 @@ impl<'a> Runner<'a> {
             let message = match event {
                 Ok(Incoming::Message(message)) if message.room == self.room.room_id() => message,
                 Ok(Incoming::Malformed(_)) if self.best_effort_live => {
+                    self.previous_message = None;
                     self.health.suppressed = self.health.suppressed.saturating_add(1);
                     self.health("malformed-message-skipped");
                     continue;
@@ -925,6 +929,7 @@ impl<'a> Runner<'a> {
                     return Err(RuntimeError::Intervention.into())
                 }
                 Err(managed::Error::Receive(ReceiveError::Lagged(count))) => {
+                    self.previous_message = None;
                     if let Some(directory) = &self.directory {
                         directory.invalidate_members(self.room.room_id());
                     }
@@ -1134,7 +1139,7 @@ impl<'a> Runner<'a> {
         let (sender, source) = sculk_bot::channel(1)?;
         sender.try_send(event).map_err(|_| RuntimeError::Dispatch)?;
         drop(sender);
-        Ok(self.bot.run_source(source, self.cancel.clone()).await)
+        Ok(self.bot.run_source_with_previous(source, self.cancel.clone(), self.previous_message.clone()).await)
     }
 
     async fn acknowledge(&mut self, message: &Message, save_counters: bool) -> Result<()> {
@@ -1150,7 +1155,9 @@ impl<'a> Runner<'a> {
         if self.room.cursor().get() != message.id.get() {
             return Err(RuntimeError::Continuity.into());
         }
-        self.persist(save_counters).await
+        self.persist(save_counters).await?;
+        self.previous_message = (message.packet().body().len() <= 65536).then(|| message.clone());
+        Ok(())
     }
 
     async fn persist(&mut self, save_counters: bool) -> Result<()> {

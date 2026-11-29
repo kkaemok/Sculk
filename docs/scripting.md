@@ -666,3 +666,24 @@ request within the existing handler deadline. HTTPS only, no redirects, no
 proxy, no automatic retry. Slow requests delay subsequent runtime events.
 Only explicitly configured origins are allowed; data sent to those services
 may incur charges. Review commands and use cooldowns.
+
+## Previous message replies
+
+```vb
+command !답장하기 <text>:
+    trigger:
+        set {_target} to previous message of event-room
+        if {_target} is available:
+            reply to {_target} with arg-1
+        else:
+            reply "이전 채팅을 확인할 수 없습니다."
+```
+
+`last message of event-room` is an alias. The expression returns an optional
+full message, not merely a log ID. It excludes the current event, uses only
+previously observed messages from the same room, and checks the server's
+previous ID when supplied. It does not fetch pre-start chat history.
+A reconnect, known gap, malformed message or room reactivation invalidates
+cached history. Messages exceeding 64 KiB are not cached. Quoted replies use
+the existing room-scoped structured send path and write policy. Use a quoted
+argument for multiword reply text.

@@ -84,6 +84,7 @@ impl Scope {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Op {
     EventMessage,
+    PreviousMessage,
     SenderMember,
     EventMember,
     EventTimer,
@@ -225,6 +226,17 @@ static LIBRARY: &[Spec] = &[
         "message",
         [],
         "The immutable incoming message."
+    ),
+    entry!(
+        PreviousMessage,
+        "previous-message",
+        "messages",
+        Function,
+        Message,
+        4,
+        "room -> optional message",
+        ["previous message of", "last message of"],
+        "Last observed message in the current room before this event."
     ),
     entry!(
         SenderMember,
@@ -1516,6 +1528,7 @@ impl Spec {
             (Complete, [Type::Domain(DomainType::MemberSnapshot)]) => BOOL,
             (SnapshotStatus, [Type::Domain(DomainType::MemberSnapshot)]) => TEXT,
             (EventMessage, []) => MESSAGE,
+            (PreviousMessage, [ROOM]) => Type::Optional(OptionalType::Domain(DomainType::Message)),
             (ParseJson, [TEXT]) => JSON,
             (JsonValue, [JSON, TEXT]) | (JsonItem, [JSON, INT]) => {
                 Type::Optional(OptionalType::Domain(DomainType::Json))
@@ -1995,6 +2008,10 @@ pub(crate) fn run(
             }
         }
         EventMessage => domain(D::Message(current()?.clone())),
+        PreviousMessage => {
+            let room = authorized_room(0)?;
+            optional(OptionalType::Domain(DomainType::Message), ctx.previous_message().filter(|m| m.room == room).map(|m| domain(D::Message(m.clone()))))
+        }
         SenderMember => domain(member(current()?)?),
         EventTimer => {
             let sculk_bot::Event::Scheduled(event) = ctx.event() else {

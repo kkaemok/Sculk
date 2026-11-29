@@ -310,6 +310,7 @@ impl Outbound for DisabledOutbound {
 #[derive(Clone)]
 pub struct Context {
     pub(crate) event: Arc<Event>,
+    pub(crate) previous_message: Option<Message>,
     pub(crate) invocation: Option<Arc<Invocation>>,
     pub(crate) failure: Option<Failure>,
     pub(crate) permissions: Arc<permissions::Permissions>,
@@ -337,6 +338,10 @@ impl Context {
         } else {
             None
         }
+    }
+    /// Last observed message in this event room, excluding the current message.
+    pub fn previous_message(&self) -> Option<&Message> {
+        self.previous_message.as_ref()
     }
     /// Exact room when provided by the event.
     pub fn room(&self) -> Option<RoomId> {

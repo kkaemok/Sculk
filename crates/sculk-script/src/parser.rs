@@ -1337,6 +1337,7 @@ impl Expression<'_, '_, '_> {
                     | Op::Unread
                     | Op::Snapshot
                     | Op::ActivityStart
+                    | Op::PreviousMessage
                     | Op::MessageCount
             ) && next.is_some_and(|token| word(token, "event-room"))
             {

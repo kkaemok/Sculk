@@ -1,6 +1,6 @@
 use crate::{
     command, permissions::Permissions, BoxFuture, Command, Context, DisabledOutbound, Event,
-    EventKind, EventSource, MemoryPermissions, Outbound, PermissionId, PermissionStore, RoomId,
+    EventKind, EventSource, MemoryPermissions, Message, Outbound, PermissionId, PermissionStore, RoomId,
     SourceError,
 };
 use std::{
@@ -406,8 +406,19 @@ impl Bot {
     /// state belong to each invocation; a continuous live stream uses one run.
     pub async fn run_source<S: EventSource>(
         &self,
+        source: S,
+        cancel: watch::Receiver<bool>,
+    ) -> RunReport {
+        self.run_source_with_previous(source, cancel, None).await
+    }
+
+    /// A host that dispatches one message per run can seed its last observed
+    /// message. Only same-room, earlier messages can become a quote target.
+    pub async fn run_source_with_previous<S: EventSource>(
+        &self,
         mut source: S,
         mut cancel: watch::Receiver<bool>,
+        previous: Option<Message>,
     ) -> RunReport {
         let (sender, receiver) = mpsc::channel(self.config.event_capacity);
         let (stop_tx, stop_rx) = watch::channel(false);
@@ -415,7 +426,7 @@ impl Bot {
         let mut receive_cancel = stop_rx.clone();
         let (work, mut intake) = {
             let running = async {
-                tokio::join!(self.dispatch(receiver, stop_rx), async {
+                tokio::join!(self.dispatch(receiver, stop_rx, previous), async {
                     let mut received = 0;
                     let mut admitted = 0;
                     let stop = loop {
@@ -471,8 +482,13 @@ impl Bot {
         &self,
         mut receiver: mpsc::Receiver<Event>,
         mut cancel: watch::Receiver<bool>,
+        previous: Option<Message>,
     ) -> Work {
         let mut work = Work::default();
+        let mut previous_by_room = HashMap::new();
+        if let Some(message) = previous.filter(|m| m.packet().body().len() <= 65536) {
+            previous_by_room.insert(message.room, message);
+        }
         let mut seen = HashSet::new();
         let mut order = VecDeque::new();
         let permissions = Arc::new(Permissions {
@@ -495,8 +511,33 @@ impl Bot {
                 seen.insert(id);
                 order.push_back(id);
             }
+            let previous_message = match &event {
+                Event::Message(message) => {
+                    let previous = previous_by_room.remove(&message.room).filter(|prior| {
+                        prior.id.get() < message.id.get()
+                            && message.previous_id().is_none_or(|id| id == prior.id.get())
+                    });
+                    if message.packet().body().len() <= 65536 {
+                        if previous_by_room.len() >= 128 {
+                            previous_by_room.clear();
+                        }
+                        previous_by_room.insert(message.room, message.clone());
+                    }
+                    previous
+                }
+                Event::Lagged(_) | Event::Connection(_) | Event::Unknown(crate::ClientEvent::Malformed(_)) => {
+                    previous_by_room.clear();
+                    None
+                }
+                Event::Synchronization(sync) if sync.gap != crate::Gap::None => {
+                    previous_by_room.remove(&sync.room);
+                    None
+                }
+                _ => None,
+            };
             let ctx = Context {
                 event: Arc::new(event),
+                previous_message,
                 invocation: None,
                 failure: None,
                 permissions: permissions.clone(),

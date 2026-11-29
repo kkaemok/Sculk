@@ -954,7 +954,7 @@ impl Semantic<'_, '_> {
                     let operation = match &statement.kind {
                         StatementKind::Quote(..)
                             if value_type == Type::String
-                                && target_type == Type::Domain(crate::DomainType::Message) =>
+                                && matches!(target_type, Type::Domain(crate::DomainType::Message) | Type::Optional(crate::OptionalType::Domain(crate::DomainType::Message))) =>
                         {
                             Operation::Quote(target, value)
                         }
