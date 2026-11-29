@@ -4,7 +4,9 @@ const all = selector => [...document.querySelectorAll(selector)];
 const ko = {
   administration:"관리 콘솔", setupToken:"비공개 콘솔의 설정 토큰", adminPassword:"Sculk 관리자 비밀번호",
   overview:"개요", authentication:"인증", rooms:"채팅방", scripts:"스크립트", configuration:"설정", diagnostics:"진단", logout:"로그아웃",
-  validation:"호환성 검증 단계", account:"카카오톡 계정 접근",
+  validation:"호환성 검증 단계", account:"카카오톡 계정 연결",
+  advancedConnection:"고급 연결 설정", connectionSettings:"연결 설정", connectionLocation:"인증 화면에서 계정과 고급 연결 설정을 함께 관리합니다.",
+  trustHelp:"최초 연결에 필요한 공개키와 서버 경로는 독립적으로 확인해야 합니다. 확인되지 않은 키나 경로는 자동 승인하지 않습니다.",
   accountExplanation:"본인 계정과 명시적으로 승인한 채팅방만 사용하세요. 비밀번호는 현재 실행에서만 사용합니다.",
   email:"계정 이메일", accountPassword:"카카오톡 비밀번호", selectedRoom:"승인한 채팅방 ID", optionalRoom:"채팅방 ID (선택, 로그인 후 선택 가능)", profile:"프로토콜 프로필",
   approveAccount:"설정한 본인 계정에 접근하도록 승인합니다.", approveRoom:"표시된 채팅방의 확인을 승인합니다.",
@@ -17,7 +19,7 @@ const ko = {
   listRooms:"계정 채팅방 조회", roomScope:"선택한 방에서만 스크립트를 실행합니다. 조회는 읽기 전용입니다.",
   listing:"채팅방 목록", files:"스크립트 파일", open:"열기", create:"새 파일", rename:"이름 변경", delete:"삭제",
   filename:"파일명", find:"다음 찾기", save:"저장", validate:"검증", reload:"실행 중인 스크립트 다시 로드",
-  accountId:"정확한 계정 ID", appVersion:"앱 버전", osVersion:"OS 버전", apiLevel:"API 레벨", deviceName:"기기 이름",
+  accountId:"확인된 계정 ID", appVersion:"앱 버전", osVersion:"OS 버전", apiLevel:"API 레벨", deviceName:"기기 이름",
   mode:"연결 방식", proxyHost:"프록시 호스트", proxyPort:"프록시 포트", publicKey:"독립적으로 신뢰한 RSA 공개키 (PKCS#1 DER)",
   fingerprint:"독립적으로 검증한 SHA-256 지문", endpoints:"승인한 엔드포인트 (줄마다 호스트:포트)",
   approveTrust:"이 공개키를 독립적으로 검증했고 모든 엔드포인트를 승인했습니다.",
@@ -116,8 +118,8 @@ async function enter() {
   csrf = session.csrf;
   q("gate").hidden = true;
   q("shell").hidden = false;
-  await selectView("overview");
   await loadProfile();
+  await selectView(profile ? "overview" : "authentication");
   await poll();
 }
 async function selectView(selected) {
@@ -183,6 +185,7 @@ function draw() {
   fill(q("challenge"),accountView?.challenge || "");
   q("challenge").hidden = !accountView?.challenge || !operation?.challenge_available;
   q("resolve-write").hidden = !status.unresolved_test_write;
+  q("controlled-tests").hidden = !["ready","running","controlled-command"].includes(operation?.phase) && !status.unresolved_test_write;
   q("receive").disabled = operation?.phase !== "ready" || operation.busy;
   q("members").disabled = operation?.phase !== "ready" || operation.busy;
   q("list-rooms").disabled = !["ready","awaiting-room-selection"].includes(operation?.phase) || operation.busy;
@@ -213,7 +216,7 @@ function draw() {
       fill(select,discovery ? text("Select room","채팅방 선택") : text("Use ID in settings","설정에 ID 입력"));
       select.disabled = Boolean(operation?.busy);
       select.addEventListener("click",run(async () => {
-        if (!discovery) { await selectView("configuration"); q("settings").elements.test_room_id.value = item.id; return; }
+        if (!discovery) { await selectView("authentication"); q("advanced-connection").open = true; q("settings").elements.test_room_id.value = item.id; return; }
         if (!ask("Authorize this room for the current session? " + item.id,"현재 세션에서 이 채팅방의 확인을 승인할까요? " + item.id)) return;
         await api("/api/rooms/select",{room:item.id,confirm:true});
         notify(text("Verifying selected room. No messages will be sent.","선택한 방을 확인합니다. 메시지는 전송하지 않습니다."));
@@ -231,6 +234,7 @@ async function poll() {
     status = await api("/api/status");
     const operation = status.operation;
     if (operation?.owner && operation.phase === "awaiting-room-selection" && view === "authentication") {
+      await loadProfile();
       await selectView("rooms");
     }
     if (operation?.owner && (view === "rooms" || operation.challenge_available)) {
@@ -255,15 +259,19 @@ async function loadProfile() {
   fill(q("device-status"),text("Registered local identity","등록된 로컬 기기") + " · " +
     (response.device_identity_present ? text("Present","있음") : text("Unavailable","없음")) +
     " · " + (profile?.profile_validated ? text("Owner attestation recorded","소유자 검증 기록 있음"):text("Owner attestation pending","소유자 검증 대기")));
-  if (!profile) return;
   const settings = q("settings").elements;
-  for (const name of ["protocol_profile","email","expected_user_id","test_room_id","app_version","os_version","api_level","device_name","connection_mode","tcp_proxy_host","tcp_proxy_port","server_key_sha256"]) {
-    settings[name].value = profile[name] ?? "";
+  const defaults = {protocol_profile:"android-tablet",app_version:"25.9.2",os_version:"13",api_level:"33",device_name:"SM-T870",connection_mode:"direct",allowed_endpoints:[{host:"booking-loco.kakao.com",port:443}]};
+  const values = profile || defaults;
+  for (const name of ["protocol_profile","test_room_id","app_version","os_version","api_level","device_name","connection_mode","tcp_proxy_host","tcp_proxy_port","server_key_sha256"]) {
+    settings[name].value = values[name] ?? "";
   }
-  settings.allowed_endpoints.value = (profile.allowed_endpoints || []).map(endpoint => `${endpoint.host}:${endpoint.port}`).join("\n");
-  q("account").elements.email.value = profile.email || "";
-  q("account").elements.room.value = profile.test_room_id || "";
-  fill(q("selected-profile"),profile.protocol_profile || "android-legacy");
+  settings.allowed_endpoints.value = (values.allowed_endpoints || []).map(endpoint => `${endpoint.host}:${endpoint.port}`).join("\n");
+  if (profile) q("account").elements.email.value = profile.email || "";
+  q("account").elements.email.readOnly = Boolean(response.device_identity_present);
+  fill(q("verified-account-id"),profile?.expected_user_id);
+  fill(q("account-room-note"),profile?.test_room_id ? text("Saved room: ","저장된 채팅방: ") + profile.test_room_id : text("Choose a room after login.","로그인 후 채팅방을 선택합니다."));
+  fill(q("connection-note"),profile ? text("Connection settings saved.","연결 설정이 저장되어 있습니다.") : text("Complete the one-time trusted connection setup below before your first login.","최초 로그인 전에 아래 고급 연결 설정에서 신뢰 정보를 등록하세요."));
+  if (!profile) q("advanced-connection").open = true;
   draw();
 }
 function configResult(value) {
@@ -382,22 +390,28 @@ on("login",async () => {
 on("logout",async () => { await api("/api/logout",{confirm:true}); await showGate(); });
 on("account",async () => {
   const form = q("account"), e = form.elements;
-  const fields = {email:e.email.value,password:e.password.value,room:e.room.value,
-    account_approved:e.account_approved.checked,room_approved:e.room_approved.checked};
-  if (fields.room && !fields.room_approved) throw new Error(text("Approve the specified room first.","지정한 채팅방을 승인하세요."));
-  e.password.value = ""; e.account_approved.checked = false; e.room_approved.checked = false;
+  if (!profile || profile.email !== e.email.value.trim()) {
+    q("advanced-connection").open = true;
+    if (!q("settings").reportValidity()) return;
+    const saved = await saveConnection();
+    if (!saved) return;
+  }
+  const room = profile?.test_room_id || "";
+  if (room && !ask("Authorize the saved room for this session? " + room,"저장된 채팅방에서 이번 세션을 진행할까요? " + room)) return;
+  const fields = {email:e.email.value.trim(),password:e.password.value,room,
+    account_approved:e.account_approved.checked,room_approved:Boolean(room)};
+  e.password.value = ""; e.account_approved.checked = false;
   dropReview(); accountView = null;
   await api("/api/account/start",fields); await poll();
 },"submit");
 for (const [id,path] of [
   ["cancel","/api/account/cancel"],["register-yes","/api/account/register"],["receive","/api/test/receive"],
   ["members","/api/rooms/members"],["list-rooms","/api/rooms/list"],["attest","/api/profile/attest"],
-  ["validate-config","/api/profile/validate"],["preflight","/api/preflight"],
+  ["preflight","/api/preflight"],
 ]) {
   on(id,async () => {
     if (id === "attest" && !ask("Record your owner attestation for this exact profile and room?","이 프로필과 채팅방을 소유자가 검증한 것으로 기록할까요?")) return;
-    const result = await api(path,{confirm:true});
-    if (id === "validate-config") configResult(result);
+    await api(path,{confirm:true});
     if (id === "attest") await loadProfile();
     await poll();
   });
@@ -425,9 +439,14 @@ on("activate",async () => {
   form.reset();
   await api("/api/runtime/start",{writes,confirm:true,trigger}); await poll();
 },"submit");
-on("settings",async () => {
+on("open-connection",async () => { await selectView("authentication"); q("advanced-connection").open = true; });
+async function saveConnection() {
   const e = q("settings").elements, settings = {};
-  for (const name of ["protocol_profile","email","expected_user_id","test_room_id","app_version","os_version","api_level","device_name","connection_mode","server_key_sha256"]) {
+  const email = q("account").elements.email;
+  if (!email.reportValidity()) return false;
+  settings.email = email.value.trim();
+  settings.expected_user_id = profile?.expected_user_id || "";
+  for (const name of ["protocol_profile","test_room_id","app_version","os_version","api_level","device_name","connection_mode","server_key_sha256"]) {
     settings[name] = e[name].value.trim();
   }
   if (settings.connection_mode === "proxy") {
@@ -444,8 +463,14 @@ on("settings",async () => {
   const key = file ? btoa(String.fromCharCode(...new Uint8Array(await file.arrayBuffer()))) : null;
   const result = await api("/api/profile/save",{settings,key,trust_approved:e.trust_approved.checked});
   configResult(result);
-  if (result.ok) {e.key.value = ""; e.trust_approved.checked = false; await loadProfile();}
-},"submit");
+  if (result.ok) {
+    e.key.value = ""; e.trust_approved.checked = false;
+    await loadProfile();
+    q("advanced-connection").open = false;
+  }
+  return Boolean(result.ok);
+}
+on("settings",saveConnection,"submit");
 on("policy",async () => {
   const e=q("policy").elements;
   const prefixes=e.prefixes.value.split("\n").filter(prefix=>prefix.length>0);

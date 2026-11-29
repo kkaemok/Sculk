@@ -516,7 +516,7 @@ async fn route(state: Arc<State>, request: Request) -> Api<Response> {
                 .read(PROFILE, 16_384)
                 .map_err(|_| ApiError::unavailable("profile-not-configured"))?;
             let progress = Progress::default();
-            let prepared = Prepared::load(
+            let prepared = Prepared::load_web(
                 &state.files.private_path.join(PROFILE),
                 &progress,
                 room.is_some(),
@@ -861,13 +861,13 @@ fn profile_view(state: &State) -> Api {
     let path = state.files.private_path.join(PROFILE);
     let profile = sculk_auth_client::browser_profile(&path)
         .map_err(|_| ApiError::unavailable("private-profile-unavailable"))?;
-    let identity = Prepared::load(&path, &Progress::default(), false)
+    let identity = Prepared::load_web(&path, &Progress::default(), false)
         .is_ok_and(|prepared| prepared.has_device_identity());
     Ok(json!({"profile":profile,"device_identity_present":identity}))
 }
 fn validate_profile(state: &State) -> Value {
     let progress = Progress::default();
-    let configured = Prepared::load(&state.files.private_path.join(PROFILE), &progress, false);
+    let configured = Prepared::load_web(&state.files.private_path.join(PROFILE), &progress, false);
     match configured {
         Ok(_) => json!({"ok":true,"milestones":progress.milestones()}),
         Err(error) => json!({
@@ -900,10 +900,15 @@ fn save_profile(state: &State, input: Profile) -> Api {
         .ok_or_else(|| ApiError::bad("invalid-profile-fields"))?;
     for key in ["expected_user_id", "test_room_id"] {
         let field = fields.get(key);
-        if key == "test_room_id"
-            && (field.is_none_or(Value::is_null) || field.and_then(Value::as_str) == Some(""))
-        {
-            fields.insert(key.to_owned(), Value::Null);
+        if field.is_none_or(Value::is_null) || field.and_then(Value::as_str) == Some("") {
+            fields.insert(
+                key.to_owned(),
+                if key == "expected_user_id" {
+                    Value::from(0)
+                } else {
+                    Value::Null
+                },
+            );
             continue;
         }
         let number = field
@@ -1034,7 +1039,7 @@ fn save_profile(state: &State, input: Profile) -> Api {
             .map_err(|_| ApiError::internal())?;
         let progress = Progress::default();
         let validated =
-            Prepared::load(&state.files.private_path.join(&candidate), &progress, false);
+            Prepared::load_web(&state.files.private_path.join(&candidate), &progress, false);
         state
             .files
             .private

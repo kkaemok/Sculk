@@ -90,6 +90,7 @@ pub struct Job {
     room: OnceLock<RoomId>,
     started: Instant,
     pub profile_stamp: [u8; 32],
+    account_profile_stamp: OnceLock<[u8; 32]>,
     selected_profile_stamp: OnceLock<[u8; 32]>,
     pub attested: AtomicBool,
     active: AtomicBool,
@@ -156,6 +157,7 @@ impl Coordinator {
             room: room.map_or_else(OnceLock::new, OnceLock::from),
             started: Instant::now(),
             profile_stamp,
+            account_profile_stamp: OnceLock::new(),
             selected_profile_stamp: OnceLock::new(),
             attested: AtomicBool::new(
                 room.is_some() && prepared.require_validated_profile().is_ok(),
@@ -199,6 +201,14 @@ impl Drop for Completion {
 impl Job {
     fn room(&self) -> Option<RoomId> {
         self.room.get().copied()
+    }
+
+    fn current_profile_stamp(&self) -> [u8; 32] {
+        self.selected_profile_stamp
+            .get()
+            .or_else(|| self.account_profile_stamp.get())
+            .copied()
+            .unwrap_or(self.profile_stamp)
     }
 
     pub fn cancel(&self) {
@@ -348,12 +358,7 @@ impl Job {
         let milestones = self.progress.milestones();
         self.check_owner(epoch).is_ok()
             && self.room().is_some()
-            && hash
-                == self
-                    .selected_profile_stamp
-                    .get()
-                    .copied()
-                    .unwrap_or(self.profile_stamp)
+            && hash == self.current_profile_stamp()
             && milestones.https_authentication
             && milestones.loginlist
             && milestones.selected_room
@@ -476,9 +481,46 @@ impl Job {
             .authorize_with(approval, false, &self.progress, cancel.clone(), self)
             .await?;
         self.phase("connecting");
-        let session = authorized.connect(&self.progress, cancel.clone()).await?;
+        let mut session = authorized.connect(&self.progress, cancel.clone()).await?;
+        if let Err(error) = self.pin_verified_account(&state, authorized.user_id(), &cancel) {
+            let _ = tokio::time::timeout(Duration::from_secs(6), session.disconnect_checked()).await;
+            return Err(error);
+        }
         self.probe(state, authorized, session, receiver, cancel)
             .await
+    }
+
+    fn pin_verified_account(
+        &self,
+        state: &State,
+        user_id: u64,
+        cancel: &watch::Receiver<bool>,
+    ) -> Result<()> {
+        if *cancel.borrow() || !state.admin.active(self.owner) {
+            return Err("account selection cancelled".into());
+        }
+        if !(1..=i64::MAX as u64).contains(&user_id) {
+            return Err("invalid verified account identity".into());
+        }
+        let bytes = state.files.private.read(PROFILE, 16_384)?;
+        if stamp(&bytes) != self.profile_stamp {
+            return Err("profile changed externally".into());
+        }
+        let mut profile: Value = serde_json::from_slice(&bytes)?;
+        match profile["expected_user_id"].as_u64() {
+            Some(id) if id == user_id => return Ok(()),
+            Some(0) if profile["test_room_id"].is_null() => {}
+            _ => return Err("verified account does not match the configured identity".into()),
+        }
+        profile["expected_user_id"] = json!(user_id);
+        profile["profile_validated"] = Value::Bool(false);
+        profile["validated_protocol_profile"] = Value::Null;
+        let replacement = serde_json::to_vec_pretty(&profile)?;
+        state.files.private.atomic(PROFILE, &replacement, true)?;
+        self.account_profile_stamp
+            .set(stamp(&replacement))
+            .map_err(|_| "account identity already pinned")?;
+        Ok(())
     }
 
     async fn probe(
@@ -734,7 +776,7 @@ impl Job {
             return Err("room selection cancelled".into());
         }
         let bytes = state.files.private.read(PROFILE, 16_384)?;
-        if stamp(&bytes) != self.profile_stamp {
+        if stamp(&bytes) != self.current_profile_stamp() {
             return Err("profile changed externally".into());
         }
         let mut profile: Value = serde_json::from_slice(&bytes)?;

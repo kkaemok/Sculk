@@ -423,9 +423,29 @@ impl Provider {
         expected_user: u64,
         limits: Limits,
     ) -> Result<Self, Error> {
+        if expected_user == 0 {
+            return Err(Error::Config);
+        }
+        Self::build(profile, identity, expected_user, limits)
+    }
+
+    /// Discover identity only on the first explicitly approved HTTPS login.
+    pub fn new_discovery(
+        profile: AndroidProfile,
+        identity: DeviceIdentity,
+        limits: Limits,
+    ) -> Result<Self, Error> {
+        Self::build(profile, identity, 0, limits)
+    }
+
+    fn build(
+        profile: AndroidProfile,
+        identity: DeviceIdentity,
+        expected_user: u64,
+        limits: Limits,
+    ) -> Result<Self, Error> {
         profile.validate()?;
-        if expected_user == 0
-            || expected_user > i64::MAX as u64
+        if expected_user > i64::MAX as u64
             || limits.request_timeout.is_zero()
             || limits.request_timeout > Duration::from_secs(60)
             || limits.approval_timeout.is_zero()
@@ -630,6 +650,7 @@ impl Provider {
             State::CredentialsReady
         };
         if let Ok(Some(credentials)) = &result {
+            self.expected = credentials.user;
             self.credential_deadline = Some(credentials.expires);
         }
         self.finish(guard, result, state)
@@ -731,11 +752,19 @@ impl Provider {
         mut reply: Reply,
         old: Option<&Credentials>,
     ) -> Result<Credentials, Error> {
-        if reply.user.is_some_and(|id| id != self.expected)
-            || old.is_none() && reply.user != Some(self.expected)
-        {
-            return Err(Error::AccountMismatch);
-        }
+        let user = if self.expected == 0 && old.is_none() {
+            reply
+                .user
+                .filter(|id| (1..=i64::MAX as u64).contains(id))
+                .ok_or(Error::AccountMismatch)?
+        } else {
+            if reply.user.is_some_and(|id| id != self.expected)
+                || old.is_none() && reply.user != Some(self.expected)
+            {
+                return Err(Error::AccountMismatch);
+            }
+            self.expected
+        };
         let access = reply
             .access_token
             .take()
@@ -759,7 +788,7 @@ impl Provider {
         Ok(Credentials {
             access,
             refresh,
-            user: self.expected,
+            user,
             expires: Instant::now() + age,
             server_expiry: reply.expires_in.is_some(),
             device: Zeroizing::new(self.device_uuid().to_owned()),

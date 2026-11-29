@@ -170,7 +170,9 @@ pub fn browser_profile(path: &Path) -> Result<serde_json::Value, Failure> {
     }
     fields.insert(
         "expected_user_id".into(),
-        config.expected_user_id.to_string().into(),
+        (config.expected_user_id != 0)
+            .then(|| config.expected_user_id.to_string())
+            .into(),
     );
     fields.insert(
         "test_room_id".into(),
@@ -252,6 +254,20 @@ pub struct Authorized {
 
 impl Prepared {
     pub fn load(path: &Path, progress: &Progress, require_room: bool) -> Result<Self, Failure> {
+        Self::load_inner(path, progress, require_room, false)
+    }
+
+    /// Allow an unbound identity for browser onboarding, not CLI/service runs.
+    pub fn load_web(path: &Path, progress: &Progress, require_room: bool) -> Result<Self, Failure> {
+        Self::load_inner(path, progress, require_room, true)
+    }
+
+    fn load_inner(
+        path: &Path,
+        progress: &Progress,
+        require_room: bool,
+        allow_discovery: bool,
+    ) -> Result<Self, Failure> {
         let config = Configuration::read(path)?;
         let selected = config
             .protocol_profile
@@ -260,7 +276,12 @@ impl Prepared {
             .transpose()?
             .unwrap_or_default();
         let mut issues = Vec::new();
-        if config.expected_user_id == 0
+        if (config.expected_user_id == 0
+            && (!allow_discovery
+                || require_room
+                || config.test_room_id.is_some()
+                || config.profile_validated
+                || config.validated_protocol_profile.is_some()))
             || config.expected_user_id > i64::MAX as u64
             || config.email.is_empty()
             || config.email.len() > 320
@@ -540,15 +561,15 @@ impl Prepared {
             DeviceIdentity::load_or_create(&self.config.device_file)?
         };
         let device_lock = lock_device(&self.config.device_file)?;
-        let mut provider = Provider::new(
-            self.profile,
-            identity,
-            self.config.expected_user_id,
-            Limits {
-                token_age: Duration::from_secs(self.config.credential_age_seconds.unwrap_or(900)),
-                ..Limits::default()
-            },
-        )?;
+        let limits = Limits {
+            token_age: Duration::from_secs(self.config.credential_age_seconds.unwrap_or(900)),
+            ..Limits::default()
+        };
+        let mut provider = if self.config.expected_user_id == 0 {
+            Provider::new_discovery(self.profile, identity, limits)?
+        } else {
+            Provider::new(self.profile, identity, self.config.expected_user_id, limits)?
+        };
         let email = Zeroizing::new(self.config.email);
         progress.stage.set(Stage::HttpsAuthentication);
         let mut credentials = match provider
@@ -654,6 +675,11 @@ fn lock_device(_: &Path) -> Result<std::fs::File, Failure> {
 }
 
 impl Authorized {
+    /// Exact identity returned by the HTTPS provider and checked by LOGINLIST.
+    pub fn user_id(&self) -> u64 {
+        self.credentials.user_id()
+    }
+
     /// Open one verified session with the same in-memory credentials and exact route.
     /// Reconnection does not call the HTTPS login or registration APIs.
     pub async fn connect(

@@ -20,6 +20,7 @@ fn fixture_with_room(room: Option<RoomId>) -> (Arc<Job>, mpsc::Receiver<Request>
             room: room.map_or_else(OnceLock::new, OnceLock::from),
             started: Instant::now(),
             profile_stamp: [0; 32],
+            account_profile_stamp: OnceLock::new(),
             selected_profile_stamp: OnceLock::new(),
             attested: false.into(),
             active: false.into(),

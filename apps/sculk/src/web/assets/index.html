@@ -51,24 +51,48 @@
         <h2 data-i="account">KakaoTalk account access</h2>
         <p class="muted" data-i="accountExplanation">Use only an account you own and a room for which you have explicit authorization. The password is used for this run.</p>
         <form id="account">
-          <div class="fields">
-            <label><span data-i="email">Account email</span><input name="email" type="email" required maxlength="320" autocomplete="off"></label>
-            <label><span data-i="accountPassword">KakaoTalk password</span><input name="password" type="password" required maxlength="1024" autocomplete="off"></label>
-            <label><span data-i="optionalRoom">Room ID (optional, choose after login)</span><input name="room" inputmode="numeric" pattern="[0-9]+" maxlength="19"></label>
-            <div><div class="caption" data-i="profile">Protocol profile</div><div class="value" id="selected-profile">—</div></div>
+          <div class="account-fields">
+            <label><span data-i="email">Account email</span><input name="email" type="email" required maxlength="320" autocomplete="username"></label>
+            <label><span data-i="accountPassword">KakaoTalk password</span><input name="password" type="password" required maxlength="1024" autocomplete="current-password"></label>
           </div>
           <label class="check"><input name="account_approved" type="checkbox" required><span data-i="approveAccount">I authorize access to my configured account.</span></label>
-          <label class="check"><input name="room_approved" type="checkbox"><span data-i="approveRoom">I authorize verification of the displayed room.</span></label>
+          <p class="muted" id="account-room-note"></p>
+          <p class="muted" id="connection-note"></p>
           <div class="actions"><button class="primary" type="submit" data-i="connect">Authenticate</button><button type="button" id="cancel" data-i="stop">Stop session</button></div>
         </form>
       </div>
+      <details class="surface advanced" id="advanced-connection">
+        <summary data-i="advancedConnection">Advanced connection settings</summary>
+        <p class="muted" data-i="trustHelp">One-time setup requires independently trusted server key material and approved routes. These are never accepted automatically.</p>
+        <p id="device-status" class="muted"></p>
+        <form id="settings">
+          <div class="fields">
+            <label><span data-i="profile">Protocol profile</span><select name="protocol_profile"><option value="android-legacy">Android Legacy</option><option value="android-tablet">Android Tablet</option></select></label>
+            <div><div class="caption" data-i="accountId">Verified account ID</div><div class="value" id="verified-account-id">—</div></div>
+            <label><span data-i="optionalRoom">Room ID (optional, choose after login)</span><input name="test_room_id" inputmode="numeric" pattern="[0-9]+" maxlength="19"></label>
+            <label><span data-i="appVersion">App version</span><input name="app_version" required maxlength="64"></label>
+            <label><span data-i="osVersion">OS version</span><input name="os_version" required maxlength="64"></label>
+            <label><span data-i="apiLevel">API level</span><input name="api_level" required maxlength="16"></label>
+            <label><span data-i="deviceName">Device name</span><input name="device_name" required maxlength="128"></label>
+            <label><span data-i="mode">Connection mode</span><select name="connection_mode"><option value="direct">Direct TCP</option><option value="proxy">HTTP CONNECT</option></select></label>
+            <label><span data-i="proxyHost">Proxy host</span><input name="tcp_proxy_host" maxlength="253"></label>
+            <label><span data-i="proxyPort">Proxy port</span><input name="tcp_proxy_port" type="number" min="1" max="65535"></label>
+            <label><span data-i="publicKey">Trusted RSA public key (PKCS#1 DER)</span><input name="key" type="file" accept=".der,application/octet-stream"></label>
+          </div>
+          <label><span data-i="fingerprint">Independently verified SHA-256 fingerprint</span><input name="server_key_sha256" required pattern="[a-fA-F0-9]{64}" maxlength="64" spellcheck="false"></label>
+          <label><span data-i="endpoints">Approved endpoints, one host:port per line</span><textarea name="allowed_endpoints" rows="4" required spellcheck="false"></textarea></label>
+          <label class="check"><input name="trust_approved" type="checkbox" required><span data-i="approveTrust">I independently verified this key and authorized every endpoint.</span></label>
+          <div class="actions"><button class="primary" type="submit" data-i="saveProfile">Save validated configuration</button><button type="button" id="preflight" data-i="preflight">Run network preflight</button></div>
+        </form>
+        <div id="profile-result" class="muted"></div>
+      </details>
       <section class="surface" id="registration" hidden>
         <h2 data-i="registerTitle">Device registration</h2>
         <p data-i="registerInfo">Confirm only for your authorized device. Enter the code in the official KakaoTalk app when prompted.</p>
         <div class="actions" id="registration-actions"><button class="primary" id="register-yes" data-i="register">Authorize registration</button><button id="register-no" data-i="decline">Decline</button></div>
         <output id="challenge" class="code" hidden></output>
       </section>
-      <section class="surface">
+      <section class="surface" id="controlled-tests" hidden>
         <h2 data-i="controlledTests">Controlled tests and activation</h2>
         <div class="actions"><button id="receive" data-i="receive">Receive one message</button><button id="attest" data-i="attest">Record validated profile</button></div>
         <p id="last-action" class="muted"></p>
@@ -120,29 +144,9 @@
     <section id="configuration" class="view" hidden>
       <h1 data-i="configuration">Configuration</h1>
       <div class="surface">
-        <h2 data-i="profile">Protocol profile</h2>
-        <p id="device-status" class="muted"></p>
-        <form id="settings">
-          <div class="fields">
-            <label><span data-i="profile">Protocol profile</span><select name="protocol_profile"><option value="android-legacy">Android Legacy</option><option value="android-tablet">Android Tablet</option></select></label>
-            <label><span data-i="email">Account email</span><input name="email" type="email" required maxlength="320"></label>
-            <label><span data-i="accountId">Exact account ID</span><input name="expected_user_id" inputmode="numeric" pattern="[0-9]+" required maxlength="19"></label>
-            <label><span data-i="optionalRoom">Room ID (optional, choose after login)</span><input name="test_room_id" inputmode="numeric" pattern="[0-9]+" maxlength="19"></label>
-            <label><span data-i="appVersion">App version</span><input name="app_version" required maxlength="64"></label>
-            <label><span data-i="osVersion">OS version</span><input name="os_version" required maxlength="64"></label>
-            <label><span data-i="apiLevel">API level</span><input name="api_level" required maxlength="16"></label>
-            <label><span data-i="deviceName">Device name</span><input name="device_name" required maxlength="128"></label>
-            <label><span data-i="mode">Connection mode</span><select name="connection_mode"><option value="direct">Direct TCP</option><option value="proxy">HTTP CONNECT</option></select></label>
-            <label><span data-i="proxyHost">Proxy host</span><input name="tcp_proxy_host" maxlength="253"></label>
-            <label><span data-i="proxyPort">Proxy port</span><input name="tcp_proxy_port" type="number" min="1" max="65535"></label>
-            <label><span data-i="publicKey">Trusted RSA public key (PKCS#1 DER)</span><input name="key" type="file" accept=".der,application/octet-stream"></label>
-          </div>
-          <label><span data-i="fingerprint">Independently verified SHA-256 fingerprint</span><input name="server_key_sha256" required pattern="[a-fA-F0-9]{64}" maxlength="64" spellcheck="false"></label>
-          <label><span data-i="endpoints">Approved endpoints, one host:port per line</span><textarea name="allowed_endpoints" rows="4" required spellcheck="false"></textarea></label>
-          <label class="check"><input name="trust_approved" type="checkbox" required><span data-i="approveTrust">I independently verified this key and authorized every endpoint.</span></label>
-          <div class="actions"><button class="primary" type="submit" data-i="saveProfile">Save validated configuration</button><button type="button" id="validate-config" data-i="validate">Validate</button><button type="button" id="preflight" data-i="preflight">Run network preflight</button></div>
-        </form>
-        <div id="profile-result" class="muted"></div>
+        <h2 data-i="connectionSettings">Connection settings</h2>
+        <p class="muted" data-i="connectionLocation">Account and advanced connection settings are managed on the authentication page.</p>
+        <button type="button" id="open-connection" data-i="advancedConnection">Advanced connection settings</button>
       </div>
       <div class="surface">
         <h2 data-i="runtimePolicy">Runtime policy</h2>

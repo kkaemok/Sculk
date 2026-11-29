@@ -314,6 +314,7 @@ async fn profile_browser_keeps_exact_ids_and_requires_independent_pin_and_owner_
     assert_eq!(saved.value["ok"], true);
     let mut no_room = profile.clone();
     no_room["test_room_id"] = "".into();
+    no_room["expected_user_id"] = "".into();
     let discovery = fixture
         .http(
             "/api/profile/save",
@@ -325,6 +326,13 @@ async fn profile_browser_keeps_exact_ids_and_requires_independent_pin_and_owner_
     assert_eq!(discovery.value["ok"], true);
     let viewed = fixture.http("/api/profile", None, &headers).await;
     assert!(viewed.value["profile"]["test_room_id"].is_null());
+    assert!(viewed.value["profile"]["expected_user_id"].is_null());
+    assert!(Prepared::load(
+        &fixture.state.files.private_path.join(PROFILE),
+        &Progress::default(),
+        false,
+    )
+    .is_err());
     let restored = fixture
         .http(
             "/api/profile/save",
