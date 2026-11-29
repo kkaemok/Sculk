@@ -25,7 +25,10 @@ fn packet(id: u32, method: &str, body: bson::Document) -> Packet {
     Packet::from_document(id, WireCommand::new(method).unwrap(), &body).unwrap()
 }
 
-pub(super) async fn connect_pair(cancel: watch::Receiver<bool>, lease: Duration) -> (Session, Peer) {
+pub(super) async fn connect_pair(
+    cancel: watch::Receiver<bool>,
+    lease: Duration,
+) -> (Session, Peer) {
     let (settings, acceptor) = tls_support::tls_pair();
     let (left, right) = tokio::io::duplex(8192);
     let (guest, server) = tokio::join!(
