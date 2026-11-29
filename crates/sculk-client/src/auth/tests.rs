@@ -864,7 +864,11 @@ async fn persistent_renewal_rotates_only_expired_current_credentials() {
     let mut p = provider(base);
     let (_tx, cancel) = watch::channel(false);
     let mut c = p
-        .login("owner@example.invalid", "synthetic-password", cancel.clone())
+        .login(
+            "owner@example.invalid",
+            "synthetic-password",
+            cancel.clone(),
+        )
         .await
         .unwrap()
         .unwrap();
