@@ -20,9 +20,9 @@ impl Storage {
 #[cfg(unix)]
 mod unix {
     use super::*;
-    use rusqlite::{params, Connection, OpenFlags};
     #[cfg(feature = "live-validation")]
     use rusqlite::OptionalExtension;
+    use rusqlite::{params, Connection, OpenFlags};
     use sculk_script::StoredState;
     use std::{
         fs::{DirBuilder, File, OpenOptions},

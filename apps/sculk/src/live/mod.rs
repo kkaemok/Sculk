@@ -173,7 +173,7 @@ fn execute(
                         trigger,
                         reload,
                         observe: None,
-                        start_at_current: true,
+                        best_effort_live: true,
                     },
                 )
                 .await
@@ -210,7 +210,7 @@ pub(super) struct RunControl<'a> {
     pub trigger: Option<&'a str>,
     pub reload: Option<Reload>,
     pub observe: Option<Arc<std::sync::Mutex<RuntimeStatus>>>,
-    pub start_at_current: bool,
+    pub best_effort_live: bool,
 }
 
 impl RunSetup {
@@ -319,7 +319,7 @@ impl RunSetup {
             trigger,
             reload,
             observe,
-            start_at_current,
+            best_effort_live,
         } = control;
         let manager = Room::new(
             self.room,
@@ -340,8 +340,7 @@ impl RunSetup {
         runner.activity = self.activity;
         runner.directory = self.directory;
         runner.observe = observe;
-        runner.start_at_current = start_at_current;
-        runner.best_effort_live = start_at_current;
+        runner.best_effort_live = best_effort_live;
         runner.health.handlers = self.handlers;
         runner.health.commands = self.commands;
         runner.health.scripts = self.scripts;
@@ -461,7 +460,6 @@ struct Runner<'a> {
     directory: Option<Arc<sculk_bot::Directory>>,
     directory_refresh: Option<Instant>,
     observe: Option<Arc<std::sync::Mutex<RuntimeStatus>>>,
-    start_at_current: bool,
     best_effort_live: bool,
 }
 
@@ -519,7 +517,6 @@ impl<'a> Runner<'a> {
             directory: None,
             directory_refresh: None,
             observe: None,
-            start_at_current: false,
             best_effort_live: false,
         }
     }
@@ -767,7 +764,6 @@ impl<'a> Runner<'a> {
                 self.persist(false).await?;
             }
         }
-        self.start_at_current = false;
         self.progress.completed(Stage::Synchronization);
         self.notify(Event::Synchronization(Synchronization {
             room: self.room.room_id(),
