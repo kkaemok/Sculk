@@ -33,6 +33,7 @@ struct Configuration {
     tcp_proxy_host: Option<String>,
     tcp_proxy_port: Option<u16>,
     allowed_endpoints: Vec<Destination>,
+    follow_assigned_endpoints: bool,
     app_version: String,
     os_version: String,
     api_level: String,
@@ -62,7 +63,7 @@ struct Destination {
 
 enum Route {
     Proxy(ConnectProxy),
-    Direct(DirectTcp),
+    Direct(DirectTcp, bool),
 }
 
 impl Route {
@@ -78,7 +79,10 @@ impl Route {
                     .map_err(|_| fail("invalid CONNECT proxy settings"))?,
             )),
             (ConnectionMode::Direct, None, None) => {
-                Ok(Self::Direct(DirectTcp::new(endpoints.to_vec(), timeout)?))
+                Ok(Self::Direct(
+                    DirectTcp::new(endpoints.to_vec(), timeout)?,
+                    config.follow_assigned_endpoints,
+                ))
             }
             _ => Err(fail("connection mode and proxy settings disagree")),
         }
@@ -91,7 +95,21 @@ impl Route {
     ) -> io::Result<TcpStream> {
         match self {
             Self::Proxy(route) => route.dial(endpoint, cancel).await,
-            Self::Direct(route) => route.dial(endpoint, cancel).await,
+            Self::Direct(route, _) => route.dial(endpoint, cancel).await,
+        }
+    }
+
+    async fn dial_protocol(
+        &self,
+        stage: connect::Stage,
+        endpoint: Endpoint,
+        cancel: watch::Receiver<bool>,
+    ) -> io::Result<TcpStream> {
+        match self {
+            Self::Direct(route, true) if stage != connect::Stage::Booking => {
+                route.dial_assigned_tablet(stage, endpoint, cancel).await
+            }
+            _ => self.dial(endpoint, cancel).await,
         }
     }
 }
@@ -340,12 +358,18 @@ impl Prepared {
         {
             issues.push("authorized allowed_endpoints including Booking");
         }
-        if let Some(port) = selected.chat_tls_port() {
+        if config.follow_assigned_endpoints {
+            if selected != Profile::AndroidTablet
+                || !matches!(config.connection_mode, ConnectionMode::Direct)
+            {
+                issues.push("automatic assigned endpoints require Android Tablet and Direct TCP");
+            }
+        } else if let Some(port) = selected.chat_tls_port() {
             if !endpoints
                 .as_ref()
                 .is_ok_and(|routes| routes.iter().any(|route| route.port() == port))
             {
-                issues.push("authorized assigned chat endpoint on port 10009 for android-tablet");
+                issues.push("enable automatic assigned endpoints or approve a chat endpoint on port 10009");
             }
         }
         if config
@@ -699,7 +723,7 @@ impl Authorized {
             .connect(token, &self.device, cancel.clone(), |stage, endpoint| {
                 progress.protocol_enter(stage);
                 println!("protocol/{}", progress.stage.get().label());
-                self.route.dial(endpoint, cancel.clone())
+                self.route.dial_protocol(stage, endpoint, cancel.clone())
             })
             .await?;
         progress.completed(Stage::Loginlist);

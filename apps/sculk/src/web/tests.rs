@@ -333,6 +333,30 @@ async fn profile_browser_keeps_exact_ids_and_requires_independent_pin_and_owner_
         false,
     )
     .is_err());
+    let mut tablet = no_room.clone();
+    tablet["protocol_profile"] = "android-tablet".into();
+    tablet["app_version"] = "25.9.2".into();
+    tablet["device_name"] = "SM-T870".into();
+    tablet["follow_assigned_endpoints"] = true.into();
+    let automatic = fixture
+        .http(
+            "/api/profile/save",
+            Some(json!({"settings":tablet,"key":null,"trust_approved":true})),
+            &headers,
+        )
+        .await;
+    assert_eq!(automatic.code, 200);
+    assert_eq!(automatic.value["ok"], true);
+    let mut strict = tablet.clone();
+    strict["follow_assigned_endpoints"] = false.into();
+    let rejected = fixture
+        .http(
+            "/api/profile/save",
+            Some(json!({"settings":strict,"key":null,"trust_approved":true})),
+            &headers,
+        )
+        .await;
+    assert_eq!(rejected.value["ok"], false);
     let restored = fixture
         .http(
             "/api/profile/save",

@@ -80,8 +80,10 @@
             <label><span data-i="publicKey">Trusted RSA public key (PKCS#1 DER)</span><input name="key" type="file" accept=".der,application/octet-stream"></label>
           </div>
           <label><span data-i="fingerprint">Independently verified SHA-256 fingerprint</span><input name="server_key_sha256" required pattern="[a-fA-F0-9]{64}" maxlength="64" spellcheck="false"></label>
-          <label><span data-i="endpoints">Approved endpoints, one host:port per line</span><textarea name="allowed_endpoints" rows="4" required spellcheck="false"></textarea></label>
-          <label class="check"><input name="trust_approved" type="checkbox" required><span data-i="approveTrust">I independently verified this key and authorized every endpoint.</span></label>
+          <label class="check"><input name="follow_assigned_endpoints" type="checkbox"><span data-i="followAssigned">Follow authenticated server assignments (Android Tablet / Direct TCP; public IPv4 only)</span></label>
+          <label><span data-i="endpoints">Approved fixed endpoints, one host:port per line</span><textarea name="allowed_endpoints" rows="4" required spellcheck="false"></textarea></label>
+          <p class="muted" data-i="assignedHelp">With automatic assignment enabled, only the Booking address must be specified. CHECKIN and chat destinations come from the authenticated preceding stage; the key and TLS identity checks remain mandatory.</p>
+          <label class="check"><input name="trust_approved" type="checkbox" required><span data-i="approveTrust">I verified the key and authorize the selected connection policy.</span></label>
           <div class="actions"><button class="primary" type="submit" data-i="saveProfile">Save validated configuration</button><button type="button" id="preflight" data-i="preflight">Run network preflight</button></div>
         </form>
         <div id="profile-result" class="muted"></div>

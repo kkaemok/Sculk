@@ -21,8 +21,10 @@ const ko = {
   filename:"파일명", find:"다음 찾기", save:"저장", validate:"검증", reload:"실행 중인 스크립트 다시 로드",
   accountId:"확인된 계정 ID", appVersion:"앱 버전", osVersion:"OS 버전", apiLevel:"API 레벨", deviceName:"기기 이름",
   mode:"연결 방식", proxyHost:"프록시 호스트", proxyPort:"프록시 포트", publicKey:"독립적으로 신뢰한 RSA 공개키 (PKCS#1 DER)",
-  fingerprint:"독립적으로 검증한 SHA-256 지문", endpoints:"승인한 엔드포인트 (줄마다 호스트:포트)",
-  approveTrust:"이 공개키를 독립적으로 검증했고 모든 엔드포인트를 승인했습니다.",
+  fingerprint:"독립적으로 검증한 SHA-256 지문", endpoints:"승인한 고정 엔드포인트 (줄마다 호스트:포트)",
+  followAssigned:"인증된 서버의 동적 주소 사용 (Android Tablet / Direct TCP, 공인 IPv4만)",
+  assignedHelp:"자동 주소 사용 시 Booking 주소만 입력하면 됩니다. CHECKIN과 채팅 서버는 인증된 이전 단계에서 받아오며 공개키 및 TLS 검증은 유지합니다.",
+  approveTrust:"공개키를 검증했고 선택한 연결 정책을 승인합니다.",
   saveProfile:"검증 후 설정 저장", preflight:"네트워크 사전 확인", protocolCommand:"프로토콜 명령", refresh:"새로고침",
   runtimePolicy:"런타임 정책",allowPolicyWrites:"실행 때 별도로 승인한 스크립트 전송을 허용합니다.",
   prefixPolicy:"선택한 방의 접두사 (줄마다 하나, 비워 두면 기존 설정 유지)",savePolicy:"런타임 정책 저장",
@@ -260,11 +262,12 @@ async function loadProfile() {
     (response.device_identity_present ? text("Present","있음") : text("Unavailable","없음")) +
     " · " + (profile?.profile_validated ? text("Owner attestation recorded","소유자 검증 기록 있음"):text("Owner attestation pending","소유자 검증 대기")));
   const settings = q("settings").elements;
-  const defaults = {protocol_profile:"android-tablet",app_version:"25.9.2",os_version:"13",api_level:"33",device_name:"SM-T870",connection_mode:"direct",allowed_endpoints:[{host:"booking-loco.kakao.com",port:443}]};
+  const defaults = {protocol_profile:"android-tablet",app_version:"25.9.2",os_version:"13",api_level:"33",device_name:"SM-T870",connection_mode:"direct",follow_assigned_endpoints:true,allowed_endpoints:[{host:"booking-loco.kakao.com",port:443}]};
   const values = profile || defaults;
   for (const name of ["protocol_profile","test_room_id","app_version","os_version","api_level","device_name","connection_mode","tcp_proxy_host","tcp_proxy_port","server_key_sha256"]) {
     settings[name].value = values[name] ?? "";
   }
+  settings.follow_assigned_endpoints.checked = Boolean(values.follow_assigned_endpoints);
   settings.allowed_endpoints.value = (values.allowed_endpoints || []).map(endpoint => `${endpoint.host}:${endpoint.port}`).join("\n");
   if (profile) q("account").elements.email.value = profile.email || "";
   q("account").elements.email.readOnly = Boolean(response.device_identity_present);
@@ -449,6 +452,7 @@ async function saveConnection() {
   for (const name of ["protocol_profile","test_room_id","app_version","os_version","api_level","device_name","connection_mode","server_key_sha256"]) {
     settings[name] = e[name].value.trim();
   }
+  settings.follow_assigned_endpoints = settings.protocol_profile === "android-tablet" && settings.connection_mode === "direct" && e.follow_assigned_endpoints.checked;
   if (settings.connection_mode === "proxy") {
     settings.tcp_proxy_host = e.tcp_proxy_host.value.trim();
     settings.tcp_proxy_port = Number(e.tcp_proxy_port.value);
