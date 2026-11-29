@@ -561,9 +561,15 @@ mod tests {
             for room in [first, second] {
                 let query = receive(&mut peer, "CHATINFO").await;
                 assert_eq!(query.document().unwrap(), doc! {"chatId":room.get()});
-                peer.send(packet(query.id, "CHATINFO", doc! {
-                    "chatInfo":{"chatId":room.get(),"lastLogId":0_i64}
-                })).await.unwrap();
+                peer.send(packet(
+                    query.id,
+                    "CHATINFO",
+                    doc! {
+                        "chatInfo":{"chatId":room.get(),"lastLogId":0_i64}
+                    },
+                ))
+                .await
+                .unwrap();
             }
             for (room, path) in [first, second].into_iter().zip(&paths) {
                 peer.send(packet(0, "MSG", doc! {
@@ -571,8 +577,17 @@ mod tests {
                     "chatLog":{"chatId":room.get(),"logId":1_i64,"prevId":0_i64,"authorId":2_i64,"type":1_i32,"sendAt":10_i64,"message":"!ping"}
                 })).await.unwrap();
                 let write = receive(&mut peer, "WRITE").await;
-                assert_eq!(write.document().unwrap().get_i64("chatId").unwrap(), room.get());
-                peer.send(packet(write.id, "WRITE", doc! {"chatId":room.get(),"logId":2_i64,"sendAt":11_i64})).await.unwrap();
+                assert_eq!(
+                    write.document().unwrap().get_i64("chatId").unwrap(),
+                    room.get()
+                );
+                peer.send(packet(
+                    write.id,
+                    "WRITE",
+                    doc! {"chatId":room.get(),"logId":2_i64,"sendAt":11_i64},
+                ))
+                .await
+                .unwrap();
                 wait_boundary(path, 1).await;
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
@@ -581,7 +596,9 @@ mod tests {
                 while rooms.status()[1]["active"] != false {
                     tokio::task::yield_now().await;
                 }
-            }).await.unwrap();
+            })
+            .await
+            .unwrap();
             // An unapproved/disabled message cannot enter the second handler.
             peer.send(packet(0, "MSG", doc! {
                 "chatId":second.get(),
@@ -590,11 +607,20 @@ mod tests {
             rooms.toggle(second, true).unwrap();
             let query = receive(&mut peer, "CHATINFO").await;
             assert_eq!(query.document().unwrap(), doc! {"chatId":second.get()});
-            peer.send(packet(query.id, "CHATINFO", doc! {
-                "chatInfo":{"chatId":second.get(),"lastLogId":2_i64}
-            })).await.unwrap();
+            peer.send(packet(
+                query.id,
+                "CHATINFO",
+                doc! {
+                    "chatInfo":{"chatId":second.get(),"lastLogId":2_i64}
+                },
+            ))
+            .await
+            .unwrap();
             let sync = receive(&mut peer, "SYNCMSG").await;
-            assert_eq!(sync.document().unwrap().get_i64("chatId").unwrap(), second.get());
+            assert_eq!(
+                sync.document().unwrap().get_i64("chatId").unwrap(),
+                second.get()
+            );
             peer.send(packet(sync.id, "SYNCMSG", doc! {
                 "isOK":true,"chatLogs":[{"chatId":second.get(),"logId":2_i64,"prevId":1_i64,"authorId":2_i64,"type":1_i32,"sendAt":12_i64,"message":"!ping"}]
             })).await.unwrap();
