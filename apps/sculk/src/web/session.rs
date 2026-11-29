@@ -1,7 +1,9 @@
 //! One owner job per process. The shared device lock also excludes the CLI.
 use super::{files::Files, security::Admin, ApiError, State};
 use crate::{
-    live::{multi, Reload, RunControl, RunPolicy, RunSetup, RuntimeError, RuntimeStatus, SetupError},
+    live::{
+        multi, Reload, RunControl, RunPolicy, RunSetup, RuntimeError, RuntimeStatus, SetupError,
+    },
     Host, Result,
 };
 use sculk_auth_client::{Approved, Prepared, Progress, RegistrationUi, Stage};
@@ -266,13 +268,24 @@ impl Job {
             return Err(ApiError::conflict("selected-room-probe-is-not-idle"));
         }
         if let Request::Activate { rooms, trigger, .. } = &request {
-            if rooms.is_empty() || rooms.len() > 16
-                || rooms.iter().enumerate().any(|(index, id)| rooms[..index].contains(id))
+            if rooms.is_empty()
+                || rooms.len() > 16
+                || rooms
+                    .iter()
+                    .enumerate()
+                    .any(|(index, id)| rooms[..index].contains(id))
                 || (trigger.is_some() && rooms.as_slice() != [self.room])
                 || rooms.iter().any(|id| {
-                    *id != self.room && !details.rooms.as_ref()
-                        .and_then(|listing| listing["rooms"].as_array())
-                        .is_some_and(|listing| listing.iter().any(|item| item["id"].as_str() == Some(id.get().to_string().as_str())))
+                    *id != self.room
+                        && !details
+                            .rooms
+                            .as_ref()
+                            .and_then(|listing| listing["rooms"].as_array())
+                            .is_some_and(|listing| {
+                                listing.iter().any(|item| {
+                                    item["id"].as_str() == Some(id.get().to_string().as_str())
+                                })
+                            })
                 })
             {
                 return Err(ApiError::bad("invalid-room-scope"));
@@ -285,13 +298,19 @@ impl Job {
         Ok(())
     }
 
-    pub fn toggle_room(&self, epoch: u64, room: RoomId, enabled: bool) -> std::result::Result<(), ApiError> {
+    pub fn toggle_room(
+        &self,
+        epoch: u64,
+        room: RoomId,
+        enabled: bool,
+    ) -> std::result::Result<(), ApiError> {
         self.check_owner(epoch)?;
         if !self.running() {
             return Err(ApiError::conflict("runtime-is-not-active"));
         }
         let control = self.room_control.lock().map_err(|_| ApiError::internal())?;
-        control.as_ref()
+        control
+            .as_ref()
             .ok_or_else(|| ApiError::conflict("multi-room-runtime-not-active"))?
             .toggle(room, enabled)
             .map_err(|_| ApiError::bad("room-not-approved"))
@@ -608,30 +627,45 @@ impl Job {
             let control = multi::Rooms::new(rooms.clone())?;
             let setup_state = state.clone();
             let setups = tokio::task::spawn_blocking(move || -> Result<_> {
-                let config = setup_state.runtime_config().map_err(|_| "invalid-host-configuration")?;
+                let config = setup_state
+                    .runtime_config()
+                    .map_err(|_| "invalid-host-configuration")?;
                 if writes && (!config.live.enable_write || pending_test(&setup_state.files)?) {
                     return Err("operator-write-policy-denied".into());
                 }
-                let host = Host { config: config.clone(), directory: &setup_state.root };
+                let host = Host {
+                    config: config.clone(),
+                    directory: &setup_state.root,
+                };
                 let setups = multi::prepare(&host, &rooms, writes, &setup_state.files.scripts)?;
                 Ok((setups, config))
-            }).await.map_err(|_| "runtime setup worker failed")?;
+            })
+            .await
+            .map_err(|_| "runtime setup worker failed")?;
             let (setups, config) = match setups {
                 Ok(value) => value,
                 Err(error) => {
-                    let _ = tokio::time::timeout(Duration::from_secs(6), session.disconnect_checked()).await;
+                    let _ =
+                        tokio::time::timeout(Duration::from_secs(6), session.disconnect_checked())
+                            .await;
                     return Err(error);
                 }
             };
             if *cancel.borrow() || !state.admin.active(self.owner) {
-                let _ = tokio::time::timeout(Duration::from_secs(6), session.disconnect_checked()).await;
+                let _ = tokio::time::timeout(Duration::from_secs(6), session.disconnect_checked())
+                    .await;
                 return Ok(());
             }
-            *self.room_control.lock().map_err(|_| "room control unavailable")? = Some(control.clone());
+            *self
+                .room_control
+                .lock()
+                .map_err(|_| "room control unavailable")? = Some(control.clone());
             self.active.store(true, Ordering::Release);
             self.phase("running");
             return multi::run(
-                setups, authorized, session,
+                setups,
+                authorized,
+                session,
                 RunControl {
                     progress: &self.progress,
                     cancel,
@@ -646,7 +680,8 @@ impl Job {
                     observe: Some(self.runtime.clone()),
                 },
                 control,
-            ).await;
+            )
+            .await;
         }
         let state_for_setup = state.clone();
         let vetted = self.attested.load(Ordering::Acquire);
