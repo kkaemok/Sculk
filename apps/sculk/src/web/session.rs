@@ -1,7 +1,7 @@
 //! One owner job per process. The shared device lock also excludes the CLI.
 use super::{files::Files, security::Admin, ApiError, State};
 use crate::{
-    live::{Reload, RunControl, RunPolicy, RunSetup, RuntimeError, RuntimeStatus, SetupError},
+    live::{multi, Reload, RunControl, RunPolicy, RunSetup, RuntimeError, RuntimeStatus, SetupError},
     Host, Result,
 };
 use sculk_auth_client::{Approved, Prepared, Progress, RegistrationUi, Stage};
@@ -43,6 +43,7 @@ pub enum Request {
     Activate {
         writes: bool,
         trigger: Option<Zeroizing<String>>,
+        rooms: Vec<RoomId>,
     },
 }
 
@@ -99,6 +100,7 @@ pub struct Job {
     progress: Progress,
     monitor: Monitor,
     runtime: Arc<Mutex<RuntimeStatus>>,
+    room_control: Mutex<Option<multi::Rooms>>,
 }
 
 pub struct Start {
@@ -164,6 +166,7 @@ impl Coordinator {
             progress,
             monitor,
             runtime: Arc::new(Mutex::new(RuntimeStatus::default())),
+            room_control: Mutex::new(None),
         });
         *slot = Some(job.clone());
         tokio::spawn(async move {
@@ -262,11 +265,36 @@ impl Job {
         if details.phase != "ready" || details.busy {
             return Err(ApiError::conflict("selected-room-probe-is-not-idle"));
         }
+        if let Request::Activate { rooms, trigger, .. } = &request {
+            if rooms.is_empty() || rooms.len() > 16
+                || rooms.iter().enumerate().any(|(index, id)| rooms[..index].contains(id))
+                || (trigger.is_some() && rooms.as_slice() != [self.room])
+                || rooms.iter().any(|id| {
+                    *id != self.room && !details.rooms.as_ref()
+                        .and_then(|listing| listing["rooms"].as_array())
+                        .is_some_and(|listing| listing.iter().any(|item| item["id"].as_str() == Some(id.get().to_string().as_str())))
+                })
+            {
+                return Err(ApiError::bad("invalid-room-scope"));
+            }
+        }
         self.requests
             .try_send(request)
             .map_err(|_| ApiError::conflict("operation-unavailable"))?;
         details.busy = true;
         Ok(())
+    }
+
+    pub fn toggle_room(&self, epoch: u64, room: RoomId, enabled: bool) -> std::result::Result<(), ApiError> {
+        self.check_owner(epoch)?;
+        if !self.running() {
+            return Err(ApiError::conflict("runtime-is-not-active"));
+        }
+        let control = self.room_control.lock().map_err(|_| ApiError::internal())?;
+        control.as_ref()
+            .ok_or_else(|| ApiError::conflict("multi-room-runtime-not-active"))?
+            .toggle(room, enabled)
+            .map_err(|_| ApiError::bad("room-not-approved"))
     }
 
     pub fn review(
@@ -351,7 +379,8 @@ impl Job {
         Ok(json!({
             "challenge":details.challenge.as_deref().map(String::as_str),
             "selected":details.selected, "rooms": details.rooms, "snapshot": details.snapshot,
-            "room_id": self.room.get().to_string()
+            "room_id": self.room.get().to_string(),
+            "runtime_rooms": self.room_control.lock().map_err(|_| ApiError::internal())?.as_ref().map(multi::Rooms::status),
         }))
     }
 
@@ -555,13 +584,13 @@ impl Job {
                         let result = self.send_once(&state.files, &session, &text, cancel.clone()).await;
                         self.complete_action("send", result);
                     }
-                    Request::Activate {writes, trigger} => {
-                        return Ok(Some((writes, trigger)));
+                    Request::Activate {writes, trigger, rooms} => {
+                        return Ok(Some((writes, trigger, rooms)));
                     }
                 }
             }
         }.await;
-        let (writes, trigger) = match outcome {
+        let (writes, trigger, rooms) = match outcome {
             Ok(Some(action)) => action,
             other => {
                 let closed =
@@ -574,8 +603,52 @@ impl Job {
             }
         };
 
-        let state_for_setup = state.clone();
         let single = trigger.is_some();
+        if !single {
+            let control = multi::Rooms::new(rooms.clone())?;
+            let setup_state = state.clone();
+            let setups = tokio::task::spawn_blocking(move || -> Result<_> {
+                let config = setup_state.runtime_config().map_err(|_| "invalid-host-configuration")?;
+                if writes && (!config.live.enable_write || pending_test(&setup_state.files)?) {
+                    return Err("operator-write-policy-denied".into());
+                }
+                let host = Host { config: config.clone(), directory: &setup_state.root };
+                let setups = multi::prepare(&host, &rooms, writes, &setup_state.files.scripts)?;
+                Ok((setups, config))
+            }).await.map_err(|_| "runtime setup worker failed")?;
+            let (setups, config) = match setups {
+                Ok(value) => value,
+                Err(error) => {
+                    let _ = tokio::time::timeout(Duration::from_secs(6), session.disconnect_checked()).await;
+                    return Err(error);
+                }
+            };
+            if *cancel.borrow() || !state.admin.active(self.owner) {
+                let _ = tokio::time::timeout(Duration::from_secs(6), session.disconnect_checked()).await;
+                return Ok(());
+            }
+            *self.room_control.lock().map_err(|_| "room control unavailable")? = Some(control.clone());
+            self.active.store(true, Ordering::Release);
+            self.phase("running");
+            return multi::run(
+                setups, authorized, session,
+                RunControl {
+                    progress: &self.progress,
+                    cancel,
+                    trigger: None,
+                    reload: Some(Reload {
+                        signal: None,
+                        requests: Some(self.reload.subscribe()),
+                        scripts: Some(state.files.scripts.clone()),
+                        config,
+                        directory: state.root.clone(),
+                    }),
+                    observe: Some(self.runtime.clone()),
+                },
+                control,
+            ).await;
+        }
+        let state_for_setup = state.clone();
         let vetted = self.attested.load(Ordering::Acquire);
         let room = self.room;
         let setup = tokio::task::spawn_blocking(move || {
