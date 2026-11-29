@@ -286,7 +286,10 @@ impl Group<'_> {
                     handlers: self.runners.first().map_or(0, |room| room.health.handlers),
                     commands: self.runners.first().map_or(0, |room| room.health.commands),
                     reload_result,
-                    scripts: self.runners.first().map_or_else(Vec::new, |room| room.health.scripts.clone()),
+                    scripts: self
+                        .runners
+                        .first()
+                        .map_or_else(Vec::new, |room| room.health.scripts.clone()),
                 };
             }
         }
@@ -412,7 +415,8 @@ impl Group<'_> {
                         continue;
                     };
                     let mut observed = runner.room.tracker().observe(&message)?;
-                    if !runner.best_effort_live && observed == Observation::New
+                    if !runner.best_effort_live
+                        && observed == Observation::New
                         && (runner.room.tracker().gap() != Gap::None
                             || message.previous_id() != Some(runner.room.cursor().get()))
                     {
