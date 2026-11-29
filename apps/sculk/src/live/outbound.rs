@@ -95,6 +95,9 @@ impl Outbound for EventWrites {
         text: &'a str,
         cancel: watch::Receiver<bool>,
     ) -> BoxFuture<'a, Result<OutboundReceipt, OutboundError>> {
+        if room != self.admission.room() {
+            return Box::pin(async { Err(OutboundError::NotSent) });
+        }
         Box::pin(self.attempt(self.adapter.send(room, text, cancel)))
     }
 
@@ -104,6 +107,9 @@ impl Outbound for EventWrites {
         message: &'a OutgoingMessage,
         cancel: watch::Receiver<bool>,
     ) -> BoxFuture<'a, Result<OutboundReceipt, OutboundError>> {
+        if room != self.admission.room() {
+            return Box::pin(async { Err(OutboundError::NotSent) });
+        }
         Box::pin(self.attempt(self.adapter.send_message(room, message, cancel)))
     }
 }
