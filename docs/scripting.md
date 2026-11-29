@@ -549,9 +549,10 @@ Mentions require current, complete membership evidence for the exact room and
 member. Korean BMP nicknames and names containing spaces work. The contract
 supports emoji in surrounding text and rejects non-BMP characters in mention
 display names until wire units are verified. Text interpolation does not turn a
-nickname or tag into a protocol mention. The production executable retains its
-one-attempt-per-live-message fence. A server ACK confirms the request, with no
-recipient-delivery guarantee. Possibly submitted writes are never replayed.
+nickname or tag into a protocol mention. The production executable defaults to one attempt per live message. The
+owner can configure a bounded sequence in the selected room. A server ACK
+confirms the request, with no recipient-delivery guarantee. Possibly submitted
+writes are never replayed. [Durable effect boundaries](runtime.md).
 
 ## Room-scoped counters and optional activity
 

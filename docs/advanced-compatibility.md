@@ -91,7 +91,7 @@ implemented row remains owner-unverified against KakaoTalk.
 | Member join, departure, rejoin and bot membership addition | Explicit host and console fixtures only. Agent's NEWMEM and DELMEM fields support candidate snapshot invalidation. They do not establish attendance reasons or verified own-room membership for Android. |
 | Bot ready | Explicit authorized application fixture, separate from membership and reconnection. |
 | Script-visible message history or nickname history, calendars, native moderation, media transfer, read or mutation events | Unsupported in the script runtime. Native mutation and media work also require independent profile-specific request, privilege and receipt evidence. |
-| Multi-room application recovery and multiple live effects | Bounded multi-room SDK remains available. The executable retains one selected room and the existing single-attempt durable fence. |
+| Multi-room application recovery and multiple live effects | Bounded multi-room SDK remains available. The executable retains one selected room. The default is one durable write attempt per event. Owners can opt in to up to four sequential, individually fenced effects. |
 
 The public repository heads listed below were checked again on 2026-11-28.
 Agent Messenger, KiwiTalk, node-kakao, OpenKakao CLI, KakaoForge and loco-wrapper

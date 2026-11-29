@@ -10,6 +10,8 @@
   Add explicit offline membership, rejoin, bot-ready and bot-join fixtures.
 - Add opt-in read-only member directory and in-memory room activity aggregates.
   Live membership handlers still need owner-authorized protocol validation.
+- Add opt-in, paced multi-effect sending with an independent durable checkpoint
+  per attempt and no replay after ambiguous delivery.
 
 - Add explicit legacy GCM and tablet TLS Android contracts and bounded
   transport diagnostics.

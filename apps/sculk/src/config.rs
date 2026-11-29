@@ -117,6 +117,7 @@ pub struct LiveSettings {
     #[cfg_attr(not(all(unix, feature = "live-validation")), allow(dead_code))]
     pub member_directory: bool,
     pub write_interval_seconds: u64,
+    pub max_writes_per_event: u8,
 }
 
 impl Default for LiveSettings {
@@ -126,6 +127,7 @@ impl Default for LiveSettings {
             enable_write: false,
             member_directory: false,
             write_interval_seconds: 2,
+            max_writes_per_event: 1,
         }
     }
 }
@@ -180,6 +182,16 @@ impl Configuration {
         }
         if !(1..=60).contains(&config.live.write_interval_seconds) {
             return Err("write_interval_seconds must be within 1..60".into());
+        }
+        if !(1..=4).contains(&config.live.max_writes_per_event)
+            || (config.live.max_writes_per_event > 1
+                && (!config.live.enable_write
+                    || config.limits.handler_ms
+                        <= u64::from(config.live.max_writes_per_event - 1)
+                            * config.live.write_interval_seconds
+                            * 1000))
+        {
+            return Err("multi-write requires enabled live writes and a handler deadline above the minimum pacing time".into());
         }
         if !(1..=4096).contains(&config.statistics.member_capacity)
             || !(-840..=840).contains(&config.statistics.timezone_offset_minutes)

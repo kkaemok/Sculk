@@ -4,7 +4,7 @@ mod state;
 mod tests;
 
 use crate::{Host, Result};
-use outbound::{OneWrite, Outcome, ReadOnly};
+use outbound::{EventWrites, Outcome, ReadOnly};
 use sculk_auth_client::{permit_service, signal_channel, Prepared, Progress, Stage};
 use sculk_bot::{
     Bot, Connection, Event, Failure, Gap, HandlerError, Message, MessageId, OutboundError,
@@ -146,7 +146,13 @@ fn execute(
         let storage = &host.config.storage;
         let storage_path = storage.enabled.then(|| host.directory.join(&storage.path));
         progress.stage.set(Stage::Checkpoint);
-        State::open(room, &directory, writes, storage_path.as_deref())?
+        State::open(
+            room,
+            &directory,
+            writes,
+            live.max_writes_per_event,
+            storage_path.as_deref(),
+        )?
     };
     progress.stage.set(Stage::Configuration);
     let (mut bot, _) = host.compile(state.counters.clone())?;
@@ -736,7 +742,8 @@ impl<'a> Runner<'a> {
                 .fence(Cursor::new(message.id.get())?)
                 .await
                 .map_err(|_| RuntimeError::Storage)?;
-            let outbound = Arc::new(OneWrite::new(adapter));
+            let interval = self.interval.ok_or(RuntimeError::Dispatch)?;
+            let outbound = Arc::new(EventWrites::new(adapter, interval, self.state.admission()));
             self.bot.outbound(outbound.clone());
             Some(outbound)
         } else {
@@ -751,28 +758,42 @@ impl<'a> Runner<'a> {
         if report.commands == 1 {
             self.progress.completed(Stage::BotDispatch);
         }
-        let outcome = write
+        let outcomes = write
             .as_ref()
-            .map_or(Outcome::Unused, |outbound| outbound.outcome());
+            .map_or_else(Vec::new, |outbound| outbound.outcomes());
         self.bot.outbound(Arc::new(ReadOnly));
-        match outcome {
-            Outcome::Pending | Outcome::Unknown => {
-                self.progress.stage.set(Stage::MessageSend);
-                return Err(RuntimeError::UnknownDelivery.into());
-            }
-            Outcome::Rejected(status) => {
-                self.progress.stage.set(Stage::MessageSend);
-                return Err(RuntimeError::Rejected(status).into());
-            }
-            Outcome::Acknowledged(id) => {
-                self.progress.completed(Stage::MessageSend);
-                self.health.writes = self.health.writes.saturating_add(1);
-                if self.echoes.len() == 512 {
-                    self.echoes.pop_front();
+        let mut acknowledged = 0;
+        for outcome in &outcomes {
+            match *outcome {
+                Outcome::Pending | Outcome::Unknown => {
+                    self.progress.stage.set(Stage::MessageSend);
+                    self.health("write-unknown");
+                    return Err(RuntimeError::UnknownDelivery.into());
                 }
-                self.echoes.push_back(id);
+                Outcome::Rejected(status) => {
+                    self.progress.stage.set(Stage::MessageSend);
+                    self.health("write-rejected");
+                    return Err(RuntimeError::Rejected(status).into());
+                }
+                Outcome::Acknowledged(id) => {
+                    acknowledged += 1;
+                    self.progress.completed(Stage::MessageSend);
+                    self.health.writes = self.health.writes.saturating_add(1);
+                    if self.echoes.len() == 512 {
+                        self.echoes.pop_front();
+                    }
+                    self.echoes.push_back(id);
+                }
+                Outcome::StorageFailed => {
+                    self.progress.stage.set(Stage::Checkpoint);
+                    self.health("write-fence-failed");
+                    return Err(RuntimeError::Storage.into());
+                }
+                Outcome::NotSubmitted => {}
             }
-            Outcome::Unused | Outcome::NotSubmitted => {}
+        }
+        if acknowledged != 0 && report.failures != 0 {
+            self.health("write-partial");
         }
         if report.stop == StopReason::Cancelled && self.stopping() {
             return Ok(true);
@@ -798,9 +819,7 @@ impl<'a> Runner<'a> {
             return Err(RuntimeError::Dispatch.into());
         }
         if self.trigger.is_some()
-            && (report.commands != 1
-                || !matches!(outcome, Outcome::Acknowledged(_))
-                || report.failures != 0)
+            && (report.commands != 1 || acknowledged != 1 || report.failures != 0)
         {
             return Err(RuntimeError::ValidationCommand.into());
         }

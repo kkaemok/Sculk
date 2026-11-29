@@ -6,7 +6,7 @@ use sculk_client::{
 };
 use sculk_script::GlobalCounters;
 use std::{
-    fs::DirBuilder,
+    fs::{DirBuilder, File},
     io::ErrorKind,
     os::unix::fs::DirBuilderExt,
     path::Path,
@@ -16,6 +16,7 @@ use std::{
 struct Disk {
     checkpoint: FileStore,
     attempts: Option<FileStore>,
+    effects: Vec<FileStore>,
     storage: Option<Storage>,
 }
 
@@ -29,11 +30,16 @@ pub(super) struct State {
     pub initialized: bool,
     pub counters: Arc<GlobalCounters>,
     disk: Option<Arc<Mutex<Disk>>>,
+    max_writes: u8,
 }
 
 fn create_directory(path: &Path) -> Result<()> {
     match DirBuilder::new().mode(0o700).create(path) {
-        Ok(()) => Ok(()),
+        Ok(()) => {
+            let parent = path.parent().ok_or("live state directory has no parent")?;
+            File::open(parent)?.sync_all()?;
+            Ok(())
+        }
         Err(error) if error.kind() == ErrorKind::AlreadyExists => Ok(()),
         Err(_) => Err("cannot create private live state directory".into()),
     }
@@ -44,8 +50,12 @@ impl State {
         room: RoomId,
         path: &Path,
         writes: bool,
+        max_writes: u8,
         storage_path: Option<&Path>,
     ) -> Result<Self> {
+        if !(1..=4).contains(&max_writes) || (max_writes > 1 && !writes) {
+            return Err("invalid durable write-attempt limit".into());
+        }
         let path = std::path::absolute(path)?;
         create_directory(&path)?;
         let checkpoint = FileStore::open(&path, room)?;
@@ -71,6 +81,19 @@ impl State {
             .transpose()?
             .unwrap_or_default();
 
+        let mut effects = Vec::new();
+        if max_writes > 1 {
+            for position in 1..=max_writes {
+                let directory = attempt_path.join(format!("effect-{position}"));
+                create_directory(&directory)?;
+                let store = FileStore::open(&directory, room)?;
+                if store.load(room)?.get() > attempted.get() {
+                    return Err("effect attempt is ahead of the event write fence".into());
+                }
+                effects.push(store);
+            }
+        }
+
         let (storage, counters) = match storage_path {
             Some(path) => {
                 let (storage, counters) = Storage::open(path)?;
@@ -85,9 +108,11 @@ impl State {
             attempted,
             initialized,
             counters,
+            max_writes,
             disk: Some(Arc::new(Mutex::new(Disk {
                 checkpoint,
                 attempts,
+                effects,
                 storage,
             }))),
         })
@@ -102,6 +127,7 @@ impl State {
             initialized: false,
             counters: Arc::default(),
             disk: None,
+            max_writes: 1,
         }
     }
 
@@ -124,6 +150,15 @@ impl State {
         }
         self.attempted = next;
         Ok(())
+    }
+
+    pub fn admission(&self) -> Admission {
+        Admission {
+            room: self.room,
+            event: self.attempted,
+            disk: self.disk.clone(),
+            max_writes: self.max_writes,
+        }
     }
 
     /// Persist script counters before publishing the processed cursor. A failed
@@ -154,6 +189,50 @@ impl State {
         }
         self.committed = next;
         self.initialized = true;
+        Ok(())
+    }
+}
+
+/// Owned token for the active fenced event. No content is stored in an attempt.
+pub(super) struct Admission {
+    room: RoomId,
+    event: Cursor,
+    disk: Option<Arc<Mutex<Disk>>>,
+    max_writes: u8,
+}
+
+impl Admission {
+    pub fn limit(&self) -> usize {
+        usize::from(self.max_writes)
+    }
+
+    pub async fn record(&self, index: usize) -> Result<()> {
+        if self.max_writes == 1 {
+            return Ok(());
+        }
+        let disk = self.disk.clone().ok_or("per-effect write store missing")?;
+        let (room, event) = (self.room, self.event);
+        tokio::task::spawn_blocking(move || {
+            let mut disk = disk.lock().map_err(|_| "private state lock failed")?;
+            let parent = disk.attempts.as_ref().ok_or("write fence unavailable")?;
+            if parent.load(room).map_err(|_| "write fence read failed")? != event {
+                return Err("active write fence changed");
+            }
+            let effect = disk
+                .effects
+                .get_mut(index)
+                .ok_or("write attempt outside its count limit")?;
+            let previous = effect
+                .load(room)
+                .map_err(|_| "effect write boundary read failed")?;
+            if previous.get() >= event.get() {
+                return Err("effect write was already fenced");
+            }
+            effect
+                .commit(room, previous, event)
+                .map_err(|_| "effect write boundary commit failed")
+        })
+        .await??;
         Ok(())
     }
 }

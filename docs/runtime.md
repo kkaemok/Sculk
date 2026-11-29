@@ -212,3 +212,28 @@ Lookups and structured mentions fail locally until a complete, unexpired
 snapshot is available. Room queries never enter a room or mark it read. The
 application keeps the same directory and activity state across script reload.
 [Authentication](authentication.md) · [Script availability](scripting.md).
+
+
+## Opt-in multi-effect delivery
+
+`[live] max_writes_per_event` defaults to 1. A continuous runtime with
+`enable_write = true` can set it to 2–4. Set `handler_ms` above
+`(max_writes_per_event - 1) × write_interval_seconds × 1000` with room for
+the peer and filesystem latency. Later effects wait the configured interval
+after the preceding acknowledgment and share the handler's deadline. No extra
+background queue or retries are created. The interactive command probe always
+allows exactly one attempted write.
+
+Before the first handler runs, the existing event fence is durable. For a
+multi-write event, each potential submission first persists its exact event
+cursor in a private `write-attempts/effect-N` checkpoint. A storage failure
+prevents submission. Completions record correlated outcomes in the active
+runner. If a later write is rejected or uncertain, the health record still
+shows earlier acknowledgments. After an interruption the regular history
+reconciliation starts at the event boundary and skips its scripts. Recovery
+does not replay either acknowledged or ambiguous effects.
+
+The checkpoint is a bounded record of the latest admitted event per ordinal.
+It contains no message body or receipt. Back up and restore the entire private
+checkpoint directory together, including `write-attempts` and all effect
+subdirectories. [Recovery](recovery.md) · [Ubuntu](ubuntu.md).
