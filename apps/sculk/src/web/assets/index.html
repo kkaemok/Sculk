@@ -44,7 +44,7 @@
         <h2 data-i="controlledTests">Bot</h2>
         <p id="activation-note" class="muted"></p>
         <form id="activate">
-          <label class="check"><input type="checkbox" name="writes" checked><span data-i="approveWrites">Allow bot replies in the selected room</span></label>
+          <label class="check"><input type="checkbox" name="writes" checked><span data-i="approveWrites">Allow bot replies in selected rooms</span></label>
           <div class="actions"><button class="primary" type="submit" data-i="startRuntime">Start bot</button><button type="button" id="stop-runtime" data-i="stopRuntime">Stop bot</button></div>
         </form>
         <p id="last-action" role="status"></p>
@@ -54,6 +54,7 @@
         <div class="actions"><button type="button" id="bot-scripts" data-i="manageScripts">Manage scripts</button><button type="button" id="bot-reload" data-i="reload">Reload active scripts</button></div>
         <h3 data-i="testMessage">Test message</h3>
         <form id="send-review">
+          <label><span data-i="testTarget">Target room</span><select name="room" required></select></label>
           <label><span data-i="messageText">Message</span><textarea name="text" rows="2" required maxlength="4096"></textarea></label>
           <button type="submit" data-i="review">Send test message</button>
         </form>
@@ -99,7 +100,7 @@
           <div class="fields">
             <label><span data-i="profile">Protocol profile</span><select name="protocol_profile"><option value="android-legacy">Android Legacy</option><option value="android-tablet">Android Tablet</option></select></label>
             <div><div class="caption" data-i="accountId">Verified account ID</div><div class="value" id="verified-account-id">—</div></div>
-            <label><span data-i="optionalRoom">Room ID (optional, choose after login)</span><input name="test_room_id" inputmode="numeric" pattern="[0-9]+" maxlength="19"></label>
+            <input name="test_room_id" type="hidden">
             <label><span data-i="appVersion">App version</span><input name="app_version" required maxlength="64"></label>
             <label><span data-i="osVersion">OS version</span><input name="os_version" required maxlength="64"></label>
             <label><span data-i="apiLevel">API level</span><input name="api_level" required maxlength="16"></label>
@@ -116,6 +117,10 @@
           <label class="check"><input name="trust_approved" type="checkbox" required><span data-i="approveTrust">I verified the key and authorize the selected connection policy.</span></label>
           <div class="actions"><button class="primary" type="submit" data-i="saveProfile">Save validated configuration</button><button type="button" id="preflight" data-i="preflight">Run network preflight</button></div>
         </form>
+        <form id="room-preferences">
+          <label><span data-i="roomIds">Operating room IDs (optional, one per line)</span><textarea id="room-ids" rows="4" placeholder="123456789012345"></textarea></label>
+          <div class="actions"><button type="submit" data-i="saveRooms">Save rooms</button></div>
+        </form>
         <div id="profile-result" class="muted"></div>
       </details>
       <section class="surface" id="registration" hidden>
@@ -128,12 +133,13 @@
     <section id="rooms" class="view" hidden>
       <h1 data-i="rooms">Rooms</h1>
       <div class="surface">
-        <h2 data-i="selectedRoom">Authorized room ID</h2><dl id="room-details" class="status-list"></dl>
-        <div class="actions"><button id="members" data-i="members">Read member snapshot</button><button id="list-rooms" data-i="listRooms">List account rooms</button></div>
-        <p class="muted" data-i="roomScope">Select the test room first, then choose up to 16 rooms and start the bot in Overview. Approved rooms can be enabled or disabled during the run.</p>
-        <p id="snapshot-status" class="muted"></p>
+        <div class="room-toolbar"><div><h2 data-i="listing">Rooms</h2><p id="room-selection-count" class="muted"></p></div><button id="list-rooms" data-i="listRooms">Refresh rooms</button></div>
+        <p class="muted" data-i="roomScope">Choose up to 16 rooms, then start the bot in Overview. Toggle approved rooms during operation.</p>
+        <label><span data-i="roomSearch">Search rooms</span><input id="room-search" type="search" autocomplete="off"></label>
+        <p id="listing-status" class="muted"></p>
+        <div id="room-list"></div>
+        <div class="actions" hidden><button id="members" data-i="members">Read member snapshot</button></div>
       </div>
-      <div class="surface"><h2 data-i="listing">Room listing</h2><p id="listing-status" class="muted"></p><p id="room-selection-count" class="muted"></p><div id="room-list"></div></div>
     </section>
     <section id="scripts" class="view" hidden>
       <h1 data-i="scripts">Scripts</h1>
