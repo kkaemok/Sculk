@@ -510,6 +510,7 @@ name = "sculk-bot"
 version = "0.1.0"
 dependencies = [
  "sculk-client",
+ "serde",
  "thiserror",
  "time",
  "tokio",
