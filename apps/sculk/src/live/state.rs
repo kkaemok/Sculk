@@ -9,7 +9,7 @@ use std::{
     fs::{DirBuilder, File},
     io::ErrorKind,
     os::unix::fs::DirBuilderExt,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
 
@@ -45,7 +45,62 @@ fn create_directory(path: &Path) -> Result<()> {
     }
 }
 
+// Keep a legacy room's checkpoint and write fences in place.
+fn legacy_room(path: &Path) -> Result<Option<RoomId>> {
+    match path.symlink_metadata() {
+        Ok(_) => {}
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    }
+    let bytes = sculk_client::auth::read_private_file(path, 128)?;
+    let mut lines = std::str::from_utf8(&bytes)?.lines();
+    if lines.next() != Some("SCULK-CHECKPOINT-2") {
+        return Err("unsupported legacy checkpoint format".into());
+    }
+    let id = lines.next().ok_or("missing legacy room")?.parse::<i64>()?;
+    Ok(Some(RoomId::new(id)?))
+}
+
 impl State {
+    pub fn scoped_directory(room: RoomId, path: &Path) -> Result<PathBuf> {
+        let path = std::path::absolute(path)?;
+        create_directory(&path)?;
+        if !path.symlink_metadata()?.is_dir() {
+            return Err("invalid checkpoint root".into());
+        }
+        let legacy = legacy_room(&path.join("checkpoint"))?;
+        let attempts_path = path.join("write-attempts");
+        let attempts = match attempts_path.symlink_metadata() {
+            Ok(metadata) if metadata.is_dir() => {
+                legacy_room(&attempts_path.join("checkpoint"))?
+            }
+            Ok(_) => return Err("invalid legacy write directory".into()),
+            Err(error) if error.kind() == ErrorKind::NotFound => None,
+            Err(error) => return Err(error.into()),
+        };
+        if legacy.is_some() && attempts.is_some() && legacy != attempts {
+            return Err("legacy checkpoint and write fence disagree".into());
+        }
+        let owner = legacy.or(attempts);
+        if owner.is_none() && attempts_path.symlink_metadata().is_ok() {
+            return Err("unbound legacy write directory".into());
+        }
+        if path.join("checkpoint.next").symlink_metadata().is_ok() {
+            return Err("unfinished legacy checkpoint".into());
+        }
+        // FileStore validates directory ownership, locks and checkpoint checksum.
+        let root = FileStore::open(&path, owner.unwrap_or(room))?;
+        if let Some(id) = attempts {
+            let attempt = FileStore::open(&attempts_path, id)?;
+            attempt.load(id)?;
+        }
+        drop(root);
+        if owner == Some(room) {
+            return Ok(path);
+        }
+        Ok(path.join(format!("room-{}", room.get())))
+    }
+
     pub fn open(
         room: RoomId,
         path: &Path,
