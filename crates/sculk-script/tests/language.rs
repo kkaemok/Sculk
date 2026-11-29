@@ -1103,3 +1103,70 @@ async fn previous_message_is_optional_and_excludes_current_event() {
     assert!(errors.is_empty());
     compile("command !답장하기 <text>:\n    trigger:\n        set {_target} to last message of event-room\n        if {_target} is available:\n            reply to {_target} with arg-1\n");
 }
+
+#[tokio::test]
+async fn previous_reply_stays_in_room_and_rejects_known_gaps() {
+    #[derive(Default)]
+    struct Quotes(Mutex<Vec<(i64, String)>>);
+    impl Outbound for Quotes {
+        fn send<'a>(
+            &'a self,
+            _: RoomId,
+            _: &'a str,
+            _: watch::Receiver<bool>,
+        ) -> BoxFuture<'a, Result<OutboundReceipt, OutboundError>> {
+            Box::pin(async { Err(OutboundError::NotSent) })
+        }
+
+        fn send_message<'a>(
+            &'a self,
+            room: RoomId,
+            message: &'a sculk_bot::OutgoingMessage,
+            _: watch::Receiver<bool>,
+        ) -> BoxFuture<'a, Result<OutboundReceipt, OutboundError>> {
+            Box::pin(async move {
+                assert_eq!(message.kind(), sculk_bot::MessageType::Reply);
+                self.0.lock().unwrap().push((room.get(), message.text().into()));
+                Ok(OutboundReceipt::MockAccepted)
+            })
+        }
+    }
+    let p = compile(
+        r#"
+command !답장하기 <text: remaining-text>:
+    trigger:
+        set {_target} to previous message of event-room
+        if {_target} is available:
+            reply to {_target} with arg-1
+"#,
+    );
+    let mock = Arc::new(Quotes::default());
+    let mut bot = Bot::new(Config::default()).unwrap();
+    bot.outbound(mock.clone());
+    let bot = p.install(bot).unwrap();
+    let (tx, source) = sculk_bot::channel(16).unwrap();
+    let incoming = |room: i64, id: i64, prev: i64, text: &str| {
+        let packet = sculk_protocol::Packet::from_document(
+            0,
+            sculk_protocol::Command::new("MSG").unwrap(),
+            &bson::doc! {"chatId":room,"chatLog":{"logId":id,"prevId":prev,"authorId":42_i64,"type":1,"sendAt":1700000000_i64,"message":text}},
+        )
+        .unwrap();
+        Event::Message(Message::from_packet(packet).unwrap())
+    };
+    for event in [
+        incoming(10, 1, 0, "room ten"),
+        incoming(20, 2, 0, "room twenty"),
+        incoming(10, 3, 1, "!답장하기 hello world"),
+        incoming(20, 4, 99, "!답장하기 wrong target"),
+        Event::Lagged(1),
+        incoming(10, 5, 3, "!답장하기 missing after lag"),
+    ] {
+        tx.send(event).await.unwrap();
+    }
+    drop(tx);
+    let (_tx, cancel) = watch::channel(false);
+    let report = bot.run(source, cancel).await;
+    assert_eq!(report.failures, 0);
+    assert_eq!(*mock.0.lock().unwrap(), [(10, "hello world".into())]);
+}

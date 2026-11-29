@@ -670,7 +670,7 @@ may incur charges. Review commands and use cooldowns.
 ## Previous message replies
 
 ```vb
-command !답장하기 <text>:
+command !답장하기 <text: remaining-text>:
     trigger:
         set {_target} to previous message of event-room
         if {_target} is available:
@@ -685,5 +685,4 @@ previously observed messages from the same room, and checks the server's
 previous ID when supplied. It does not fetch pre-start chat history.
 A reconnect, known gap, malformed message or room reactivation invalidates
 cached history. Messages exceeding 64 KiB are not cached. Quoted replies use
-the existing room-scoped structured send path and write policy. Use a quoted
-argument for multiword reply text.
+the existing room-scoped structured send path and write policy. The remaining-text argument preserves multiword replies.
