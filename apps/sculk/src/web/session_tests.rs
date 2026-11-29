@@ -198,7 +198,9 @@ fn multi_room_scope_requires_listed_ids_and_owner() {
     assert!(job.enqueue(7, request(vec![job.room, unknown])).is_err());
     assert!(job.enqueue(7, request(vec![job.room, job.room])).is_err());
     job.enqueue(7, request(vec![job.room, other])).unwrap();
-    assert!(matches!(queue.try_recv().unwrap(), Request::Activate { rooms, .. } if rooms == vec![job.room, other]));
+    assert!(
+        matches!(queue.try_recv().unwrap(), Request::Activate { rooms, .. } if rooms == vec![job.room, other])
+    );
     *job.room_control.lock().unwrap() = Some(multi::Rooms::new(vec![job.room, other]).unwrap());
     job.active.store(true, Ordering::Release);
     assert!(job.toggle_room(8, other, false).is_err());
@@ -207,6 +209,12 @@ fn multi_room_scope_requires_listed_ids_and_owner() {
     let view = job.private_status(7).unwrap();
     assert_eq!(view["runtime_rooms"][1]["enabled"], false);
     job.toggle_room(7, other, true).unwrap();
-    assert_eq!(job.private_status(7).unwrap()["runtime_rooms"][1]["enabled"], true);
-    assert!(!job.diagnostics(None).to_string().contains(&other.get().to_string()));
+    assert_eq!(
+        job.private_status(7).unwrap()["runtime_rooms"][1]["enabled"],
+        true
+    );
+    assert!(!job
+        .diagnostics(None)
+        .to_string()
+        .contains(&other.get().to_string()));
 }
