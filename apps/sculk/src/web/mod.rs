@@ -305,6 +305,7 @@ struct OpenScript {
 #[serde(deny_unknown_fields)]
 struct BotPolicy {
     writes: bool,
+    member_directory: Option<bool>,
     prefixes: Option<Vec<String>>,
     confirm: bool,
 }
@@ -592,7 +593,7 @@ async fn route(state: Arc<State>, request: Request) -> Api<Response> {
                 return Err(ApiError::conflict("profile-attestation-required"));
             }
             if input.writes
-                && (!state.config.live.enable_write
+                && (!state.runtime_config().is_ok_and(|config| config.live.enable_write)
                     || session::pending_test(&state.files).unwrap_or(true))
             {
                 return Err(ApiError::conflict("operator-write-policy-denied"));
@@ -714,6 +715,7 @@ fn status(state: &State, epoch: u64) -> Value {
         "uptime_seconds":state.started.elapsed().as_secs(),"rss_kib":rss,
         "profile_configured":state.files.private.exists(PROFILE).unwrap_or(false),
         "write_policy":state.runtime_config().is_ok_and(|config|config.live.enable_write),
+        "member_directory":state.runtime_config().is_ok_and(|config|config.live.member_directory),
         "unresolved_test_write":session::pending_test(&state.files).unwrap_or(true),
         "preflight":if preflight.running {Some("in-progress")} else {preflight.result},
         "operation":state.coordinator.get().map(|job|job.status(epoch)),
@@ -736,6 +738,9 @@ fn save_bot_policy(state: &State, policy: BotPolicy) -> Api {
         .parse::<toml_edit::DocumentMut>()
         .map_err(|_| ApiError::unavailable("invalid-host-configuration"))?;
     document["live"]["enable_write"] = toml_edit::value(policy.writes);
+    if let Some(enabled) = policy.member_directory {
+        document["live"]["member_directory"] = toml_edit::value(enabled);
+    }
     if let Some(prefixes) = policy.prefixes {
         if prefixes.len() > 16
             || prefixes.iter().any(|prefix| {
