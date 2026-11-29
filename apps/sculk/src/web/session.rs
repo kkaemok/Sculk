@@ -379,9 +379,15 @@ impl Job {
             Request::MemberList(room) => {
                 matches!(details.phase, "ready" | "awaiting-room-selection")
                     && (Some(*room) == self.room()
-                        || details.rooms.as_ref().and_then(|listing| listing["rooms"].as_array()).is_some_and(|rooms| {
-                            rooms.iter().any(|item| item["id"].as_str() == Some(room.get().to_string().as_str()))
-                        }))
+                        || details
+                            .rooms
+                            .as_ref()
+                            .and_then(|listing| listing["rooms"].as_array())
+                            .is_some_and(|rooms| {
+                                rooms.iter().any(|item| {
+                                    item["id"].as_str() == Some(room.get().to_string().as_str())
+                                })
+                            }))
             }
             _ => details.phase == "ready" && self.room().is_some(),
         };

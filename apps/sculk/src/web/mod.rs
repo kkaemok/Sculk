@@ -608,7 +608,10 @@ async fn route(state: Arc<State>, request: Request) -> Api<Response> {
             if !input.confirm {
                 return Err(ApiError::bad("confirmation-required"));
             }
-            job(&state)?.enqueue(user.epoch, Operation::MemberList(parse_room_id(&input.room)?))?;
+            job(&state)?.enqueue(
+                user.epoch,
+                Operation::MemberList(parse_room_id(&input.room)?),
+            )?;
             json!({"started":true})
         }
         "/api/rooms/preferences" => {
