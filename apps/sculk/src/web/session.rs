@@ -477,10 +477,18 @@ impl Job {
                 let request = tokio::select! { biased;
                     _ = crate::live::wait_cancel(&mut cancel) => return Ok(None),
                     change = session_state.changed() => {
-                        if change.is_err() || !matches!(*session_state.borrow(), SessionState::Authenticated) {
-                            return Err(RuntimeError::Intervention.into());
+                        if change.is_err() {
+                            return Ok(None);
                         }
-                        continue;
+                        match &*session_state.borrow() {
+                            SessionState::Authenticated => continue,
+                            SessionState::Closed => return Ok(None),
+                            SessionState::Failed(sculk_client::session::AuthError::Expired) => {
+                                return Err(RuntimeError::Intervention.into());
+                            }
+                            SessionState::Failed(error) => return Err(error.clone().into()),
+                            _ => return Err("selected-room session lost authentication".into()),
+                        }
                     },
                     request = requests.recv() => match request { Some(value) => value, None => return Ok(None) },
                 };
