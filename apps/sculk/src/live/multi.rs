@@ -12,7 +12,10 @@ pub(crate) struct Rooms {
 impl Rooms {
     pub(crate) fn new(approved: Vec<RoomId>) -> Result<Self> {
         if !(1..=16).contains(&approved.len())
-            || approved.iter().enumerate().any(|(i, id)| approved[..i].contains(id))
+            || approved
+                .iter()
+                .enumerate()
+                .any(|(i, id)| approved[..i].contains(id))
         {
             return Err("invalid room scope".into());
         }
@@ -39,16 +42,26 @@ impl Rooms {
     }
 
     pub(crate) fn status(&self) -> serde_json::Value {
-        let active = self.active.lock().unwrap_or_else(|error| error.into_inner());
-        serde_json::json!(self.approved.iter().map(|id| serde_json::json!({
-            "id": id.get().to_string(),
-            "enabled": self.desired.borrow().contains(id),
-            "active": active.contains(id),
-        })).collect::<Vec<_>>())
+        let active = self
+            .active
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        serde_json::json!(self
+            .approved
+            .iter()
+            .map(|id| serde_json::json!({
+                "id": id.get().to_string(),
+                "enabled": self.desired.borrow().contains(id),
+                "active": active.contains(id),
+            }))
+            .collect::<Vec<_>>())
     }
 
     fn set_active(&self, rooms: Vec<RoomId>) {
-        *self.active.lock().unwrap_or_else(|error| error.into_inner()) = rooms;
+        *self
+            .active
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = rooms;
     }
 }
 
@@ -61,21 +74,40 @@ pub(crate) fn prepare(
     let progress = Progress::default();
     let live = &host.config.live;
     let root = host.directory.join(
-        live.checkpoint_dir.as_ref().ok_or(SetupError::CheckpointConfiguration)?,
+        live.checkpoint_dir
+            .as_ref()
+            .ok_or(SetupError::CheckpointConfiguration)?,
     );
     // Resolve the legacy layout before opening any room lock.
-    let paths = rooms.iter().map(|room| State::scoped_directory(*room, &root))
-        .collect::<Result<Vec<_>>>().map_err(|_| SetupError::Checkpoint)?;
-    let storage = host.config.storage.enabled.then(|| host.directory.join(&host.config.storage.path));
+    let paths = rooms
+        .iter()
+        .map(|room| State::scoped_directory(*room, &root))
+        .collect::<Result<Vec<_>>>()
+        .map_err(|_| SetupError::Checkpoint)?;
+    let storage = host
+        .config
+        .storage
+        .enabled
+        .then(|| host.directory.join(&host.config.storage.path));
     let mut setups: Vec<RunSetup> = Vec::with_capacity(rooms.len());
     let mut compiled: Option<sculk_script::CompiledScripts> = None;
     for (&room, path) in rooms.iter().zip(paths) {
         let mut state = State::open(
-            room, &path, writes, if writes { live.max_writes_per_event } else { 1 },
-            if setups.is_empty() { storage.as_deref() } else { None },
-        ).map_err(|_| SetupError::Checkpoint)?;
+            room,
+            &path,
+            writes,
+            if writes { live.max_writes_per_event } else { 1 },
+            if setups.is_empty() {
+                storage.as_deref()
+            } else {
+                None
+            },
+        )
+        .map_err(|_| SetupError::Checkpoint)?;
         if let Some(first) = setups.first() {
-            state.share_storage(&first.state).map_err(|_| SetupError::Checkpoint)?;
+            state
+                .share_storage(&first.state)
+                .map_err(|_| SetupError::Checkpoint)?;
         }
         let setup = RunSetup::from_state(host, room, writes, state, &progress, |counters| {
             if let Some(program) = &compiled {
@@ -104,10 +136,20 @@ pub(crate) async fn run(
         generation: 0,
     };
     for setup in setups {
-        let room = Room::new(setup.room, 512, managed::Budget::default(), &setup.state.staged)?;
+        let room = Room::new(
+            setup.room,
+            512,
+            managed::Budget::default(),
+            &setup.state.staged,
+        )?;
         let mut runner = Runner::new(
-            setup.bot, room, setup.state, group.control.progress,
-            group.control.cancel.clone(), None, setup.interval,
+            setup.bot,
+            room,
+            setup.state,
+            group.control.progress,
+            group.control.cancel.clone(),
+            None,
+            setup.interval,
         );
         runner.activity = setup.activity;
         runner.directory = setup.directory;
@@ -130,21 +172,28 @@ pub(crate) async fn run(
                 maximum: Duration::from_secs(8),
             };
             let result = sculk_client::recovery::connect_with_retry(
-                policy, group.control.cancel.clone(), || async {
+                policy,
+                group.control.cancel.clone(),
+                || async {
                     match tokio::time::timeout(
                         Duration::from_secs(65),
                         authorized.connect(group.control.progress, group.control.cancel.clone()),
-                    ).await {
+                    )
+                    .await
+                    {
                         Ok(Ok(session)) => Ok(session),
                         Ok(Err(error)) => Err(managed::classify(error)),
                         Err(_) => Err(AttemptError::Permanent(connect::Error::Timeout)),
                     }
                 },
-            ).await;
+            )
+            .await;
             match result {
                 Ok(session) => session,
                 Err(AttemptError::Cancelled) => return Ok(()),
-                Err(AttemptError::Transient(error) | AttemptError::Permanent(error)) => return Err(error.into()),
+                Err(AttemptError::Transient(error) | AttemptError::Permanent(error)) => {
+                    return Err(error.into())
+                }
                 Err(_) => return Err(RuntimeError::RecoveryLimit.into()),
             }
         };
@@ -173,7 +222,9 @@ pub(crate) async fn run(
             Ok(()) if closed => return Ok(()),
             Ok(()) => return Err(RuntimeError::Shutdown.into()),
             Err(error) => {
-                let recover = error.downcast_ref::<managed::Error>().is_some_and(recoverable);
+                let recover = error
+                    .downcast_ref::<managed::Error>()
+                    .is_some_and(recoverable);
                 if !recover {
                     return Err(error);
                 }
@@ -230,7 +281,12 @@ impl Group<'_> {
         }
     }
 
-    async fn apply_rooms(&mut self, desired: &[RoomId], active: &mut Vec<RoomId>, session: &Arc<Session>) -> Result<()> {
+    async fn apply_rooms(
+        &mut self,
+        desired: &[RoomId],
+        active: &mut Vec<RoomId>,
+        session: &Arc<Session>,
+    ) -> Result<()> {
         active.retain(|id| desired.contains(id));
         self.rooms.set_active(active.clone());
         for runner in &mut self.runners {
@@ -278,18 +334,29 @@ impl Group<'_> {
         self.apply_rooms(&desired, &mut active, &session).await?;
         let interval = self.runners.first().and_then(|runner| runner.interval);
         let adapter = if let Some(interval) = interval {
-            let scope = self.rooms.approved.iter().map(|id| (*id, interval)).collect::<Vec<_>>();
-            Some(Arc::new(SessionOutbound::new_scoped(session.text_sender()?, &scope, interval)?))
+            let scope = self
+                .rooms
+                .approved
+                .iter()
+                .map(|id| (*id, interval))
+                .collect::<Vec<_>>();
+            Some(Arc::new(SessionOutbound::new_scoped(
+                session.text_sender()?,
+                &scope,
+                interval,
+            )?))
         } else {
             None
         };
         self.status("ready");
         for runner in &mut self.runners {
             if active.contains(&runner.room.room_id()) {
-                runner.notify(Event::Connection(Connection::State {
-                    generation: self.generation,
-                    state: SessionState::Authenticated,
-                })).await?;
+                runner
+                    .notify(Event::Connection(Connection::State {
+                        generation: self.generation,
+                        state: SessionState::Authenticated,
+                    }))
+                    .await?;
             }
         }
         let mut heartbeat = Instant::now() + HEARTBEAT;
@@ -324,20 +391,35 @@ impl Group<'_> {
             };
             match event {
                 Ok(Incoming::Message(message)) => {
-                    if !active.contains(&message.room) { continue; }
-                    let Some(runner) = self.runners.iter_mut().find(|runner| runner.room.room_id() == message.room) else { continue; };
+                    if !active.contains(&message.room) {
+                        continue;
+                    }
+                    let Some(runner) = self
+                        .runners
+                        .iter_mut()
+                        .find(|runner| runner.room.room_id() == message.room)
+                    else {
+                        continue;
+                    };
                     let mut observed = runner.room.tracker().observe(&message)?;
-                    if observed == Observation::New && (runner.room.tracker().gap() != Gap::None || message.previous_id() != Some(runner.room.cursor().get())) {
+                    if observed == Observation::New
+                        && (runner.room.tracker().gap() != Gap::None
+                            || message.previous_id() != Some(runner.room.cursor().get()))
+                    {
                         runner.room.tracker_mut().suspect_gap();
                         runner.synchronize().await?;
                         observed = runner.room.tracker().observe(&message)?;
-                        if observed == Observation::New && message.previous_id() != Some(runner.room.cursor().get()) {
+                        if observed == Observation::New
+                            && message.previous_id() != Some(runner.room.cursor().get())
+                        {
                             return Err(RuntimeError::Continuity.into());
                         }
                     }
                     if observed != Observation::New {
                         runner.health.suppressed = runner.health.suppressed.saturating_add(1);
-                    } else if runner.echoes.contains(&message.id) || message.id.get() <= runner.state.attempted.get() {
+                    } else if runner.echoes.contains(&message.id)
+                        || message.id.get() <= runner.state.attempted.get()
+                    {
                         runner.acknowledge(&message, false).await?;
                         runner.health.suppressed = runner.health.suppressed.saturating_add(1);
                     } else {
@@ -368,25 +450,37 @@ impl Group<'_> {
     }
 
     async fn reload(&mut self) {
-        let Some(reload) = &self.control.reload else { return; };
-        let Some(scripts) = reload.scripts.clone() else { return; };
+        let Some(reload) = &self.control.reload else {
+            return;
+        };
+        let Some(scripts) = reload.scripts.clone() else {
+            return;
+        };
         let config = reload.config.clone();
         let directory = reload.directory.clone();
         let counters = self.runners[0].state.counters.clone();
         let count = self.runners.len();
         let replacement = tokio::task::spawn_blocking(move || -> Result<_> {
-            let host = Host { config, directory: &directory };
+            let host = Host {
+                config,
+                directory: &directory,
+            };
             let (bot, program) = crate::web::installed_snapshot(&host, &scripts, counters)?;
             let mut bots = vec![bot];
             for _ in 1..count {
                 bots.push(host.install(&program)?);
             }
             Ok((bots, program.handlers().len(), program.commands().count()))
-        }).await;
+        })
+        .await;
         if let Ok(Ok((bots, handlers, commands))) = replacement {
             for (runner, mut bot) in self.runners.iter_mut().zip(bots) {
-                if let Some(activity) = &runner.activity { bot.activity(activity.clone()); }
-                if let Some(directory) = &runner.directory { bot.directory(directory.clone()); }
+                if let Some(activity) = &runner.activity {
+                    bot.activity(activity.clone());
+                }
+                if let Some(directory) = &runner.directory {
+                    bot.directory(directory.clone());
+                }
                 runner.bot = bot;
                 runner.health.handlers = handlers;
                 runner.health.commands = commands;
