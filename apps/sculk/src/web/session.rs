@@ -57,6 +57,9 @@ struct Details {
     phase: &'static str,
     action: &'static str,
     outcome: &'static str,
+    server_status: Option<i64>,
+    http_status: Option<u16>,
+    denied_port: Option<u16>,
     busy: bool,
     registration: Option<oneshot::Sender<bool>>,
     challenge: Option<Zeroizing<String>>,
@@ -73,6 +76,9 @@ impl Default for Details {
             phase: "awaiting-authorization",
             action: "none",
             outcome: "not-run",
+            server_status: None,
+            http_status: None,
+            denied_port: None,
             busy: false,
             registration: None,
             challenge: None,
@@ -377,6 +383,8 @@ impl Job {
         json!({
             "phase": details.phase, "stage": stage, "milestones": self.progress.milestones(),
             "action": details.action, "outcome": details.outcome, "busy": details.busy,
+            "server_status": details.server_status, "http_status": details.http_status,
+            "denied_port": details.denied_port,
             "owner": epoch == self.owner, "registration": epoch == self.owner && details.registration.is_some(),
             "challenge_available": epoch == self.owner && details.challenge.is_some(),
             "running": self.active.load(Ordering::Acquire) && !self.done.load(Ordering::Acquire),
@@ -396,6 +404,7 @@ impl Job {
     }
 
     pub fn diagnostics(&self, filter: Option<&str>) -> Value {
+        let details = self.details.lock().unwrap_or_else(|err| err.into_inner());
         let (stats, recent) = self.monitor.snapshot();
         let entries: Vec<_> = recent.into_iter().filter(|entry| filter.is_none_or(|filter| entry.command == filter))
             .map(|entry| json!({
@@ -411,6 +420,9 @@ impl Job {
             })).collect();
         json!({
             "stage": self.progress.stage.get(), "milestones": self.progress.milestones(),
+            "phase": details.phase, "outcome": details.outcome,
+            "server_status": details.server_status, "http_status": details.http_status,
+            "denied_port": details.denied_port,
             "requests": stats.requests, "acknowledgments": stats.acknowledgments, "rejections":stats.rejections,
             "events":stats.events, "generations":stats.generations, "pending_peak":stats.pending_peak,
             "queued_peak":stats.queued_peak, "dropped":stats.dropped,"overwritten":stats.overwritten,
@@ -451,6 +463,14 @@ impl Job {
             _ => "disconnected",
         };
         if let Err(error) = &result {
+            (details.server_status, details.http_status) = sculk_auth_client::status_codes(error);
+            if let Some(sculk_client::connect::Error::AssignedRoute(
+                _,
+                sculk_client::dial::AssignedRouteError::Port(port),
+            )) = error.downcast_ref::<sculk_client::connect::Error>()
+            {
+                details.denied_port = Some(*port);
+            }
             details.outcome = if let Some(runtime) = error.downcast_ref::<RuntimeError>() {
                 match runtime {
                     RuntimeError::UnknownDelivery => "delivery-unknown",
@@ -462,6 +482,14 @@ impl Job {
             } else {
                 sculk_auth_client::failure_category(error)
             };
+            eprintln!(
+                "protocol-failure stage={} outcome={} denied-port={:?} server-status={:?} http-status={:?}",
+                self.progress.stage.get().label(),
+                details.outcome,
+                details.denied_port,
+                details.server_status,
+                details.http_status
+            );
         }
     }
 

@@ -47,6 +47,9 @@ pub enum Error {
     /// retry classification. No endpoint, credentials or source error text.
     #[error("connection failed at {0:?}: {1:?}")]
     DialIo(Stage, std::io::ErrorKind),
+    /// A server-assigned route was refused by local destination policy.
+    #[error("assigned connection refused at {0:?}: {1}")]
+    AssignedRoute(Stage, crate::dial::AssignedRouteError),
     /// Request/frame failure.
     #[error("transport failed at {0:?}: {1}")]
     Transport(Stage, crate::Error),
@@ -546,7 +549,16 @@ impl Options {
         tokio::time::timeout(self.stage_timeout, async {
             let stream = dial(stage, endpoint.clone())
                 .await
-                .map_err(|error| Error::DialIo(stage, error.kind()))?;
+                .map_err(|error| {
+                    if let Some(reason) = error
+                        .get_ref()
+                        .and_then(|source| source.downcast_ref::<crate::dial::AssignedRouteError>())
+                    {
+                        Error::AssignedRoute(stage, *reason)
+                    } else {
+                        Error::DialIo(stage, error.kind())
+                    }
+                })?;
             let (protection, tls_name) = security;
             let client = match protection {
                 Protection::Tls => {

@@ -186,6 +186,12 @@ function draw() {
     row(q("stages"),text(en,korean),value === "passed" ? text("Passed","통과") : value === "not-run" ? text("Pending","대기") : value);
   }
   if (operation?.stage) row(q("stages"),text("Current stage","현재 단계"),operation.stage);
+  if (operation?.phase === "failed" || operation?.phase === "reauthorization-required") {
+    row(q("stages"),text("Failure reason","실패 원인"),operation.outcome);
+    if (operation.denied_port != null) row(q("stages"),text("Denied port","거부된 포트"),operation.denied_port);
+    if (operation.server_status != null) row(q("stages"),text("Server status","서버 상태 코드"),operation.server_status);
+    if (operation.http_status != null) row(q("stages"),text("HTTP status","HTTP 상태 코드"),operation.http_status);
+  }
   q("registration").hidden = !(operation?.registration || operation?.challenge_available);
   q("registration-actions").hidden = !operation?.registration;
   fill(q("challenge"),accountView?.challenge || "");

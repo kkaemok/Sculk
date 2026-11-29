@@ -213,3 +213,19 @@ fn discovery_is_read_only_until_an_explicit_listed_room_is_selected() {
     assert!(job.room().is_none());
     assert!(!job.can_attest(7, [0; 32]));
 }
+
+#[test]
+fn diagnostics_preserve_typed_route_failure_without_peer_data() {
+    let (job, _) = fixture();
+    job.finish(Err(sculk_client::connect::Error::AssignedRoute(
+        sculk_client::connect::Stage::Checkin,
+        sculk_client::dial::AssignedRouteError::Port(22),
+    )
+    .into()));
+    let report = job.diagnostics(None);
+    assert_eq!(report["phase"], "failed");
+    assert_eq!(report["outcome"], "assigned-port-denied");
+    assert_eq!(report["denied_port"], 22);
+    assert!(report["server_status"].is_null());
+    assert_eq!(job.status(7)["outcome"], report["outcome"]);
+}

@@ -1,7 +1,7 @@
 //! Explicit TCP routes for native LOCO byte streams. Each route enforces the same
 //! destination policy and never falls back to another route.
 use crate::connect::{Endpoint, Stage};
-use std::{io, net::Ipv4Addr, time::Duration};
+use std::{io, net::{Ipv4Addr, SocketAddr}, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
@@ -43,7 +43,7 @@ impl DirectTcp {
     /// Follow a destination returned by the authenticated preceding protocol
     /// stage in the tablet connector. Never use this for arbitrary user inputs.
     /// Booking must still use the explicit allowlist. Only public IPv4 addresses
-    /// and documented stage ports are permitted; the caller must verify the
+    /// and stage-authorized ports are permitted; the caller must verify the
     /// pinned GCM key for CHECKIN and the fixed TLS name for LOGINLIST.
     pub async fn dial_assigned_tablet(
         &self,
@@ -52,22 +52,18 @@ impl DirectTcp {
         mut cancel: watch::Receiver<bool>,
     ) -> io::Result<TcpStream> {
         if !assigned_tablet_port(stage, endpoint.port()) {
-            return Err(io::ErrorKind::PermissionDenied.into());
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                AssignedRouteError::Port(endpoint.port()),
+            ));
         }
         let operation = async {
             let addresses: Vec<_> = tokio::net::lookup_host((endpoint.host(), endpoint.port()))
                 .await?
-                .take(17)
+                .take(65)
                 .collect();
-            if addresses.is_empty()
-                || addresses.len() > 16
-                || addresses.iter().any(
-                    |address| !matches!(address.ip(), std::net::IpAddr::V4(ip) if public_ipv4(ip)),
-                )
-            {
-                return Err(io::ErrorKind::PermissionDenied.into());
-            }
-            // Use the resolved, checked addresses directly, without re-resolving.
+            let addresses = checked_public_addresses(addresses)?;
+            // Use only the resolved, checked addresses, without re-resolving.
             TcpStream::connect(addresses.as_slice()).await
         };
         tokio::select! { biased;
@@ -79,10 +75,61 @@ impl DirectTcp {
     }
 }
 
+/// Sanitized refusal of an authenticated server-assigned destination.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum AssignedRouteError {
+    /// The advertised port is outside this stage's policy.
+    #[error("assigned route port {0} is not allowed")]
+    Port(u16),
+    /// The bounded DNS answer limit was exceeded.
+    #[error("assigned route returned too many addresses")]
+    TooManyAddresses,
+    /// No eligible public IPv4 address was returned.
+    #[error("assigned route has no eligible public IPv4 address")]
+    NoPublicAddress,
+}
+
+impl AssignedRouteError {
+    /// Static category suitable for public diagnostic output.
+    pub fn category(self) -> &'static str {
+        match self {
+            Self::Port(_) => "assigned-port-denied",
+            Self::TooManyAddresses => "assigned-dns-limit",
+            Self::NoPublicAddress => "assigned-no-public-ipv4",
+        }
+    }
+}
+
+fn checked_public_addresses(mut addresses: Vec<SocketAddr>) -> io::Result<Vec<SocketAddr>> {
+    if addresses.len() > 64 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            AssignedRouteError::TooManyAddresses,
+        ));
+    }
+    // A mixed A/AAAA answer is normal. Never connect to an excluded address,
+    // but do not reject the eligible IPv4 addresses merely because AAAA or
+    // special-use addresses were also present.
+    addresses.retain(|address| {
+        matches!(address.ip(), std::net::IpAddr::V4(ip) if public_ipv4(ip))
+    });
+    if addresses.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            AssignedRouteError::NoPublicAddress,
+        ));
+    }
+    Ok(addresses)
+}
+
 fn assigned_tablet_port(stage: Stage, port: u16) -> bool {
     match stage {
         Stage::Booking => false,
-        Stage::Checkin => matches!(port, 443 | 995),
+        // GETCONF is received over verified Booking TLS. Its wifi.ports[0]
+        // selects the exact CHECKIN port; it is not an arbitrary UI input.
+        // Permit the documented privileged ports and advertised unprivileged
+        // ports rather than inventing a fixed list not present in the protocol.
+        Stage::Checkin => matches!(port, 443 | 995 | 1024..=65535),
         Stage::Login => port == 10009,
     }
 }
@@ -201,7 +248,10 @@ mod tests {
         assert!(assigned_tablet_port(Stage::Checkin, 443));
         assert!(assigned_tablet_port(Stage::Login, 10009));
         assert!(!assigned_tablet_port(Stage::Login, 995));
-        assert!(!assigned_tablet_port(Stage::Checkin, 10009));
+        assert!(assigned_tablet_port(Stage::Checkin, 5223));
+        assert!(assigned_tablet_port(Stage::Checkin, 5228));
+        assert!(!assigned_tablet_port(Stage::Checkin, 22));
+        assert!(!assigned_tablet_port(Stage::Checkin, 0));
         for address in [
             "0.0.0.0",
             "10.0.0.23",
@@ -218,6 +268,30 @@ mod tests {
             assert!(!public_ipv4(address.parse().unwrap()), "{address}");
         }
         assert!(public_ipv4("8.8.8.8".parse().unwrap()));
+    }
+
+    #[test]
+    fn mixed_dns_answers_only_keep_checked_public_ipv4() {
+        let input = [
+            "[2001:4860:4860::8888]:995",
+            "169.254.169.254:995",
+            "8.8.8.8:995",
+            "[::1]:995",
+            "10.0.0.23:995",
+        ]
+        .into_iter()
+        .map(|address| address.parse().unwrap())
+        .collect();
+        assert_eq!(
+            checked_public_addresses(input).unwrap(),
+            vec!["8.8.8.8:995".parse::<SocketAddr>().unwrap()]
+        );
+        let error = checked_public_addresses(vec!["127.0.0.1:995".parse().unwrap()])
+            .unwrap_err();
+        assert_eq!(
+            error.get_ref().unwrap().downcast_ref::<AssignedRouteError>(),
+            Some(&AssignedRouteError::NoPublicAddress)
+        );
     }
 
     #[tokio::test]

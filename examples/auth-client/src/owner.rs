@@ -722,7 +722,11 @@ impl Authorized {
             .connector
             .connect(token, &self.device, cancel.clone(), |stage, endpoint| {
                 progress.protocol_enter(stage);
-                println!("protocol/{}", progress.stage.get().label());
+                println!(
+                    "protocol/{} port={}",
+                    progress.stage.get().label(),
+                    endpoint.port()
+                );
                 self.route.dial_protocol(stage, endpoint, cancel.clone())
             })
             .await?;

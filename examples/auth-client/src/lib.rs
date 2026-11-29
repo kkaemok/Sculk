@@ -150,7 +150,8 @@ struct Report {
 }
 // Extract only documented status fields from known typed errors; never format
 // a source chain or serialize account IDs, raw HTTP/BSON or arbitrary errors.
-fn status_codes(error: &Failure) -> (Option<i64>, Option<u16>) {
+/// Extract only numeric, typed server and HTTP status codes for diagnostics.
+pub fn status_codes(error: &Failure) -> (Option<i64>, Option<u16>) {
     use sculk_client::{
         connect::Error as Connect,
         read_only::Error as Read,
@@ -245,6 +246,7 @@ pub fn failure_category(error: &Failure) -> &'static str {
     if let Some(error) = error.downcast_ref::<sculk_client::connect::Error>() {
         use sculk_client::connect::Error::*;
         return match error {
+            AssignedRoute(_, reason) => reason.category(),
             DialIo(_, io::ErrorKind::PermissionDenied) => "dial-permission-denied",
             DialIo(_, io::ErrorKind::ConnectionRefused) => "dial-connection-refused",
             DialIo(_, io::ErrorKind::ConnectionReset) => "dial-connection-reset",
