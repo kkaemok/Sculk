@@ -187,7 +187,8 @@ impl SessionOutbound {
         Self::new_scoped(sender, &[(room, interval)], interval)
     }
 
-    fn new_scoped(
+    /// The host must independently verify and authorize every supplied room.
+    pub fn new_scoped(
         sender: TextSender,
         rooms: &[(RoomId, Duration)],
         account_interval: Duration,

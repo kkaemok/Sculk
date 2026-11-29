@@ -1,7 +1,7 @@
 //! One owner job per process. The shared device lock also excludes the CLI.
 use super::{files::Files, security::Admin, ApiError, State};
 use crate::{
-    live::{Reload, RunControl, RunPolicy, RunSetup, RuntimeError, RuntimeStatus},
+    live::{multi, Reload, RunControl, RunPolicy, RunSetup, RuntimeError, RuntimeStatus, SetupError},
     Host, Result,
 };
 use sculk_auth_client::{Approved, Prepared, Progress, RegistrationUi, Stage};
@@ -45,6 +45,7 @@ pub enum Request {
     Activate {
         writes: bool,
         trigger: Option<Zeroizing<String>>,
+        rooms: Vec<RoomId>,
     },
 }
 
@@ -110,6 +111,7 @@ pub struct Job {
     progress: Progress,
     monitor: Monitor,
     runtime: Arc<Mutex<RuntimeStatus>>,
+    room_control: Mutex<Option<multi::Rooms>>,
 }
 
 pub struct Start {
@@ -181,6 +183,7 @@ impl Coordinator {
             progress,
             monitor,
             runtime: Arc::new(Mutex::new(RuntimeStatus::default())),
+            room_control: Mutex::new(None),
         });
         *slot = Some(job.clone());
         tokio::spawn(async move {
@@ -209,7 +212,7 @@ impl Drop for Completion {
 }
 
 impl Job {
-    fn room(&self) -> Option<RoomId> {
+    pub(super) fn room(&self) -> Option<RoomId> {
         self.room.get().copied()
     }
 
@@ -315,11 +318,53 @@ impl Job {
         if !allowed || details.busy {
             return Err(ApiError::conflict("selected-room-probe-is-not-idle"));
         }
+        if let Request::Activate { rooms, trigger, .. } = &request {
+            if rooms.is_empty()
+                || rooms.len() > 16
+                || rooms
+                    .iter()
+                    .enumerate()
+                    .any(|(index, id)| rooms[..index].contains(id))
+                || (trigger.is_some() && self.room().is_none_or(|room| rooms.as_slice() != [room]))
+                || rooms.iter().any(|id| {
+                    Some(*id) != self.room()
+                        && !details
+                            .rooms
+                            .as_ref()
+                            .and_then(|listing| listing["rooms"].as_array())
+                            .is_some_and(|listing| {
+                                listing.iter().any(|item| {
+                                    item["id"].as_str() == Some(id.get().to_string().as_str())
+                                })
+                            })
+                })
+            {
+                return Err(ApiError::bad("invalid-room-scope"));
+            }
+        }
         self.requests
             .try_send(request)
             .map_err(|_| ApiError::conflict("operation-unavailable"))?;
         details.busy = true;
         Ok(())
+    }
+
+    pub fn toggle_room(
+        &self,
+        epoch: u64,
+        room: RoomId,
+        enabled: bool,
+    ) -> std::result::Result<(), ApiError> {
+        self.check_owner(epoch)?;
+        if !self.running() {
+            return Err(ApiError::conflict("runtime-is-not-active"));
+        }
+        let control = self.room_control.lock().map_err(|_| ApiError::internal())?;
+        control
+            .as_ref()
+            .ok_or_else(|| ApiError::conflict("multi-room-runtime-not-active"))?
+            .toggle(room, enabled)
+            .map_err(|_| ApiError::bad("room-not-approved"))
     }
 
     pub fn review(
@@ -410,7 +455,8 @@ impl Job {
         Ok(json!({
             "challenge":details.challenge.as_deref().map(String::as_str),
             "selected":details.selected, "rooms": details.rooms, "snapshot": details.snapshot,
-            "room_id": self.room().map(|room| room.get().to_string())
+            "room_id": self.room().map(|room| room.get().to_string()),
+            "runtime_rooms": self.room_control.lock().map_err(|_| ApiError::internal())?.as_ref().map(multi::Rooms::status),
         }))
     }
 
@@ -488,8 +534,10 @@ impl Job {
                     RuntimeError::ValidationTimeout => "command-timeout",
                     RuntimeError::Rejected(_) => "write-rejected",
                     RuntimeError::Intervention => "reauthorization-required",
-                    _ => "runtime-failed",
+                    _ => runtime.diagnostic().0,
                 }
+            } else if let Some(setup) = error.downcast_ref::<SetupError>() {
+                setup.code()
             } else {
                 sculk_auth_client::failure_category(error)
             };
@@ -677,15 +725,15 @@ impl Job {
                             }
                             self.complete_action("send", result);
                         }
-                        Request::Activate {writes, trigger} => {
-                            return Ok(Some((writes, trigger)));
+                        Request::Activate {writes, trigger, rooms} => {
+                            return Ok(Some((writes, trigger, rooms)));
                         }
                     }
                 }
                 } => result,
                 _ = Self::probe_keepalive(&session) => unreachable!("heartbeat loop does not return"),
             };
-            let (writes, trigger) = match outcome {
+            let (writes, trigger, rooms) = match outcome {
                 Ok(Some(action)) => action,
                 other => {
                     let closed =
@@ -700,6 +748,7 @@ impl Job {
 
             let state_for_setup = state.clone();
             let single = trigger.is_some();
+            let control = if single { None } else { Some(multi::Rooms::new(rooms.clone())?) };
             let room = self.room().ok_or("selected room required")?;
             let setup = tokio::task::spawn_blocking(move || {
                 let config = state_for_setup.runtime_config()?;
@@ -711,7 +760,7 @@ impl Job {
                     directory: &state_for_setup.root,
                 };
                 let progress = Progress::default();
-                let setup = RunSetup::prepare(
+                let setups = if single { vec![RunSetup::prepare(
                     &host,
                     room,
                     RunPolicy {
@@ -723,11 +772,11 @@ impl Job {
                     |counters| {
                         super::installed_snapshot(&host, &state_for_setup.files.scripts, counters)
                     },
-                )?;
-                Ok((setup, config))
+                )?] } else { multi::prepare(&host, &rooms, writes, &state_for_setup.files.scripts)? };
+                Ok((setups, config))
             })
             .await;
-            let (setup, config) = match setup {
+            let (mut setups, config) = match setup {
                 Ok(Ok(setup)) => setup,
                 Ok(Err(error)) => {
                     let reason = super::runtime_failure(&error);
@@ -747,6 +796,7 @@ impl Job {
             }
             self.runtime_stop.send_replace(false);
             let run_cancel = self.runtime_stop.subscribe();
+            *self.room_control.lock().map_err(|_| "room control unavailable")? = control.clone();
             self.active.store(true, Ordering::Release);
             self.phase(if trigger.is_some() {
                 "controlled-command"
@@ -765,18 +815,21 @@ impl Job {
                 None
             };
             let result = {
-                let run = setup.run(
-                    &authorized,
-                    Some(session),
-                    RunControl {
+                let run = async {
+                    let run_control = RunControl {
                         progress: &self.progress,
                         cancel: run_cancel,
                         trigger: trigger.as_deref().map(String::as_str),
                         reload,
                         observe: Some(self.runtime.clone()),
                         best_effort_live: true,
-                    },
-                );
+                    };
+                    if let Some(control) = control {
+                        multi::run(setups, &authorized, session, run_control, control).await
+                    } else {
+                        setups.pop().ok_or("missing room setup")?.run(&authorized, Some(session), run_control).await
+                    }
+                };
                 tokio::pin!(run);
                 tokio::select! {
                     result = &mut run => result,
@@ -787,6 +840,7 @@ impl Job {
                 }
             };
             self.active.store(false, Ordering::Release);
+            *self.room_control.lock().map_err(|_| "room control unavailable")? = None;
             if *cancel.borrow() || !state.admin.active(self.owner) {
                 return result;
             }

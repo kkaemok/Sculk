@@ -1,3 +1,5 @@
+#[cfg(feature = "web")]
+pub(super) mod multi;
 mod outbound;
 mod state;
 #[cfg(test)]
@@ -249,15 +251,17 @@ impl RunSetup {
             allow_multiple,
         } = policy;
         let live = &host.config.live;
-        let mut state = if durable {
+        let state = if durable {
             let directory = host.directory.join(
                 live.checkpoint_dir
                     .as_ref()
-                    .ok_or("live.checkpoint_dir is required")?,
+                    .ok_or(SetupError::CheckpointConfiguration)?,
             );
             let storage = &host.config.storage;
             let storage_path = storage.enabled.then(|| host.directory.join(&storage.path));
             progress.stage.set(Stage::Checkpoint);
+            let directory =
+                State::scoped_directory(room, &directory).map_err(|_| SetupError::Checkpoint)?;
             State::open(
                 room,
                 &directory,
@@ -268,13 +272,33 @@ impl RunSetup {
                     1
                 },
                 storage_path.as_deref(),
-            )?
+            )
+            .map_err(|_| SetupError::Checkpoint)?
         } else {
             State::probe(room)
         };
+        Self::from_state(host, room, writes, state, progress, compile)
+    }
+
+    fn from_state(
+        host: &Host<'_>,
+        room: RoomId,
+        writes: bool,
+        mut state: State,
+        progress: &Progress,
+        compile: impl FnOnce(
+            Arc<sculk_script::GlobalCounters>,
+        ) -> Result<(Bot, sculk_script::CompiledScripts)>,
+    ) -> Result<Self> {
+        let live = &host.config.live;
         progress.stage.set(Stage::Configuration);
-        let (mut bot, program) = compile(state.counters.clone())?;
-        let activity = host.config.statistics.open(&[room])?;
+        let (mut bot, program) =
+            compile(state.counters.clone()).map_err(|_| SetupError::Scripts)?;
+        let activity = host
+            .config
+            .statistics
+            .open(&[room])
+            .map_err(|_| SetupError::Activity)?;
         if let Some(activity) = &activity {
             state.attach_activity(activity.clone())?;
             bot.activity(activity.clone());
@@ -358,6 +382,29 @@ impl RunSetup {
                 }
             })
             .await
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(super) enum SetupError {
+    #[error("checkpoint directory is not configured")]
+    CheckpointConfiguration,
+    #[error("checkpoint or durable state could not be opened")]
+    Checkpoint,
+    #[error("script compilation or registration failed")]
+    Scripts,
+    #[error("activity configuration failed")]
+    Activity,
+}
+
+impl SetupError {
+    pub(super) fn code(&self) -> &'static str {
+        match self {
+            Self::CheckpointConfiguration => "checkpoint-not-configured",
+            Self::Checkpoint => "checkpoint-state-unavailable",
+            Self::Scripts => "script-setup-failed",
+            Self::Activity => "activity-setup-failed",
+        }
     }
 }
 

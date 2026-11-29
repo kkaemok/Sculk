@@ -25,7 +25,10 @@ fn packet(id: u32, method: &str, body: bson::Document) -> Packet {
     Packet::from_document(id, WireCommand::new(method).unwrap(), &body).unwrap()
 }
 
-async fn connect_pair(cancel: watch::Receiver<bool>, lease: Duration) -> (Session, Peer) {
+pub(super) async fn connect_pair(
+    cancel: watch::Receiver<bool>,
+    lease: Duration,
+) -> (Session, Peer) {
     let (settings, acceptor) = tls_support::tls_pair();
     let (left, right) = tokio::io::duplex(8192);
     let (guest, server) = tokio::join!(
@@ -65,7 +68,7 @@ async fn connect_pair(cancel: watch::Receiver<bool>, lease: Duration) -> (Sessio
     (guest, peer)
 }
 
-async fn receive<T: AsyncRead + AsyncWrite + Unpin>(
+pub(super) async fn receive<T: AsyncRead + AsyncWrite + Unpin>(
     peer: &mut Framed<T, LocoCodec>,
     method: &str,
 ) -> Packet {
@@ -126,7 +129,7 @@ async fn history(peer: &mut Peer, from: i64, through: i64) {
     .unwrap();
 }
 
-async fn wait_boundary(path: &Path, id: i64) {
+pub(super) async fn wait_boundary(path: &Path, id: i64) {
     let path = path.join("checkpoint");
     tokio::time::timeout(Duration::from_secs(2), async {
         loop {
@@ -145,7 +148,7 @@ async fn wait_boundary(path: &Path, id: i64) {
     .unwrap();
 }
 
-fn program(milliseconds: u64) -> Bot {
+pub(super) fn program(milliseconds: u64) -> Bot {
     Compiler::new(Limits {
         handler_time: Duration::from_millis(milliseconds),
         ..Limits::default()
@@ -953,4 +956,45 @@ async fn live_activity_survives_sqlite_restart_without_counting_history() {
     assert_eq!(saved.messages_today, 1);
     assert_eq!(saved.commands, 1);
     assert_eq!(state.committed.get(), 11);
+}
+
+
+#[test]
+fn room_directories_keep_legacy_checkpoint_and_isolate_new_rooms() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("checkpoint");
+    let first = RoomId::new(ROOM).unwrap();
+    let second = RoomId::new(ROOM + 1).unwrap();
+    drop(State::open(first, &root, true, 1, None).unwrap());
+    {
+        let mut store = FileStore::open(&root, first).unwrap();
+        store
+            .commit(first, Cursor::default(), Cursor::new(7).unwrap())
+            .unwrap();
+    }
+    assert_eq!(State::scoped_directory(first, &root).unwrap(), root);
+    let second_path = State::scoped_directory(second, &root).unwrap();
+    assert_eq!(second_path, root.join(format!("room-{}", second.get())));
+    let state = State::open(second, &second_path, true, 1, None).unwrap();
+    assert_eq!(state.committed, Cursor::default());
+    drop(state);
+    assert_eq!(
+        State::open(first, &root, true, 1, None).unwrap().committed,
+        Cursor::new(7).unwrap()
+    );
+}
+
+#[test]
+fn new_room_directories_are_stable_and_independent() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("checkpoint");
+    let first = RoomId::new(ROOM).unwrap();
+    let second = RoomId::new(ROOM + 1).unwrap();
+    let a = State::scoped_directory(first, &root).unwrap();
+    let b = State::scoped_directory(second, &root).unwrap();
+    assert_ne!(a, b);
+    drop(State::open(first, &a, true, 1, None).unwrap());
+    drop(State::open(second, &b, true, 1, None).unwrap());
+    assert_eq!(State::scoped_directory(first, &root).unwrap(), a);
+    assert_eq!(State::scoped_directory(second, &root).unwrap(), b);
 }

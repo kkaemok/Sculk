@@ -4,8 +4,9 @@
 verifies up to 16 explicitly authorized rooms through read-only CHATINFO.
 `scoped_outbound` grants a subset individual room intervals and one shared
 account interval. The adapter preserves arrival order within each room and
-reports overflow explicitly. The executable's checkpointed recovery serves
-one room. The Rust adapter uses a shared arrival queue.
+reports overflow explicitly. Regular web operation uses a single account
+transport and independent durable room trackers; CLI and controlled command
+validation retain the single-room recovery path.
 
 `Blocklist` filters dispatch for matching room/member pairs and holds at most
 4,096 entries. Set `blocked_members = [42]` in the corresponding `[[rooms]]`

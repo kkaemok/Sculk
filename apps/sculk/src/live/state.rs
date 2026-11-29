@@ -9,7 +9,7 @@ use std::{
     fs::{DirBuilder, File},
     io::ErrorKind,
     os::unix::fs::DirBuilderExt,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
 
@@ -17,7 +17,7 @@ struct Disk {
     checkpoint: FileStore,
     attempts: Option<FileStore>,
     effects: Vec<FileStore>,
-    storage: Option<Storage>,
+    storage: Option<Arc<Mutex<Storage>>>,
 }
 
 /// A single runner stages commits through the Tracker's existing store interface.
@@ -46,7 +46,60 @@ fn create_directory(path: &Path) -> Result<()> {
     }
 }
 
+// Keep a legacy room's checkpoint and write fences in place.
+fn legacy_room(path: &Path) -> Result<Option<RoomId>> {
+    match path.symlink_metadata() {
+        Ok(_) => {}
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    }
+    let bytes = sculk_client::auth::read_private_file(path, 128)?;
+    let mut lines = std::str::from_utf8(&bytes)?.lines();
+    if lines.next() != Some("SCULK-CHECKPOINT-2") {
+        return Err("unsupported legacy checkpoint format".into());
+    }
+    let id = lines.next().ok_or("missing legacy room")?.parse::<i64>()?;
+    Ok(Some(RoomId::new(id)?))
+}
+
 impl State {
+    pub fn scoped_directory(room: RoomId, path: &Path) -> Result<PathBuf> {
+        let path = std::path::absolute(path)?;
+        create_directory(&path)?;
+        if !path.symlink_metadata()?.is_dir() {
+            return Err("invalid checkpoint root".into());
+        }
+        let legacy = legacy_room(&path.join("checkpoint"))?;
+        let attempts_path = path.join("write-attempts");
+        let attempts = match attempts_path.symlink_metadata() {
+            Ok(metadata) if metadata.is_dir() => legacy_room(&attempts_path.join("checkpoint"))?,
+            Ok(_) => return Err("invalid legacy write directory".into()),
+            Err(error) if error.kind() == ErrorKind::NotFound => None,
+            Err(error) => return Err(error.into()),
+        };
+        if legacy.is_some() && attempts.is_some() && legacy != attempts {
+            return Err("legacy checkpoint and write fence disagree".into());
+        }
+        let owner = legacy.or(attempts);
+        if owner.is_none() && attempts_path.symlink_metadata().is_ok() {
+            return Err("unbound legacy write directory".into());
+        }
+        if path.join("checkpoint.next").symlink_metadata().is_ok() {
+            return Err("unfinished legacy checkpoint".into());
+        }
+        // FileStore validates directory ownership, locks and checkpoint checksum.
+        let root = FileStore::open(&path, owner.unwrap_or(room))?;
+        if let Some(id) = attempts {
+            let attempt = FileStore::open(&attempts_path, id)?;
+            attempt.load(id)?;
+        }
+        drop(root);
+        if owner == Some(room) {
+            return Ok(path);
+        }
+        Ok(path.join(format!("room-{}", room.get())))
+    }
+
     pub fn open(
         room: RoomId,
         path: &Path,
@@ -98,7 +151,7 @@ impl State {
         let (storage, counters) = match storage_path {
             Some(path) => {
                 let (storage, counters) = Storage::open(path)?;
-                (Some(storage), Arc::new(counters))
+                (Some(Arc::new(Mutex::new(storage))), Arc::new(counters))
             }
             None => (None, Arc::default()),
         };
@@ -120,6 +173,27 @@ impl State {
         })
     }
 
+    #[cfg(feature = "web")]
+    pub fn share_storage(&mut self, owner: &Self) -> Result<()> {
+        let storage = owner
+            .disk
+            .as_ref()
+            .ok_or("missing shared durable state")?
+            .lock()
+            .map_err(|_| "private state lock failed")?
+            .storage
+            .clone();
+        let mut disk = self
+            .disk
+            .as_ref()
+            .ok_or("missing room durable state")?
+            .lock()
+            .map_err(|_| "private state lock failed")?;
+        disk.storage = storage;
+        self.counters = owner.counters.clone();
+        Ok(())
+    }
+
     pub fn probe(room: RoomId) -> Self {
         Self {
             room,
@@ -138,7 +212,10 @@ impl State {
         if let Some(disk) = &self.disk {
             let disk = disk.lock().map_err(|_| "private state lock failed")?;
             if let Some(storage) = &disk.storage {
-                storage.load_activity(self.room, &activity)?;
+                storage
+                    .lock()
+                    .map_err(|_| "shared storage lock failed")?
+                    .load_activity(self.room, &activity)?;
             }
         }
         self.activity = Some(activity);
@@ -187,7 +264,8 @@ impl State {
             tokio::task::spawn_blocking(move || {
                 let mut disk = disk.lock().map_err(|_| "private state lock failed")?;
                 if save_counters {
-                    if let Some(storage) = &mut disk.storage {
+                    if let Some(storage) = &disk.storage {
+                        let mut storage = storage.lock().map_err(|_| "shared storage lock failed")?;
                         storage
                             .save(&counters)
                             .map_err(|_| "live counter commit failed")?;
@@ -222,6 +300,10 @@ pub(super) struct Admission {
 }
 
 impl Admission {
+    pub fn room(&self) -> RoomId {
+        self.room
+    }
+
     pub fn limit(&self) -> usize {
         usize::from(self.max_writes)
     }
