@@ -27,6 +27,7 @@ fn fixture() -> (Arc<Job>, mpsc::Receiver<Request>) {
             progress: Progress::default(),
             monitor: Monitor::new(8).unwrap(),
             runtime: Arc::new(Mutex::new(RuntimeStatus::default())),
+            room_control: Mutex::new(None),
         }),
         receiver,
     )
@@ -177,4 +178,35 @@ async fn browser_review_binds_text_and_room_and_uncertain_tls_write_cannot_resen
                 && !report.contains("synthetic-only")
         );
     }
+}
+
+#[test]
+fn multi_room_scope_requires_listed_ids_and_owner() {
+    let (job, mut queue) = fixture();
+    job.phase("ready");
+    let other = RoomId::new(9_007_199_254_740_994).unwrap();
+    let unknown = RoomId::new(9_007_199_254_740_995).unwrap();
+    job.details.lock().unwrap().rooms = Some(json!({
+        "rooms": [{"id": other.get().to_string()}],
+    }));
+    let request = |rooms| Request::Activate {
+        writes: true,
+        trigger: None,
+        rooms,
+    };
+    assert!(job.enqueue(8, request(vec![job.room, other])).is_err());
+    assert!(job.enqueue(7, request(vec![job.room, unknown])).is_err());
+    assert!(job.enqueue(7, request(vec![job.room, job.room])).is_err());
+    job.enqueue(7, request(vec![job.room, other])).unwrap();
+    assert!(matches!(queue.try_recv().unwrap(), Request::Activate { rooms, .. } if rooms == vec![job.room, other]));
+    *job.room_control.lock().unwrap() = Some(multi::Rooms::new(vec![job.room, other]).unwrap());
+    job.active.store(true, Ordering::Release);
+    assert!(job.toggle_room(8, other, false).is_err());
+    assert!(job.toggle_room(7, unknown, true).is_err());
+    job.toggle_room(7, other, false).unwrap();
+    let view = job.private_status(7).unwrap();
+    assert_eq!(view["runtime_rooms"][1]["enabled"], false);
+    job.toggle_room(7, other, true).unwrap();
+    assert_eq!(job.private_status(7).unwrap()["runtime_rooms"][1]["enabled"], true);
+    assert!(!job.diagnostics(None).to_string().contains(&other.get().to_string()));
 }
