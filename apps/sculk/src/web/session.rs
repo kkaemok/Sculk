@@ -1,7 +1,7 @@
 //! One owner job per process. The shared device lock also excludes the CLI.
 use super::{files::Files, security::Admin, ApiError, State};
 use crate::{
-    live::{Reload, RunControl, RunPolicy, RunSetup, RuntimeError, RuntimeStatus},
+    live::{Reload, RunControl, RunPolicy, RunSetup, RuntimeError, RuntimeStatus, SetupError},
     Host, Result,
 };
 use sculk_auth_client::{Approved, Prepared, Progress, RegistrationUi, Stage};
@@ -371,6 +371,7 @@ impl Job {
             })).collect();
         json!({
             "stage": self.progress.stage.get(), "milestones": self.progress.milestones(),
+            "phase": self.status(self.owner)["phase"], "outcome": self.status(self.owner)["outcome"],
             "requests": stats.requests, "acknowledgments": stats.acknowledgments, "rejections":stats.rejections,
             "events":stats.events, "generations":stats.generations, "pending_peak":stats.pending_peak,
             "queued_peak":stats.queued_peak, "dropped":stats.dropped,"overwritten":stats.overwritten,
@@ -417,10 +418,18 @@ impl Job {
                     RuntimeError::ValidationTimeout => "command-timeout",
                     RuntimeError::Rejected(_) => "write-rejected",
                     RuntimeError::Intervention => "reauthorization-required",
-                    _ => "runtime-failed",
+                    _ => runtime.diagnostic().0,
                 }
+            } else if let Some(setup) = error.downcast_ref::<SetupError>() {
+                setup.code()
             } else {
-                sculk_auth_client::failure_category(error)
+                match error.to_string().as_str() {
+                    "invalid-host-configuration" => "invalid-host-configuration",
+                    "owner-profile-attestation-required" => "profile-attestation-required",
+                    "operator-write-policy-denied" => "operator-write-policy-denied",
+                    "runtime setup worker failed" => "runtime-setup-worker-failed",
+                    _ => sculk_auth_client::failure_category(error),
+                }
             };
         }
     }
@@ -569,7 +578,9 @@ impl Job {
         let vetted = self.attested.load(Ordering::Acquire);
         let room = self.room;
         let setup = tokio::task::spawn_blocking(move || {
-            let config = state_for_setup.runtime_config()?;
+            let config = state_for_setup
+                .runtime_config()
+                .map_err(|_| "invalid-host-configuration")?;
             if !vetted && !single {
                 return Err("owner-profile-attestation-required".into());
             }
