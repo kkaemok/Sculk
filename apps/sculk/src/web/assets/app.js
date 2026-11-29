@@ -23,6 +23,7 @@ const ko = {
   approveTrust:"이 공개키를 독립적으로 검증했고 모든 엔드포인트를 승인했습니다.",
   saveProfile:"검증 후 설정 저장", preflight:"네트워크 사전 확인", protocolCommand:"프로토콜 명령", refresh:"새로고침",
   runtimePolicy:"런타임 정책",allowPolicyWrites:"실행 때 별도로 승인한 스크립트 전송을 허용합니다.",
+  memberDirectory:"멘션 및 멤버 검색에 필요한 채팅방 멤버 정보 조회를 활성화합니다.",
   prefixPolicy:"선택한 방의 접두사 (줄마다 하나, 비워 두면 기존 설정 유지)",savePolicy:"런타임 정책 저장",
   export:"정제 JSON 내보내기", time:"시각", result:"결과", generation:"연결 세대",
 };
@@ -140,6 +141,7 @@ async function selectView(selected) {
   if (selected === "configuration") {
     await loadProfile();
     q("policy").elements.writes.checked = Boolean(status?.write_policy);
+    q("policy").elements.member_directory.checked = Boolean(status?.member_directory);
   }
   if (selected === "rooms" || selected === "authentication") await poll();
 }
@@ -443,7 +445,7 @@ on("policy",async () => {
   const e=q("policy").elements;
   const prefixes=e.prefixes.value.split("\n").filter(prefix=>prefix.length>0);
   if (!ask("Apply this policy to the configured runtime? Each live run still needs explicit consent.","선택한 런타임에 이 정책을 적용할까요? 실행마다 별도 승인이 필요합니다.")) return;
-  await api("/api/runtime/policy",{writes:e.writes.checked,prefixes:prefixes.length?prefixes:null,confirm:true});
+  await api("/api/runtime/policy",{writes:e.writes.checked,member_directory:e.member_directory.checked,prefixes:prefixes.length?prefixes:null,confirm:true});
   notify(text("Runtime policy saved.","런타임 정책을 저장했습니다.")); await poll();
 },"submit");
 on("open-script",async () => openScript(q("script-list").value));
