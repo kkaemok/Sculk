@@ -173,6 +173,7 @@ fn execute(
                         trigger,
                         reload,
                         observe: None,
+                        start_at_current: false,
                     },
                 )
                 .await
@@ -209,6 +210,7 @@ pub(super) struct RunControl<'a> {
     pub trigger: Option<&'a str>,
     pub reload: Option<Reload>,
     pub observe: Option<Arc<std::sync::Mutex<RuntimeStatus>>>,
+    pub start_at_current: bool,
 }
 
 impl RunSetup {
@@ -316,6 +318,7 @@ impl RunSetup {
             trigger,
             reload,
             observe,
+            start_at_current,
         } = control;
         let manager = Room::new(
             self.room,
@@ -336,6 +339,7 @@ impl RunSetup {
         runner.activity = self.activity;
         runner.directory = self.directory;
         runner.observe = observe;
+        runner.start_at_current = start_at_current;
         runner.health.handlers = self.handlers;
         runner.health.commands = self.commands;
         runner.health.scripts = self.scripts;
@@ -455,6 +459,7 @@ struct Runner<'a> {
     directory: Option<Arc<sculk_bot::Directory>>,
     directory_refresh: Option<Instant>,
     observe: Option<Arc<std::sync::Mutex<RuntimeStatus>>>,
+    start_at_current: bool,
 }
 
 pub(super) struct Reload {
@@ -511,6 +516,7 @@ impl<'a> Runner<'a> {
             directory: None,
             directory_refresh: None,
             observe: None,
+            start_at_current: false,
         }
     }
 
@@ -714,7 +720,13 @@ impl<'a> Runner<'a> {
         if value < self.state.attempted.get() {
             return Err(RuntimeError::UnreconciledWrite.into());
         }
-        if value == current || !self.state.initialized {
+        if self.start_at_current && self.state.attempted.get() <= self.state.committed.get() {
+            self.room
+                .tracker_mut()
+                .start_live_at(through, &mut self.state.staged)?;
+            self.persist(false).await?;
+            self.health("live-start-boundary");
+        } else if value == current || !self.state.initialized {
             self.room.tracker_mut().align_watermark(
                 through,
                 !self.state.initialized,
@@ -751,6 +763,7 @@ impl<'a> Runner<'a> {
                 self.persist(false).await?;
             }
         }
+        self.start_at_current = false;
         self.progress.completed(Stage::Synchronization);
         self.notify(Event::Synchronization(Synchronization {
             room: self.room.room_id(),

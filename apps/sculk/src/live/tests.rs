@@ -832,3 +832,57 @@ async fn live_directory_requires_a_complete_read_only_snapshot_before_structured
     result.unwrap();
     assert!(progress.milestones().write_acknowledged);
 }
+
+#[tokio::test]
+async fn explicit_web_start_skips_old_history_and_dispatches_new_command() {
+    let (stop, cancel) = watch::channel(false);
+    let (session, mut peer) = connect_pair(cancel.clone(), Duration::from_secs(15)).await;
+    let id = RoomId::new(ROOM).unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("state");
+    let mut state = State::open(id, &path, true, 1, None).unwrap();
+    state
+        .staged
+        .commit(id, Cursor::default(), Cursor::new(10).unwrap())
+        .unwrap();
+    state.flush(false).await.unwrap();
+    let room = Room::new(id, 32, managed::Budget::default(), &state.staged).unwrap();
+    let progress = Progress::default();
+    let mut runner = Runner::new(
+        program(1000),
+        room,
+        state,
+        &progress,
+        cancel,
+        None,
+        Some(Duration::from_secs(1)),
+    );
+    runner.start_at_current = true;
+    let mut session = Some(session);
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(4), async {
+        tokio::join!(
+            runner.run(|| std::future::ready(Ok(session.take().expect("single session")))),
+            async {
+                watermark(&mut peer, 20).await;
+                wait_boundary(&path, 20).await;
+                push(&mut peer, 21, 20).await;
+                let write = receive(&mut peer, "WRITE").await;
+                assert_eq!(write.document().unwrap().get_str("msg").unwrap(), "Pong!");
+                peer.send(packet(
+                    write.id,
+                    "WRITE",
+                    doc! {"chatId":ROOM,"logId":22_i64,"sendAt":1_i64},
+                ))
+                .await
+                .unwrap();
+                wait_boundary(&path, 21).await;
+                stop.send_replace(true);
+                assert!(peer.next().await.is_none());
+            }
+        )
+    })
+    .await
+    .unwrap();
+    result.unwrap();
+    assert!(progress.milestones().write_acknowledged);
+}

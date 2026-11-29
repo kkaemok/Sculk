@@ -303,3 +303,23 @@ fn server_completion_without_requested_anchor_does_not_clear_a_suspected_gap() {
     tracker.acknowledge_history(&p, 0, &mut store).unwrap();
     assert_eq!(tracker.finish_page().unwrap(), Gap::Suspected);
 }
+
+#[test]
+fn explicit_live_start_advances_existing_boundary_without_replaying_history() {
+    let mut store = MemoryStore::new(room(), cursor(ID));
+    let mut tracker = Tracker::new(room(), 4, &store).unwrap();
+    tracker
+        .start_live_at(Some(MessageId::new(ID + 10).unwrap()), &mut store)
+        .unwrap();
+    assert_eq!(store.load(room()).unwrap(), cursor(ID + 10));
+    assert_eq!(tracker.gap(), Gap::None);
+    assert!(tracker
+        .start_live_at(Some(MessageId::new(ID).unwrap()), &mut store)
+        .is_err());
+    let message = live(ID + 11, ID + 10);
+    tracker.acknowledge_live(&message, &mut store).unwrap();
+    assert!(tracker
+        .start_live_at(Some(MessageId::new(ID + 20).unwrap()), &mut store)
+        .is_err());
+    assert_eq!(store.load(room()).unwrap(), cursor(ID + 11));
+}

@@ -774,6 +774,7 @@ impl Job {
                         trigger: trigger.as_deref().map(String::as_str),
                         reload,
                         observe: Some(self.runtime.clone()),
+                        start_at_current: true,
                     },
                 );
                 tokio::pin!(run);

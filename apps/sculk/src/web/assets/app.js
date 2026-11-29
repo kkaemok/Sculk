@@ -480,7 +480,7 @@ on("submit-write",async () => {
 });
 on("activate",async () => {
   const writes = q("activate").elements.writes.checked;
-  if (!ask("Start the bot in the selected room" + (writes ? " and allow replies?" : " in read-only mode?"),writes ? "선택한 채팅방에서 봇을 실행하고 메시지 전송을 허용할까요?" : "읽기 전용으로 봇을 실행할까요?")) return;
+  if (!ask("Start the bot in the selected room" + (writes ? " and allow replies?" : " in read-only mode?"),writes ? "지금부터 새 메시지를 처리하고 답장을 허용할까요?" : "지금부터 새 메시지를 읽기 전용으로 처리할까요?")) return;
   const validation = await api("/api/scripts/validate",{confirm:true});
   if (!validation.ok) {
     await selectView("scripts");

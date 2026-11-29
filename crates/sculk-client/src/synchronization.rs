@@ -230,7 +230,20 @@ impl Session {
     ) -> Result<Page, Error> {
         tokio::select! {biased;
             _=crate::recovery::cancelled(&mut cancel)=>Err(Error::Cancelled),
-            packet=self.request(request.packet()?)=>Page::parse(request,packet?),
+            packet=self.request(request.packet()?)=>{
+                let packet = packet?;
+                let result = Page::parse(request, packet.clone());
+                if result.is_err() {
+                    // Report only known field types, never payload values or IDs.
+                    if let Ok(doc) = messaging::body(&packet) {
+                        for key in ["status", "isOK", "minLogId", "lastTokenId", "jsi", "li", "chatLogs"] {
+                            let shape = messaging::value(doc, key).ok().flatten().map(|v| v.element_type());
+                            eprintln!("sync-response field={key} type={shape:?}");
+                        }
+                    }
+                }
+                result
+            },
         }
     }
     /// Read CHATINFO.lastLogId without entering a room or changing read marks.
@@ -412,6 +425,32 @@ impl Tracker {
             if !start_at_current || self.cursor != Cursor::default() || !self.seen.is_empty() {
                 return Err(Error::Boundary);
             }
+            store
+                .commit(self.room, self.cursor, next)
+                .map_err(|_| Error::Storage)?;
+            self.cursor = next;
+        }
+        self.gap = Gap::None;
+        Ok(())
+    }
+
+    /// Explicit fresh-run policy: ignore messages before the new start boundary.
+    /// Unlike recovery, this may advance an existing checkpoint, but only on
+    /// an untouched tracker. The caller must independently rule out pending writes.
+    pub fn start_live_at(
+        &mut self,
+        watermark: Option<MessageId>,
+        store: &mut impl CheckpointStore,
+    ) -> Result<(), Error> {
+        let next = Cursor(watermark.map_or(0, MessageId::get));
+        if self.active.is_some()
+            || !self.seen.is_empty()
+            || self.gap == Gap::UnavailableHistory
+            || next.get() < self.cursor.get()
+        {
+            return Err(Error::Boundary);
+        }
+        if next != self.cursor {
             store
                 .commit(self.room, self.cursor, next)
                 .map_err(|_| Error::Storage)?;
