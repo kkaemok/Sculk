@@ -672,7 +672,9 @@ async fn route(state: Arc<State>, request: Request) -> Api<Response> {
                     })
                     .collect::<Api<Vec<_>>>()?,
                 Some(_) => return Err(ApiError::bad("invalid-room-scope")),
-                None => vec![job.room().ok_or_else(|| ApiError::conflict("configure-a-selected-room-first"))?],
+                None => vec![job
+                    .room()
+                    .ok_or_else(|| ApiError::conflict("configure-a-selected-room-first"))?],
             };
             job.enqueue(
                 user.epoch,
