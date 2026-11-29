@@ -624,11 +624,15 @@ impl Job {
                         let received = sculk_auth_client::validation::receive_one(
                             &session, self.room().ok_or("selected room required")?, Duration::from_secs(35), cancel.clone(), &self.progress,
                         ).await;
-                        self.complete_action("receive", match received {
+                        let outcome = match received {
                             Ok(()) => "passed",
-                            Err(sculk_auth_client::validation::Error::Timeout) => "timed-out",
-                            Err(_) => "receive-failed",
-                        });
+                            Err(error) => {
+                                let error: sculk_auth_client::Failure = Box::new(error);
+                                sculk_auth_client::failure_category(&error)
+                            }
+                        };
+                        println!("controlled-receive outcome={outcome}");
+                        self.complete_action("receive", outcome);
                     }
                     Request::Send(text) => {
                         let result = self.send_once(&state.files, &session, &text, cancel.clone()).await;
