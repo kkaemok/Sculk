@@ -669,7 +669,11 @@ async fn route(state: Arc<State>, request: Request) -> Api<Response> {
             if !state.admin.active(user.epoch) {
                 return Err(ApiError::denied());
             }
-            if state.coordinator.get().is_some_and(|job| job.running() || job.status(user.epoch)["busy"] == true) {
+            if state
+                .coordinator
+                .get()
+                .is_some_and(|job| job.running() || job.status(user.epoch)["busy"] == true)
+            {
                 return Err(ApiError::conflict("stop-runtime-before-editing-policy"));
             }
             let state = state.clone();
@@ -907,8 +911,13 @@ struct KickPermission {
 }
 
 fn kick_permissions(state: &State) -> Api {
-    let config = state.runtime_config().map_err(|_| ApiError::unavailable("invalid-host-configuration"))?;
-    let permission = config.permissions.iter().find(|p| p.name == "moderation.kick");
+    let config = state
+        .runtime_config()
+        .map_err(|_| ApiError::unavailable("invalid-host-configuration"))?;
+    let permission = config
+        .permissions
+        .iter()
+        .find(|p| p.name == "moderation.kick");
     Ok(json!({
         "default": permission.is_some_and(|p| p.default),
         "rules": permission.map(|p| p.rules.iter().map(|r| json!({
@@ -917,12 +926,26 @@ fn kick_permissions(state: &State) -> Api {
     }))
 }
 
-fn edit_kick_permission(document: &mut toml_edit::DocumentMut, room: i64, sender: i64, grant: bool) -> Api<()> {
+fn edit_kick_permission(
+    document: &mut toml_edit::DocumentMut,
+    room: i64,
+    sender: i64,
+    grant: bool,
+) -> Api<()> {
     if document.get("permissions").is_none() {
         document["permissions"] = toml_edit::Item::ArrayOfTables(toml_edit::ArrayOfTables::new());
     }
-    let permissions = document["permissions"].as_array_of_tables_mut().ok_or_else(|| ApiError::bad("invalid-host-configuration"))?;
-    let indices = permissions.iter().enumerate().filter_map(|(i, p)| (p.get("name").and_then(toml_edit::Item::as_str) == Some("moderation.kick")).then_some(i)).collect::<Vec<_>>();
+    let permissions = document["permissions"]
+        .as_array_of_tables_mut()
+        .ok_or_else(|| ApiError::bad("invalid-host-configuration"))?;
+    let indices = permissions
+        .iter()
+        .enumerate()
+        .filter_map(|(i, p)| {
+            (p.get("name").and_then(toml_edit::Item::as_str) == Some("moderation.kick"))
+                .then_some(i)
+        })
+        .collect::<Vec<_>>();
     if indices.len() > 1 {
         return Err(ApiError::bad("invalid-host-configuration"));
     }
@@ -940,8 +963,18 @@ fn edit_kick_permission(document: &mut toml_edit::DocumentMut, room: i64, sender
     if permission.get("rules").is_none() {
         permission["rules"] = toml_edit::Item::ArrayOfTables(toml_edit::ArrayOfTables::new());
     }
-    let rules = permission["rules"].as_array_of_tables_mut().ok_or_else(|| ApiError::bad("invalid-host-configuration"))?;
-    let matches = rules.iter().enumerate().filter_map(|(i, r)| (r.get("room").and_then(toml_edit::Item::as_integer) == Some(room) && r.get("sender").and_then(toml_edit::Item::as_integer) == Some(sender)).then_some(i)).collect::<Vec<_>>();
+    let rules = permission["rules"]
+        .as_array_of_tables_mut()
+        .ok_or_else(|| ApiError::bad("invalid-host-configuration"))?;
+    let matches = rules
+        .iter()
+        .enumerate()
+        .filter_map(|(i, r)| {
+            (r.get("room").and_then(toml_edit::Item::as_integer) == Some(room)
+                && r.get("sender").and_then(toml_edit::Item::as_integer) == Some(sender))
+            .then_some(i)
+        })
+        .collect::<Vec<_>>();
     if matches.len() > 1 {
         return Err(ApiError::bad("invalid-host-configuration"));
     }
@@ -962,9 +995,21 @@ fn save_kick_permission(state: &State, input: KickPermission) -> Api {
         return Err(ApiError::bad("confirmation-required"));
     }
     let room = parse_room_id(&input.room)?;
-    let sender = input.sender.parse::<i64>().ok().and_then(|id| sculk_bot::SenderId::new(id).ok()).ok_or_else(|| ApiError::bad("invalid-member-id"))?;
-    let old = state.files.config.read(&state.config_name, 65_536).map_err(|_| ApiError::unavailable("host-configuration-unavailable"))?;
-    let mut document = std::str::from_utf8(&old).map_err(|_| ApiError::bad("invalid-host-configuration"))?.parse::<toml_edit::DocumentMut>().map_err(|_| ApiError::bad("invalid-host-configuration"))?;
+    let sender = input
+        .sender
+        .parse::<i64>()
+        .ok()
+        .and_then(|id| sculk_bot::SenderId::new(id).ok())
+        .ok_or_else(|| ApiError::bad("invalid-member-id"))?;
+    let old = state
+        .files
+        .config
+        .read(&state.config_name, 65_536)
+        .map_err(|_| ApiError::unavailable("host-configuration-unavailable"))?;
+    let mut document = std::str::from_utf8(&old)
+        .map_err(|_| ApiError::bad("invalid-host-configuration"))?
+        .parse::<toml_edit::DocumentMut>()
+        .map_err(|_| ApiError::bad("invalid-host-configuration"))?;
     edit_kick_permission(&mut document, room.get(), sender.get(), input.grant)?;
     save_policy_document(state, &old, document)?;
     kick_permissions(state)
@@ -1058,8 +1103,11 @@ fn save_policy_document(state: &State, old: &[u8], document: toml_edit::Document
         .remove(&candidate)
         .map_err(|_| ApiError::internal())?;
     let check = check.map_err(|_| ApiError::bad("host-policy-validation-failed"))?;
-    let mut bot = sculk_bot::Bot::new(sculk_bot::Config::default()).map_err(|_| ApiError::internal())?;
-    check.install_permissions(&mut bot).map_err(|_| ApiError::bad("host-policy-validation-failed"))?;
+    let mut bot =
+        sculk_bot::Bot::new(sculk_bot::Config::default()).map_err(|_| ApiError::internal())?;
+    check
+        .install_permissions(&mut bot)
+        .map_err(|_| ApiError::bad("host-policy-validation-failed"))?;
     if state
         .files
         .config
