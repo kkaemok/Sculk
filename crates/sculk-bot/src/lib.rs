@@ -15,8 +15,10 @@
 //! })?;
 //! # Ok(()) }
 //! ```
+mod activity;
 mod blocklist;
 mod command;
+mod directory;
 mod permissions;
 mod prefix;
 mod runtime;
@@ -24,21 +26,25 @@ mod schedule;
 mod session;
 mod source;
 
+pub use activity::{Activity, MemberActivity, RoomActivity};
 pub use blocklist::Blocklist;
 pub use command::valid_name as valid_command_name;
 use command::Invocation;
 pub use command::{parse, Command, ParseError, Parsed};
+pub use directory::{
+    Directory, DirectoryError, MemberInformation, RoomInformation, SnapshotStatus,
+};
 pub use permissions::{Decision, MemoryPermissions, PermissionId, PermissionStore};
 pub use prefix::valid_prefix;
 pub use runtime::{Bot, Config, Failure, HandlerError, RegistrationError, RunReport, StopReason};
 pub use schedule::{Schedule, Scheduled, ScheduledSource, TimerId};
 pub use sculk_client::{
     messaging::{
-        Event as ClientEvent, Message, MessageBuilder, MessageId, MessageType, OutgoingMessage,
-        SenderId, TextReceipt,
+        Attachment as IncomingAttachment, Event as ClientEvent, MembershipChange, MembershipKind,
+        Message, MessageBuilder, MessageId, MessageType, OutgoingMessage, SenderId, TextReceipt,
     },
-    read_only::{RoomId, RoomMemberId},
-    session::{AuthError, State as SessionState},
+    read_only::{Member, MemberSnapshot, Members, OpenLinkId, RoomDetails, RoomId, RoomMemberId},
+    session::{AccountId, AuthError, State as SessionState},
     synchronization::{Cursor, Gap},
 };
 pub use session::{SelectRoomError, SessionOutbound, SessionSource};
@@ -71,6 +77,40 @@ pub struct Synchronization {
     /// Continuity evidence reported by the client tracker.
     pub gap: Gap,
 }
+/// A deliberately admitted room-scoped observation. Raw pushes do not become
+/// membership triggers unless an application supplies this event explicitly.
+#[derive(Clone)]
+pub struct MemberObservation {
+    pub change: MembershipChange,
+    pub display_name: Option<Arc<str>>,
+    pub rejoined: bool,
+}
+
+impl std::fmt::Debug for MemberObservation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MemberObservation")
+            .field("change", &self.change)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A verification boundary for applications that can identify their own
+/// member profile in the same room. A session transition has no such evidence.
+#[derive(Clone, Debug)]
+pub struct BotJoin(MemberObservation);
+
+impl BotJoin {
+    pub fn from_membership(
+        observation: MemberObservation,
+        room: RoomId,
+        bot: RoomMemberId,
+    ) -> Option<Self> {
+        (observation.change.room == room
+            && observation.change.member == bot
+            && observation.change.kind == MembershipKind::Added)
+            .then_some(Self(observation))
+    }
+}
 /// Verified client event subset plus explicit local lifecycle notifications.
 #[derive(Clone, Debug)]
 pub enum Event {
@@ -86,6 +126,12 @@ pub enum Event {
     Lagged(u64),
     /// Local scheduled event for an explicitly authorized room.
     Scheduled(Scheduled),
+    /// Application-admitted membership observation.
+    Member(MemberObservation),
+    /// Verified own-membership addition supplied by the host.
+    BotJoin(BotJoin),
+    /// Explicit application readiness in an authorized room.
+    Ready(RoomId),
 }
 impl From<sculk_client::messaging::Event> for Event {
     fn from(event: sculk_client::messaging::Event) -> Self {
@@ -105,8 +151,43 @@ pub enum EventKind {
     Unknown,
     Lagged,
     Scheduled,
+    Content(MessageType),
+    Image,
+    Sticker,
+    MemberJoin,
+    MemberLeave,
+    MemberRejoin,
+    BotJoin,
+    BotReady,
+    Connect,
+    Disconnect,
+    Reconnect,
+    HistoryGap,
 }
 impl EventKind {
+    pub fn has_message(self) -> bool {
+        matches!(
+            self,
+            Self::Message | Self::Content(_) | Self::Sticker | Self::Image
+        )
+    }
+
+    pub fn has_member(self) -> bool {
+        matches!(
+            self,
+            Self::MemberJoin | Self::MemberLeave | Self::MemberRejoin | Self::BotJoin
+        )
+    }
+
+    pub fn has_room(self) -> bool {
+        self.has_message()
+            || self.has_member()
+            || matches!(
+                self,
+                Self::Scheduled | Self::Synchronization | Self::HistoryGap | Self::BotReady
+            )
+    }
+
     pub(crate) fn matches(self, event: &Event) -> bool {
         self == Self::All
             || matches!(
@@ -117,7 +198,49 @@ impl EventKind {
                     | (Self::Unknown, Event::Unknown(_))
                     | (Self::Lagged, Event::Lagged(_))
                     | (Self::Scheduled, Event::Scheduled(_))
+                    | (Self::BotJoin, Event::BotJoin(_))
+                    | (Self::BotReady, Event::Ready(_))
+                    | (
+                        Self::Connect,
+                        Event::Connection(Connection::State {
+                            generation: 1,
+                            state: SessionState::Authenticated
+                        })
+                    )
+                    | (Self::Disconnect, Event::Connection(Connection::Lost { .. }))
             )
+            || match (self, event) {
+                (Self::Content(kind), Event::Message(message)) => kind == message.kind,
+                (Self::Image, Event::Message(message)) => {
+                    matches!(message.kind, MessageType::Photo | MessageType::MultiPhoto)
+                }
+                (Self::Sticker, Event::Message(message)) => matches!(
+                    message.kind,
+                    MessageType::Emoticon
+                        | MessageType::Sticker
+                        | MessageType::AnimatedSticker
+                        | MessageType::Actioncon
+                        | MessageType::GifSticker
+                ),
+                (Self::MemberJoin, Event::Member(member)) => {
+                    member.change.kind == MembershipKind::Added
+                }
+                (Self::MemberLeave, Event::Member(member)) => {
+                    member.change.kind == MembershipKind::Departed
+                }
+                (Self::MemberRejoin, Event::Member(member)) => {
+                    member.change.kind == MembershipKind::Added && member.rejoined
+                }
+                (
+                    Self::Reconnect,
+                    Event::Connection(Connection::State {
+                        generation,
+                        state: SessionState::Authenticated,
+                    }),
+                ) => *generation > 1,
+                (Self::HistoryGap, Event::Synchronization(sync)) => sync.gap != Gap::None,
+                _ => false,
+            }
     }
 }
 /// Outbound evidence must distinguish an offline operation from acknowledgment.
@@ -192,8 +315,17 @@ pub struct Context {
     pub(crate) permissions: Arc<permissions::Permissions>,
     pub(crate) outbound: Arc<dyn Outbound>,
     pub(crate) cancel: watch::Receiver<bool>,
+    pub(crate) directory: Option<Arc<Directory>>,
+    pub(crate) activity: Option<Arc<Activity>>,
 }
 impl Context {
+    pub fn directory(&self) -> Option<&Directory> {
+        self.directory.as_deref()
+    }
+
+    pub fn activity(&self) -> Option<&Activity> {
+        self.activity.as_deref()
+    }
     /// Current typed event, including preserved unknown metadata.
     pub fn event(&self) -> &Event {
         &self.event
@@ -212,12 +344,23 @@ impl Context {
             Event::Message(m) => Some(m.room),
             Event::Synchronization(s) => Some(s.room),
             Event::Scheduled(event) => Some(event.room),
+            Event::Member(event) => Some(event.change.room),
+            Event::BotJoin(event) => Some(event.0.change.room),
+            Event::Ready(room) => Some(*room),
             _ => None,
         }
     }
     /// Source room-scoped sender, without invented administrative roles.
     pub fn sender(&self) -> Option<SenderId> {
         self.message().map(|m| m.sender)
+    }
+    /// A room-scoped membership observation, when admitted by the application.
+    pub fn member_observation(&self) -> Option<&MemberObservation> {
+        match self.event() {
+            Event::Member(member) => Some(member),
+            Event::BotJoin(member) => Some(&member.0),
+            _ => None,
+        }
     }
     /// Borrow message text from the original packet.
     pub fn content(&self) -> Option<&str> {
@@ -234,6 +377,11 @@ impl Context {
         self.invocation
             .as_ref()
             .map(|i| i.name(self.content().unwrap_or("")))
+    }
+    /// Prefix selected by the centralized longest-prefix matcher.
+    pub fn command_prefix(&self) -> Option<&str> {
+        let invocation = self.invocation.as_ref()?;
+        Some(invocation.prefix(self.content()?))
     }
     /// Current failure for registered error handlers.
     pub fn failure(&self) -> Option<Failure> {
@@ -281,15 +429,42 @@ impl Context {
             return Err(OutboundError::Cancelled);
         }
         let source = self.message().ok_or(OutboundError::NotSent)?;
+        self.quote_message(source, text).await
+    }
+
+    /// Quote a full message only in the authorized event room.
+    pub async fn quote_message(
+        &self,
+        source: &Message,
+        text: &str,
+    ) -> Result<OutboundReceipt, OutboundError> {
+        if self.room() != Some(source.room) {
+            return Err(OutboundError::NotSent);
+        }
         let message = MessageBuilder::new()
             .text(text)
             .reply_to(source, None)
             .build()
             .map_err(|_| OutboundError::NotSent)?;
+        self.send_structured(source.room, &message).await
+    }
+
+    /// Send a structured message through the same attempt fence as plain text.
+    pub async fn send_structured(
+        &self,
+        room: RoomId,
+        message: &OutgoingMessage,
+    ) -> Result<OutboundReceipt, OutboundError> {
+        if self.is_cancelled() {
+            return Err(OutboundError::Cancelled);
+        }
+        if self.room() != Some(room) {
+            return Err(OutboundError::NotSent);
+        }
         let mut cancel = self.cancel.clone();
         tokio::select! { biased;
             _ = runtime::cancelled(&mut cancel) => Err(OutboundError::DeliveryUnknown),
-            result = self.outbound.send_message(source.room, &message, self.cancel.clone()) => result,
+            result = self.outbound.send_message(room, message, self.cancel.clone()) => result,
         }
     }
 }

@@ -16,15 +16,21 @@ pub mod addon;
 mod ast;
 mod collections;
 mod compiler;
+mod domain;
 mod globals;
 mod lexer;
 mod parser;
 mod runtime;
+mod standard;
 pub use ast::{ArgumentKind, ArgumentSpec, Type, Value};
 pub use collections::{Collection, Scalar};
 pub use compiler::{CommandInfo, CompiledScripts, Compiler, HandlerInfo};
+pub use domain::{
+    AttachmentMetadata, DomainType, DomainValue, MessagePart, OptionalType, RoomMember,
+};
 pub use globals::{CounterError, GlobalCounters, StoredState};
 pub use runtime::{Execution, ExecutionError, RuntimeDiagnostic, RuntimeError};
+pub use standard::{syntax_catalog, SyntaxCategory, SyntaxInfo};
 use std::{fmt, path::Path, time::Duration};
 
 /// One UTF-8 source supplied by an explicit host loader, never by script code.

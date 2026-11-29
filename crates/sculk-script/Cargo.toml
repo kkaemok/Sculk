@@ -11,6 +11,8 @@ sculk-bot.workspace = true
 tokio.workspace = true
 thiserror.workspace = true
 serde = { version = "1", features = ["derive", "rc"] }
+rand = "0.8"
+time = "0.3"
 
 [dev-dependencies]
 sculk-protocol.workspace = true

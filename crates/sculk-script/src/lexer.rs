@@ -3,6 +3,7 @@ use crate::{Category, Diagnostics, Span};
 pub enum Piece {
     Text(String),
     Expression(String, Span),
+    Constant(String, Span),
 }
 #[derive(Clone, Debug)]
 pub enum Kind {
@@ -12,6 +13,7 @@ pub enum Kind {
     Local(String),
     Global(String),
     State(String, crate::Type),
+    Constant(String),
     Colon,
     Comma,
     Left,
@@ -70,16 +72,31 @@ pub fn tokens(text: &str, base: Span, d: &mut Diagnostics<'_>) -> Vec<Token> {
                 };
                 let name = &text[i..i + end];
                 i += end + 1;
-                if let Some(name) = name
+                if let Some(key) = name
+                    .strip_prefix('@')
+                    .filter(|key| crate::standard::valid_constant(key))
+                {
+                    Kind::Constant(key.into())
+                } else if let Some(name) = name
                     .strip_prefix("global::")
                     .filter(|name| crate::globals::valid_script_name(name))
                 {
                     Kind::Global(name.into())
+                } else if let Some(key) = name
+                    .strip_prefix("room::%room-id%::")
+                    .filter(|key| key.len() <= 98 && crate::globals::valid_script_name(key))
+                {
+                    Kind::Global(format!("room::{key}"))
+                } else if let Some(key) = name
+                    .strip_prefix("user::%sender-id%::")
+                    .filter(|key| key.len() <= 76 && crate::globals::valid_script_name(key))
+                {
+                    Kind::Global(format!("member::{key}"))
                 } else if let Some((ty, key)) = name
                     .strip_prefix("state::")
                     .and_then(|name| name.split_once("::"))
                     .and_then(|(name, key)| crate::Type::named(name).map(|ty| (ty, key)))
-                    .filter(|(_, key)| crate::globals::valid_script_name(key))
+                    .filter(|(ty, key)| ty.storable() && crate::globals::valid_script_name(key))
                 {
                     Kind::State(key.into(), ty)
                 } else if name.starts_with('_')
@@ -117,7 +134,7 @@ pub fn tokens(text: &str, base: Span, d: &mut Diagnostics<'_>) -> Vec<Token> {
                                 'n' => literal.push('\n'),
                                 'r' => literal.push('\r'),
                                 't' => literal.push('\t'),
-                                '"' | '\\' | '%' => literal.push(next),
+                                '"' | '\\' | '%' | '{' => literal.push(next),
                                 _ => d.push(
                                     at(&columns, base, i - next.len_utf8(), i),
                                     Category::Lexical,
@@ -144,6 +161,27 @@ pub fn tokens(text: &str, base: Span, d: &mut Diagnostics<'_>) -> Vec<Token> {
                                 value.into(),
                                 at(&columns, base, begin, i - 1),
                             ));
+                        }
+                        '{' if text[i..].starts_with('@') => {
+                            let begin = i - 1;
+                            let Some(end) = text[i..].find('}') else {
+                                d.push(
+                                    at(&columns, base, begin, i),
+                                    Category::Syntax,
+                                    "unterminated constant reference",
+                                );
+                                break;
+                            };
+                            let name = &text[i + 1..i + end];
+                            i += end + 1;
+                            let span = at(&columns, base, begin, i);
+                            if !crate::standard::valid_constant(name) {
+                                d.push(span, Category::Syntax, "invalid constant name");
+                            }
+                            if !literal.is_empty() {
+                                pieces.push(Piece::Text(std::mem::take(&mut literal)));
+                            }
+                            pieces.push(Piece::Constant(name.into(), span));
                         }
                         _ => literal.push(ch),
                     }

@@ -51,6 +51,7 @@ pub(crate) fn value_size(value: &Value) -> Option<usize> {
         Value::String(text) => (text.len() <= 4096).then_some(text.len() + 32),
         Value::Integer(_) | Value::Boolean(_) => Some(32),
         Value::Collection(items) => items.storage_size(),
+        Value::Domain(_) => None,
     }
 }
 

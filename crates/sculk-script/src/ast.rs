@@ -1,5 +1,5 @@
 //! Typed syntax nodes, discarded after semantic compilation.
-use crate::{Collection, Scalar, Span};
+use crate::{Collection, DomainType, DomainValue, OptionalType, Scalar, Span};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Type {
     String,
@@ -7,6 +7,8 @@ pub enum Type {
     Boolean,
     List(Scalar),
     Map(Scalar),
+    Domain(DomainType),
+    Optional(OptionalType),
 }
 impl Type {
     pub(crate) fn named(name: &str) -> Option<Self> {
@@ -20,8 +22,27 @@ impl Type {
             "text-map" => Self::Map(Scalar::Text),
             "integer-map" => Self::Map(Scalar::Integer),
             "boolean-map" => Self::Map(Scalar::Boolean),
-            _ => return None,
+            _ => {
+                return DomainType::ALL
+                    .iter()
+                    .copied()
+                    .find(|ty| ty.name() == name)
+                    .map(Self::Domain)
+            }
         })
+    }
+
+    pub(crate) fn storable(self) -> bool {
+        !matches!(self, Self::Domain(_) | Self::Optional(_))
+    }
+
+    pub(crate) fn interpolates(self) -> bool {
+        match self {
+            Self::List(_) | Self::Map(_) => false,
+            Self::Domain(ty) => ty.interpolates(),
+            Self::Optional(ty) => ty.inner().interpolates(),
+            _ => true,
+        }
     }
 }
 #[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -31,6 +52,8 @@ pub enum Value {
     Integer(i64),
     Boolean(bool),
     Collection(Collection),
+    #[serde(skip)]
+    Domain(std::sync::Arc<DomainValue>),
 }
 impl Value {
     pub fn as_integer(&self) -> Option<i64> {
@@ -60,6 +83,7 @@ impl Value {
             Self::Integer(_) => Type::Integer,
             Self::Boolean(_) => Type::Boolean,
             Self::Collection(collection) => collection.ty(),
+            Self::Domain(value) => value.ty(),
         }
     }
 }
@@ -80,6 +104,12 @@ pub enum ArgumentKind {
     Room,
     Member,
     Message,
+    ScopedMember,
+    UserId,
+    RoomId,
+    MessageId,
+    Timestamp,
+    DurationValue,
 }
 
 impl ArgumentKind {
@@ -87,6 +117,12 @@ impl ArgumentKind {
         match self {
             Self::Text | Self::RemainingText => Type::String,
             Self::Boolean => Type::Boolean,
+            Self::ScopedMember => Type::Domain(DomainType::RoomMember),
+            Self::UserId => Type::Domain(DomainType::UserId),
+            Self::RoomId => Type::Domain(DomainType::RoomId),
+            Self::MessageId => Type::Domain(DomainType::MessageId),
+            Self::Timestamp => Type::Domain(DomainType::Timestamp),
+            Self::DurationValue => Type::Domain(DomainType::Duration),
             _ => Type::Integer,
         }
     }
@@ -97,11 +133,12 @@ pub struct ArgumentSpec {
     pub name: String,
     pub kind: ArgumentKind,
     pub(crate) default: Option<Value>,
+    pub(crate) default_sender: bool,
 }
 
 impl ArgumentSpec {
     pub fn optional(&self) -> bool {
-        self.default.is_some()
+        self.default.is_some() || self.default_sender
     }
 }
 #[derive(Debug)]
@@ -132,11 +169,13 @@ pub enum ExprKind {
     Local(String),
     Global(String),
     State(String, Type),
+    Constant(String),
     Template(Vec<Expr>),
     Equal(Box<Expr>, Box<Expr>, bool),
     Binary(Binary, Box<Expr>, Box<Expr>),
     Not(Box<Expr>),
     Call(String, Vec<Expr>),
+    Standard(crate::standard::Op, Vec<Expr>),
     And(Box<Expr>, Box<Expr>),
     Or(Box<Expr>, Box<Expr>),
     Addon(crate::addon::SyntaxId, Vec<Expr>),
@@ -148,29 +187,28 @@ pub struct Statement {
 }
 #[derive(Debug)]
 pub enum StatementKind {
-    Reply(Expr, ReplyKind),
+    Reply(Expr),
+    Quote(Expr, Expr),
+    Send(Expr, Expr),
     Set(String, Expr),
     UpdateGlobal(String, Expr, bool),
     DeleteGlobal(String),
     SetState(String, Type, Expr),
     DeleteState(String, Type),
     Wait(Expr),
+    Log(&'static str, Expr),
     Stop,
     Break,
     Continue,
     Return(Option<Expr>),
     Call(Expr),
     Repeat(Expr, Vec<Statement>),
+    Loop(Expr, Vec<Statement>),
     While(Expr, Vec<Statement>),
     If(Expr, Vec<Statement>, Vec<Statement>),
     Addon(crate::addon::SyntaxId, Vec<Expr>),
 }
 
-#[derive(Clone, Copy, Debug)]
-pub enum ReplyKind {
-    Room,
-    Quote,
-}
 #[derive(Debug)]
 pub enum Declaration {
     Function {
@@ -194,6 +232,9 @@ pub enum Declaration {
         aliases: Vec<String>,
         permissions: Vec<String>,
         cooldown_ms: Option<u64>,
+        description: Option<String>,
+        usage: Option<String>,
+        hidden: bool,
         body: Vec<Statement>,
         span: Span,
     },
@@ -201,5 +242,6 @@ pub enum Declaration {
 #[derive(Default, Debug)]
 pub struct Script {
     pub prefixes: Option<Vec<String>>,
+    pub constants: std::collections::HashMap<String, Value>,
     pub declarations: Vec<Declaration>,
 }

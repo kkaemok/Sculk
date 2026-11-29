@@ -10,6 +10,7 @@ repository.workspace = true
 sculk-client = { workspace = true, features = ["synchronization"] }
 tokio.workspace = true
 thiserror.workspace = true
+time = "0.3"
 
 [features]
 default = []

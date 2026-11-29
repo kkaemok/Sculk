@@ -261,6 +261,34 @@ impl Room {
         Ok(())
     }
 
+    /// Snapshot the selected room through its current authenticated session.
+    /// The caller supplies the overall query deadline.
+    pub async fn read_directory(
+        &self,
+        mut cancel: watch::Receiver<bool>,
+    ) -> Result<
+        (
+            crate::read_only::RoomDetails,
+            crate::read_only::MemberSnapshot,
+        ),
+        crate::read_only::Error,
+    > {
+        let session = self
+            .session
+            .as_ref()
+            .ok_or(crate::session::RequestError::Unauthenticated)?;
+        let room = self.room;
+        let member_cancel = cancel.clone();
+        tokio::select! { biased;
+            _ = crate::recovery::cancelled(&mut cancel) => Err(crate::read_only::Error::Cancelled),
+            result = async {
+                let details = session.room_details(room).await?;
+                let members = session.room_member_snapshot(room, member_cancel).await?;
+                Ok((details, members))
+            } => result,
+        }
+    }
+
     /// Read the selected room's watermark through the active session. Does not
     /// enter a room, change read state, process messages or commit a checkpoint.
     pub async fn watermark(

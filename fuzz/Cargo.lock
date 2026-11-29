@@ -473,6 +473,7 @@ version = "0.1.0"
 dependencies = [
  "sculk-client",
  "thiserror",
+ "time",
  "tokio",
 ]
 
@@ -521,9 +522,11 @@ dependencies = [
 name = "sculk-script"
 version = "0.1.0"
 dependencies = [
+ "rand 0.8.8",
  "sculk-bot",
  "serde",
  "thiserror",
+ "time",
  "tokio",
 ]
 

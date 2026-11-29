@@ -1,6 +1,6 @@
 use crate::addon::{AddonContext, AddonError, CallGuard, Capability, Entry, Implementation, Meter};
 use crate::{
-    ast::{ArgumentKind, ArgumentSpec, Binary, ReplyKind, Value},
+    ast::{ArgumentKind, ArgumentSpec, Binary, Value},
     compiler::{Expression, Function, Operation},
     Collection, CompiledScripts, GlobalCounters, Limits, Span,
 };
@@ -37,6 +37,10 @@ pub enum RuntimeError {
     StringLimit,
     #[error("script expression requires unavailable event context")]
     Context,
+    #[error("requested information is unavailable")]
+    Unavailable,
+    #[error("multiple members have that display name")]
+    AmbiguousMember,
     #[error("required command argument is missing")]
     Argument,
     #[error("invalid value for command argument {0}")]
@@ -106,7 +110,12 @@ fn bind_arguments(
     let mut values = Vec::with_capacity(specs.len());
     for (index, spec) in specs.iter().enumerate() {
         let Some(first) = available.next() else {
-            values.push(spec.default.clone().ok_or(RuntimeError::Argument)?);
+            let value = if spec.default_sender {
+                crate::standard::current_member(ctx)?
+            } else {
+                spec.default.clone().ok_or(RuntimeError::Argument)?
+            };
+            values.push(value);
             continue;
         };
         let parsed = match spec.kind {
@@ -127,6 +136,28 @@ fn bind_arguments(
             ArgumentKind::Message => {
                 scoped_argument(first, ctx.message().map(|message| message.id.get()))
             }
+            ArgumentKind::ScopedMember => Some(
+                crate::standard::resolve_argument(first, ctx)?
+                    .ok_or(RuntimeError::ArgumentValue(index + 1))?,
+            ),
+            ArgumentKind::RoomId => scoped_argument(first, ctx.room().map(|room| room.get()))
+                .zip(ctx.room())
+                .map(|(_, room)| crate::standard::domain(crate::DomainValue::RoomId(room))),
+            ArgumentKind::MessageId => {
+                scoped_argument(first, ctx.message().map(|message| message.id.get()))
+                    .zip(ctx.message())
+                    .map(|(_, message)| {
+                        crate::standard::domain(crate::DomainValue::MessageId(message.id))
+                    })
+            }
+            ArgumentKind::UserId => first
+                .parse()
+                .ok()
+                .and_then(|value| sculk_bot::AccountId::new(value).ok())
+                .map(|id| crate::standard::domain(crate::DomainValue::UserId(id))),
+            ArgumentKind::Timestamp => first.parse().ok().and_then(crate::standard::timestamp),
+            ArgumentKind::DurationValue => duration_ms(first)
+                .map(|value| crate::standard::domain(crate::DomainValue::Duration(value as u64))),
         }
         .ok_or(RuntimeError::ArgumentValue(index + 1))?;
         if parsed
@@ -155,7 +186,66 @@ fn duration_ms(text: &str) -> Option<i64> {
     None
 }
 
+fn compose(
+    value: &crate::DomainValue,
+    room: sculk_bot::RoomId,
+    budget: &mut Budget<'_>,
+) -> Result<sculk_bot::OutgoingMessage, RuntimeError> {
+    use crate::{DomainValue, MessagePart};
+    let single;
+    let parts = match value {
+        DomainValue::MessageBuilder(parts) => parts.as_ref(),
+        DomainValue::Mention(member) => {
+            single = [MessagePart::Mention(member.clone())];
+            &single
+        }
+        _ => return Err(RuntimeError::Invalid),
+    };
+    let mut builder = sculk_bot::MessageBuilder::new();
+    for part in parts {
+        budget.tick()?;
+        match part {
+            MessagePart::Text(text) => builder = builder.text(text),
+            MessagePart::Mention(member) => {
+                if member.room != room {
+                    return Err(RuntimeError::Outbound(OutboundError::NotSent));
+                }
+                let target = budget
+                    .ctx
+                    .directory()
+                    .and_then(|directory| {
+                        directory.member(room, member.id, std::time::Instant::now())
+                    })
+                    .ok_or(RuntimeError::Unavailable)?;
+                let names = sculk_bot::Members {
+                    room,
+                    token: 0,
+                    members: vec![sculk_bot::Member {
+                        user_id: target.id.get(),
+                        nickname: target.name.as_deref().map(str::to_owned),
+                    }],
+                };
+                let target = names
+                    .mention_target(member.id)
+                    .map_err(|_| RuntimeError::Unavailable)?;
+                builder = builder.mention(&target);
+            }
+        }
+    }
+    builder
+        .build()
+        .map_err(|_| RuntimeError::Outbound(OutboundError::NotSent))
+}
+
 fn counter_key<'a>(name: &'a str, ctx: &Context) -> Result<Cow<'a, str>, RuntimeError> {
+    if let Some(name) = name.strip_prefix("member::") {
+        let (room, member) = ctx.room().zip(ctx.sender()).ok_or(RuntimeError::Context)?;
+        return Ok(Cow::Owned(format!(
+            "member::{}::{}::{name}",
+            room.get(),
+            member.get()
+        )));
+    }
     match name.strip_prefix("room::") {
         Some(name) => {
             let room = ctx.room().ok_or(RuntimeError::Context)?;
@@ -284,6 +374,7 @@ enum ResultValue<'a> {
     Integer(i64),
     Boolean(bool),
     Collection(Collection),
+    Domain(Arc<crate::DomainValue>),
 }
 impl ResultValue<'_> {
     fn integer(self) -> Result<i64, RuntimeError> {
@@ -314,9 +405,18 @@ impl ResultValue<'_> {
             Self::Integer(n) => Value::Integer(n),
             Self::Boolean(b) => Value::Boolean(b),
             Self::Collection(value) => Value::Collection(value),
+            Self::Domain(value) => Value::Domain(value),
         })
     }
     fn append(&self, out: &mut String, limit: usize) -> Result<(), RuntimeError> {
+        if let Self::Domain(value) = self {
+            let text = value.render()?;
+            if out.len().saturating_add(text.len()) > limit {
+                return Err(RuntimeError::StringLimit);
+            }
+            out.push_str(&text);
+            return Ok(());
+        }
         let len = match self {
             Self::String(s) => s.len(),
             Self::Integer(n) => {
@@ -326,7 +426,7 @@ impl ResultValue<'_> {
                     n.unsigned_abs().ilog10() as usize + 1 + usize::from(*n < 0)
                 }
             }
-            Self::Collection(_) => return Err(RuntimeError::Invalid),
+            Self::Collection(_) | Self::Domain(_) => return Err(RuntimeError::Invalid),
             Self::Boolean(b) => {
                 if *b {
                     4
@@ -343,7 +443,7 @@ impl ResultValue<'_> {
             Self::Integer(n) => {
                 write!(out, "{n}").map_err(|_| RuntimeError::Invalid)?;
             }
-            Self::Collection(_) => return Err(RuntimeError::Invalid),
+            Self::Collection(_) | Self::Domain(_) => return Err(RuntimeError::Invalid),
             Self::Boolean(b) => out.push_str(if *b { "true" } else { "false" }),
         }
         Ok(())
@@ -355,6 +455,7 @@ fn from_value(v: &Value) -> ResultValue<'_> {
         Value::Integer(n) => ResultValue::Integer(*n),
         Value::Boolean(b) => ResultValue::Boolean(*b),
         Value::Collection(value) => ResultValue::Collection(value.clone()),
+        Value::Domain(value) => ResultValue::Domain(value.clone()),
     }
 }
 fn from_owned(value: Value) -> ResultValue<'static> {
@@ -363,6 +464,7 @@ fn from_owned(value: Value) -> ResultValue<'static> {
         Value::Integer(n) => ResultValue::Integer(n),
         Value::Boolean(b) => ResultValue::Boolean(b),
         Value::Collection(value) => ResultValue::Collection(value),
+        Value::Domain(value) => ResultValue::Domain(value),
     }
 }
 
@@ -517,6 +619,26 @@ fn eval<'a>(
             }
             from_owned(builtin.run(values)?)
         }
+        Expression::Standard(spec, args) => {
+            let values = evaluate_arguments(args, ctx, locals, budget)?;
+            budget.charge(spec.cost.saturating_add(crate::standard::work(&values)))?;
+            from_owned(crate::standard::run(
+                spec.op,
+                &values,
+                ctx,
+                budget.limits.string_bytes,
+            )?)
+        }
+        Expression::ValueOr(optional, fallback) => {
+            let ResultValue::Domain(value) = eval(optional, ctx, locals, budget)? else {
+                return Err(RuntimeError::Invalid);
+            };
+            match &*value {
+                crate::DomainValue::Optional(_, Some(value)) => from_owned(value.clone()),
+                crate::DomainValue::Optional(_, None) => eval(fallback, ctx, locals, budget)?,
+                _ => return Err(RuntimeError::Invalid),
+            }
+        }
         Expression::Call(index, args) => {
             let values = evaluate_arguments(args, ctx, locals, budget)?;
             from_owned(call_function(*index, values, budget)?.ok_or(RuntimeError::Invalid)?)
@@ -547,17 +669,23 @@ fn evaluate_arguments(
         .map(|arg| eval(arg, ctx, locals, budget)?.owned(budget.limits))
         .collect()
 }
+type LoopItems = std::iter::Enumerate<std::vec::IntoIter<(Option<Arc<str>>, Value)>>;
+
 struct Frame {
     locals: Vec<Option<Value>>,
     repeats: Vec<u16>,
+    loops: std::collections::HashMap<usize, LoopItems>,
     pc: usize,
 }
 enum Action<'a> {
     Advance,
     Stop,
     Return(Option<Value>),
-    Reply(&'a Expression, ReplyKind),
+    Reply(&'a Expression),
+    Quote(&'a Expression, &'a Expression),
+    Send(&'a Expression, &'a Expression),
     Wait(Duration),
+    Log(&'static str, &'a str),
     Addon(&'a Entry, &'a [Expression]),
 }
 impl Frame {
@@ -565,6 +693,7 @@ impl Frame {
         Self {
             locals: vec![None; locals],
             repeats: vec![0; repeats],
+            loops: std::collections::HashMap::new(),
             pc: 0,
         }
     }
@@ -578,7 +707,10 @@ impl Frame {
         let ctx = budget.ctx;
         let limits = budget.limits;
         match operation {
-            Operation::Reply(expr, kind) => return Ok(Action::Reply(expr, *kind)),
+            Operation::Log(level, text) => return Ok(Action::Log(level, text)),
+            Operation::Reply(expr) => return Ok(Action::Reply(expr)),
+            Operation::Quote(target, text) => return Ok(Action::Quote(target, text)),
+            Operation::Send(value, room) => return Ok(Action::Send(value, room)),
             Operation::Addon(entry, args) => return Ok(Action::Addon(entry, args)),
             Operation::Stop => return Ok(Action::Stop),
             Operation::Return(expr) => {
@@ -620,7 +752,16 @@ impl Frame {
                     .map_err(|_| RuntimeError::State)?;
             }
             Operation::Wait(expr) => {
-                let milliseconds = eval(expr, ctx, &self.locals, budget)?.integer()?;
+                let milliseconds = match eval(expr, ctx, &self.locals, budget)? {
+                    ResultValue::Integer(value) => value,
+                    ResultValue::Domain(value) => match &*value {
+                        crate::DomainValue::Duration(ms) => {
+                            i64::try_from(*ms).map_err(|_| RuntimeError::WaitDuration)?
+                        }
+                        _ => return Err(RuntimeError::Invalid),
+                    },
+                    _ => return Err(RuntimeError::Invalid),
+                };
                 if !(0..=30000).contains(&milliseconds) {
                     return Err(RuntimeError::WaitDuration);
                 }
@@ -648,6 +789,35 @@ impl Frame {
                 if *remaining > 0 {
                     self.pc = *target;
                 }
+            }
+            Operation::Loop(expr, slot) => {
+                let Value::Collection(collection) =
+                    eval(expr, ctx, &self.locals, budget)?.owned(limits)?
+                else {
+                    return Err(RuntimeError::Invalid);
+                };
+                budget.charge(collection.len())?;
+                let items = collection.elements();
+                self.loops.insert(*slot, items.into_iter().enumerate());
+            }
+            Operation::LoopNext(slots, end) => {
+                let next = self
+                    .loops
+                    .get_mut(&slots.value)
+                    .ok_or(RuntimeError::Invalid)?
+                    .next();
+                if let Some((index, (key, value))) = next {
+                    self.locals[slots.value] = Some(value);
+                    self.locals[slots.index] = Some(Value::Integer(index as i64 + 1));
+                    if let Some(slot) = slots.key {
+                        self.locals[slot] = Some(Value::String(key.ok_or(RuntimeError::Invalid)?));
+                    }
+                } else {
+                    self.pc = *end;
+                }
+            }
+            Operation::LoopEnd(slot) => {
+                self.loops.remove(slot);
             }
             Operation::Call(index, args) => {
                 let values = evaluate_arguments(args, ctx, &self.locals, budget)?;
@@ -761,6 +931,16 @@ impl CompiledScripts {
                     .map_err(failure)?
                 {
                     Action::Advance => {}
+                    Action::Log(level, text) => {
+                        if level != "debug" {
+                            eprintln!(
+                                "script/{level} {}:{}: {}",
+                                handler.filename.escape_debug(),
+                                instruction.span.line,
+                                text.escape_debug()
+                            );
+                        }
+                    }
                     Action::Wait(duration) => tokio::time::sleep(duration).await,
                     Action::Addon(entry, args) => {
                         let args = evaluate_arguments(args, ctx, &frame.locals, &mut budget)
@@ -774,16 +954,57 @@ impl CompiledScripts {
                         budget.charge(0).map_err(failure)?;
                         result.map_err(|e| failure(e.into()))?;
                     }
-                    Action::Reply(e, kind) => {
+                    Action::Reply(e) => {
                         let value = eval(e, ctx, &frame.locals, &mut budget).map_err(failure)?;
                         let ResultValue::String(text) = value else {
                             return Err(failure(RuntimeError::Invalid));
                         };
-                        let reply = match kind {
-                            ReplyKind::Room => ctx.reply(&text).await,
-                            ReplyKind::Quote => ctx.quote_reply(&text).await,
-                        };
+                        let reply = ctx.reply(&text).await;
                         reply.map_err(|e| failure(RuntimeError::Outbound(e)))?;
+                        execution.replies += 1;
+                    }
+                    Action::Quote(target, e) => {
+                        let target =
+                            eval(target, ctx, &frame.locals, &mut budget).map_err(failure)?;
+                        let ResultValue::Domain(value) = target else {
+                            return Err(failure(RuntimeError::Invalid));
+                        };
+                        let crate::DomainValue::Message(message) = &*value else {
+                            return Err(failure(RuntimeError::Invalid));
+                        };
+                        let value = eval(e, ctx, &frame.locals, &mut budget).map_err(failure)?;
+                        let ResultValue::String(text) = value else {
+                            return Err(failure(RuntimeError::Invalid));
+                        };
+                        ctx.quote_message(message, &text)
+                            .await
+                            .map_err(|error| failure(RuntimeError::Outbound(error)))?;
+                        execution.replies += 1;
+                    }
+                    Action::Send(content, target) => {
+                        let room =
+                            eval(target, ctx, &frame.locals, &mut budget).map_err(failure)?;
+                        let ResultValue::Domain(room) = room else {
+                            return Err(failure(RuntimeError::Invalid));
+                        };
+                        let crate::DomainValue::Room(room, _) = *room else {
+                            return Err(failure(RuntimeError::Invalid));
+                        };
+                        if ctx.room() != Some(room) {
+                            return Err(failure(RuntimeError::Outbound(OutboundError::NotSent)));
+                        }
+                        let content =
+                            eval(content, ctx, &frame.locals, &mut budget).map_err(failure)?;
+                        let result = match content {
+                            ResultValue::String(text) => ctx.reply(&text).await,
+                            ResultValue::Domain(value) => {
+                                let message =
+                                    compose(&value, room, &mut budget).map_err(failure)?;
+                                ctx.send_structured(room, &message).await
+                            }
+                            _ => return Err(failure(RuntimeError::Invalid)),
+                        };
+                        result.map_err(|error| failure(RuntimeError::Outbound(error)))?;
                         execution.replies += 1;
                     }
                     Action::Stop => {

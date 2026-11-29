@@ -1744,6 +1744,7 @@ dependencies = [
  "sculk-client",
  "sculk-protocol",
  "thiserror",
+ "time",
  "tokio",
  "tokio-rustls",
  "tokio-util",
@@ -1800,11 +1801,13 @@ name = "sculk-script"
 version = "0.1.0"
 dependencies = [
  "bson",
+ "rand 0.8.8",
  "sculk-bot",
  "sculk-protocol",
  "serde",
  "stats_alloc",
  "thiserror",
+ "time",
  "tokio",
 ]
 

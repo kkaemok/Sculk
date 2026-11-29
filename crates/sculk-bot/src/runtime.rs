@@ -148,6 +148,8 @@ pub struct Bot {
     permissions: Permissions,
     outbound: Arc<dyn Outbound>,
     blocklist: crate::Blocklist,
+    directory: Option<Arc<crate::Directory>>,
+    activity: Option<Arc<crate::Activity>>,
 }
 impl Bot {
     /// Validate limits; creates no tasks, timers or connections.
@@ -179,6 +181,8 @@ impl Bot {
             },
             outbound: Arc::new(DisabledOutbound),
             blocklist: crate::Blocklist::default(),
+            directory: None,
+            activity: None,
         })
     }
     /// Framework-wide command case policy. Unicode lowercase is used when false;
@@ -247,6 +251,12 @@ impl Bot {
     /// Suppress local message dispatch for explicitly blocked room members.
     pub fn blocklist(&mut self, list: crate::Blocklist) {
         self.blocklist = list;
+    }
+    pub fn directory(&mut self, directory: Arc<crate::Directory>) {
+        self.directory = Some(directory);
+    }
+    pub fn activity(&mut self, activity: Arc<crate::Activity>) {
+        self.activity = Some(activity);
     }
     /// Register at most 128 permission identifiers with explicit defaults.
     pub fn permission(&mut self, id: PermissionId, default: bool) -> Result<(), RegistrationError> {
@@ -492,6 +502,8 @@ impl Bot {
                 permissions: permissions.clone(),
                 outbound: self.outbound.clone(),
                 cancel: cancel.clone(),
+                directory: self.directory.clone(),
+                activity: self.activity.clone(),
             };
             let dispatch = self.dispatch_one(ctx, &mut work);
             tokio::select! {biased;_=cancelled(&mut cancel)=>break,_=dispatch=>work.completed+=1}
@@ -506,6 +518,10 @@ impl Bot {
         }) {
             return;
         }
+        let observed = self
+            .activity
+            .as_ref()
+            .is_some_and(|activity| activity.observe(ctx.event()));
         for (kind, handler) in &self.handlers {
             if kind.matches(ctx.event()) {
                 if let Err(error) = handler(ctx.clone()).await {
@@ -569,6 +585,13 @@ impl Bot {
             return;
         }
         work.commands += 1;
+        if observed {
+            if let (Some(activity), Some(message)) = (&self.activity, ctx.message()) {
+                if let Some(member) = message.room_member() {
+                    activity.command(message.room, member);
+                }
+            }
+        }
         if let Err(e) = handler(ctx.clone()).await {
             self.failure(ctx, Failure::Command(e), work).await;
         }
