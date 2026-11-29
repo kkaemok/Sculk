@@ -17,7 +17,7 @@ struct Disk {
     checkpoint: FileStore,
     attempts: Option<FileStore>,
     effects: Vec<FileStore>,
-    storage: Option<Storage>,
+    storage: Option<Arc<Mutex<Storage>>>,
 }
 
 /// A single runner stages commits through the Tracker's existing store interface.
@@ -150,7 +150,7 @@ impl State {
         let (storage, counters) = match storage_path {
             Some(path) => {
                 let (storage, counters) = Storage::open(path)?;
-                (Some(storage), Arc::new(counters))
+                (Some(Arc::new(Mutex::new(storage))), Arc::new(counters))
             }
             None => (None, Arc::default()),
         };
@@ -169,6 +169,27 @@ impl State {
                 storage,
             }))),
         })
+    }
+
+    #[cfg(feature = "web")]
+    pub fn share_storage(&mut self, owner: &Self) -> Result<()> {
+        let storage = owner
+            .disk
+            .as_ref()
+            .ok_or("missing shared durable state")?
+            .lock()
+            .map_err(|_| "private state lock failed")?
+            .storage
+            .clone();
+        let mut disk = self
+            .disk
+            .as_ref()
+            .ok_or("missing room durable state")?
+            .lock()
+            .map_err(|_| "private state lock failed")?;
+        disk.storage = storage;
+        self.counters = owner.counters.clone();
+        Ok(())
     }
 
     pub fn probe(room: RoomId) -> Self {
@@ -225,8 +246,10 @@ impl State {
             tokio::task::spawn_blocking(move || {
                 let mut disk = disk.lock().map_err(|_| "private state lock failed")?;
                 if save_counters {
-                    if let Some(storage) = &mut disk.storage {
+                    if let Some(storage) = &disk.storage {
                         storage
+                            .lock()
+                            .map_err(|_| "shared storage lock failed")?
                             .save(&counters)
                             .map_err(|_| "live counter commit failed")?;
                     }
@@ -255,6 +278,10 @@ pub(super) struct Admission {
 }
 
 impl Admission {
+    pub fn room(&self) -> RoomId {
+        self.room
+    }
+
     pub fn limit(&self) -> usize {
         usize::from(self.max_writes)
     }
