@@ -103,6 +103,7 @@ pub struct Job {
     active: AtomicBool,
     pub done: AtomicBool,
     stop: watch::Sender<bool>,
+    runtime_stop: watch::Sender<bool>,
     reload: watch::Sender<u64>,
     requests: mpsc::Sender<Request>,
     details: Mutex<Details>,
@@ -156,6 +157,7 @@ impl Coordinator {
         }
         let (stop, cancel) = watch::channel(false);
         let (reload, _) = watch::channel(0);
+        let (runtime_stop, _) = watch::channel(false);
         let (requests, receiver) = mpsc::channel(1);
         let monitor = Monitor::new(128).map_err(|_| ApiError::internal())?;
         prepared.monitor(monitor.clone());
@@ -172,6 +174,7 @@ impl Coordinator {
             active: AtomicBool::new(false),
             done: AtomicBool::new(false),
             stop,
+            runtime_stop,
             reload,
             requests,
             details: Mutex::new(Details::default()),
@@ -250,6 +253,15 @@ impl Job {
 
     pub fn running(&self) -> bool {
         self.active.load(Ordering::Acquire) && !self.done.load(Ordering::Acquire)
+    }
+
+    pub fn stop_runtime(&self, epoch: u64) -> std::result::Result<(), ApiError> {
+        self.check_owner(epoch)?;
+        if !self.running() {
+            return Err(ApiError::conflict("runtime-is-not-active"));
+        }
+        self.runtime_stop.send_replace(true);
+        Ok(())
     }
 
     pub fn reload(&self) -> std::result::Result<(), ApiError> {
@@ -582,6 +594,7 @@ impl Job {
         mut requests: mpsc::Receiver<Request>,
         mut cancel: watch::Receiver<bool>,
     ) -> Result<()> {
+        loop {
         let mut session_state = session.subscribe();
         let outcome = tokio::select! {
             result = async {
@@ -659,6 +672,9 @@ impl Job {
                     }
                     Request::Send(text) => {
                         let result = self.send_once(&state.files, &session, &text, cancel.clone()).await;
+                        if let Ok(mut details) = self.details.lock() {
+                            details.test_write_used = false;
+                        }
                         self.complete_action("send", result);
                     }
                     Request::Activate {writes, trigger} => {
@@ -684,13 +700,9 @@ impl Job {
 
         let state_for_setup = state.clone();
         let single = trigger.is_some();
-        let vetted = self.attested.load(Ordering::Acquire);
         let room = self.room().ok_or("selected room required")?;
         let setup = tokio::task::spawn_blocking(move || {
             let config = state_for_setup.runtime_config()?;
-            if writes && !vetted && !single {
-                return Err("owner-profile-attestation-required".into());
-            }
             if writes && (!config.live.enable_write || pending_test(&state_for_setup.files)?) {
                 return Err("operator-write-policy-denied".into());
             }
@@ -714,14 +726,18 @@ impl Job {
             )?;
             Ok((setup, config))
         })
-        .await
-        .map_err(|_| "runtime setup worker failed")?;
+        .await;
         let (setup, config) = match setup {
-            Ok(setup) => setup,
-            Err(error) => {
-                let _ = tokio::time::timeout(Duration::from_secs(6), session.disconnect_checked())
-                    .await;
-                return Err(error);
+            Ok(Ok(setup)) => setup,
+            Ok(Err(error)) => {
+                let reason = super::runtime_failure(&error);
+                eprintln!("bot-start-failed outcome={reason}");
+                self.complete_action("bot-start", reason);
+                continue;
+            }
+            Err(_) => {
+                self.complete_action("bot-start", "runtime-setup-worker-failed");
+                continue;
             }
         };
         if *cancel.borrow() || !state.admin.active(self.owner) {
@@ -729,6 +745,8 @@ impl Job {
                 tokio::time::timeout(Duration::from_secs(6), session.disconnect_checked()).await;
             return Ok(());
         }
+        self.runtime_stop.send_replace(false);
+        let run_cancel = self.runtime_stop.subscribe();
         self.active.store(true, Ordering::Release);
         self.phase(if trigger.is_some() {
             "controlled-command"
@@ -746,19 +764,47 @@ impl Job {
         } else {
             None
         };
-        setup
-            .run(
-                authorized,
+        let result = {
+            let run = setup.run(
+                &authorized,
                 Some(session),
                 RunControl {
                     progress: &self.progress,
-                    cancel,
+                    cancel: run_cancel,
                     trigger: trigger.as_deref().map(String::as_str),
                     reload,
                     observe: Some(self.runtime.clone()),
                 },
-            )
-            .await
+            );
+            tokio::pin!(run);
+            tokio::select! {
+                result = &mut run => result,
+                _ = crate::live::wait_cancel(&mut cancel) => {
+                    self.runtime_stop.send_replace(true);
+                    run.await
+                }
+            }
+        };
+        self.active.store(false, Ordering::Release);
+        if *cancel.borrow() || !state.admin.active(self.owner) {
+            return result;
+        }
+        let reason = match &result {
+            Ok(()) => "stopped",
+            Err(error) => super::runtime_failure(error),
+        };
+        eprintln!("bot-stopped outcome={reason}");
+        if result.as_ref().err().is_some_and(|error| {
+            matches!(error.downcast_ref::<RuntimeError>(), Some(RuntimeError::Intervention))
+        }) {
+            return result;
+        }
+        // The runner owns and closes its TCP session. Keep the verified
+        // in-memory authorization and reconnect without a password login.
+        self.phase("connecting");
+        self.complete_action("bot-stop", reason);
+        session = authorized.connect(&self.progress, cancel.clone()).await?;
+        }
     }
 
     async fn verify_room(

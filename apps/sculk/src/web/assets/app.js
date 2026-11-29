@@ -8,16 +8,16 @@ const ko = {
   advancedConnection:"고급 연결 설정", connectionSettings:"연결 설정", connectionLocation:"인증 화면에서 계정과 고급 연결 설정을 함께 관리합니다.",
   trustHelp:"선택적인 수동 설정입니다. 일반 로그인에서는 별도 동의를 받아 공개 소스의 고정 키와 기본 프로필을 사용합니다. 현재 서버 호환성은 미검증 상태입니다.",
   resetRoom:"다음 로그인에서 다른 채팅방 선택", enableWritePolicy:"호스트에서 스크립트 전송 허용",
-  compatibilityTests:"호환성 테스트", compatibilityHelp:"최초 쓰기 가능 연속 실행 전에는 수신 및 전송 ACK 확인과 소유자 검증 기록이 필요합니다. 읽기 전용 실행에는 테스트 전송이 필요하지 않습니다.",
+  compatibilityTests:"고급 진단", compatibilityHelp:"선택 사항입니다. 봇을 시작하는 데 필요한 테스트가 아닙니다.",
   accountExplanation:"본인 계정과 명시적으로 승인한 채팅방만 사용하세요. 비밀번호는 현재 실행에서만 사용합니다.",
   email:"계정 이메일", accountPassword:"카카오톡 비밀번호", selectedRoom:"승인한 채팅방 ID", optionalRoom:"채팅방 ID (선택, 로그인 후 선택 가능)", profile:"프로토콜 프로필",
   approveAccount:"설정한 본인 계정에 접근하도록 승인합니다.", approveRoom:"표시된 채팅방의 확인을 승인합니다.",
   connect:"인증 시작", stop:"세션 중지", registerTitle:"기기 등록",
   registerInfo:"승인한 기기인지 확인하세요. 코드가 표시되면 공식 카카오톡 앱에서 등록을 완료하세요.",
-  register:"기기 등록 승인", decline:"거절", controlledTests:"봇 실행", receive:"메시지 한 건 수신 확인",
-  attest:"검증한 프로필 기록", testMessage:"테스트 메시지", review:"전송 내용 확인", sendOnce:"한 번만 전송",
-  resolveWrite:"결과 불명 전송 검토 완료", approveWrites:"이번 실행에서 로드된 스크립트가 이 방에 전송하도록 승인합니다.",
-  command:"검증할 명령어 (선택)", startRuntime:"봇 시작 또는 명령어 검증", members:"멤버 스냅샷 조회",
+  register:"기기 등록 승인", decline:"취소", controlledTests:"봇", receive:"메시지 수신 테스트",
+  attest:"테스트 결과 기록", testMessage:"메시지 전송 테스트", review:"테스트 메시지 보내기", sendOnce:"전송",
+  resolveWrite:"이전 메시지 전송 결과 확인", approveWrites:"봇의 메시지 전송 허용",
+  startRuntime:"봇 시작", stopRuntime:"봇 중지", loadedScripts:"로드된 스크립트", manageScripts:"스크립트 관리", messageText:"메시지", members:"멤버 조회",
   listRooms:"계정 채팅방 조회", roomScope:"선택한 방에서만 스크립트를 실행합니다. 조회는 읽기 전용입니다.",
   listing:"채팅방 목록", files:"스크립트 파일", open:"열기", create:"새 파일", rename:"이름 변경", delete:"삭제",
   filename:"파일명", find:"다음 찾기", save:"저장", validate:"검증", reload:"실행 중인 스크립트 다시 로드",
@@ -136,7 +136,7 @@ async function selectView(selected) {
     else button.removeAttribute("aria-current");
   });
   fill(q("location"),local(view));
-  if (selected === "scripts") await listScripts();
+  if (selected === "scripts" || selected === "overview") await listScripts();
   if (selected === "diagnostics") await loadTrace();
   if (selected === "configuration") {
     await loadProfile();
@@ -197,28 +197,34 @@ function draw() {
   fill(q("challenge"),accountView?.challenge || "");
   q("challenge").hidden = !accountView?.challenge || !operation?.challenge_available;
   q("resolve-write").hidden = !status.unresolved_test_write;
-  q("controlled-tests").hidden = !["ready","running","controlled-command"].includes(operation?.phase) && !status.unresolved_test_write;
+  q("controlled-tests").hidden = false;
   const ready = operation?.phase === "ready" && operation.owner && !operation.busy;
   const pending = operation && !["failed","disconnected","reauthorization-required"].includes(operation.phase);
   q("reset-room").hidden = !profile?.test_room_id || Boolean(pending);
   q("account").querySelector('button[type="submit"]').disabled = Boolean(pending);
   q("cancel").disabled = !pending;
-  q("enable-write-policy").hidden = !ready || Boolean(status.write_policy);
-  q("activate").elements.writes.disabled = !ready || !status.write_policy || status.unresolved_test_write;
-  if (q("activate").elements.writes.disabled) q("activate").elements.writes.checked = false;
-  fill(q("activation-note"),status.unresolved_test_write
-    ? text("Review the unresolved test write before enabling sends.","결과 불명 전송을 먼저 확인하세요.")
-    : !operation?.attested
-      ? text("Read-only activation is available. Complete compatibility tests once before continuous sending.","읽기 전용 실행 가능. 연속 전송을 시작하기 전에 최초 호환성 테스트를 완료하세요.")
-      : text("The selected profile has an owner attestation. Approve writes for this run if needed.","선택한 프로필의 검증 기록이 있습니다. 필요할 경우 이번 실행에 전송을 승인하세요."));
+  const running = Boolean(operation?.running);
+  q("activate").elements.writes.disabled = !ready;
+  fill(q("activation-note"), running
+    ? text("Bot is running.","봇이 실행 중입니다.")
+    : status.unresolved_test_write
+      ? text("Confirm the previous test send before enabling replies.","이전 테스트 메시지가 전송되었는지 먼저 확인하세요.")
+      : ready ? text("Connected. Start the bot when ready.","카카오톡 연결 완료. 봇을 시작할 수 있습니다.")
+      : pending ? text("Connecting to KakaoTalk…","카카오톡 연결 중…")
+      : text("Connect your KakaoTalk account and select a room.","인증 메뉴에서 카카오톡에 로그인하고 채팅방을 선택하세요."));
+  q("stop-runtime").disabled = !running || !operation?.owner;
+  q("bot-reload").disabled = !running;
+  fill(q("loaded-scripts"),running ? (stable.scripts?.join(", ") || text("Loading…","로드 중…")) : text("Bot stopped","봇 중지됨"));
   if (status.unresolved_test_write) q("compatibility-tests").open = true;
   q("receive").disabled = operation?.phase !== "ready" || operation.busy;
   q("members").disabled = operation?.phase !== "ready" || operation.busy;
   q("list-rooms").disabled = !["ready","awaiting-room-selection"].includes(operation?.phase) || operation.busy;
   q("send-review").querySelector("button").disabled = operation?.phase !== "ready" || operation.busy;
-  q("activate").querySelector("button").disabled = operation?.phase !== "ready" || operation.busy;
+  q("activate").querySelector('button[type="submit"]').disabled = !ready || status.unresolved_test_write;
   q("attest").disabled = !operation?.milestones?.write_acknowledged || !operation?.milestones?.controlled_message || operation.busy;
-  fill(q("last-action"),operation?.action !== "none" && operation ? `${operation.action} · ${operation.outcome}` : "");
+  const actionNames = {"bot-start":text("Bot start","봇 시작"),"bot-stop":text("Bot stop","봇 중지"),send:text("Test message","메시지 전송 테스트"),receive:text("Receive test","수신 테스트")};
+  const outcomeNames = {passed:text("Success","성공"),acknowledged:text("Sent","전송 완료"),stopped:text("Stopped","중지됨"),"script-compilation-failed":text("Script error. Check Scripts.","스크립트 오류. 스크립트 메뉴에서 검증하세요."),"room-sync-schema-unsupported":text("Room synchronization format unsupported","채팅방 동기화 응답 형식 미지원"),"checkpoint-directory-unavailable":text("Checkpoint directory unavailable","체크포인트 폴더 접근 실패"),"bot-setup-or-runtime-failed":text("Bot failed to start or run. See diagnostics.","봇 실행 실패. 진단 메뉴를 확인하세요.")};
+  fill(q("last-action"),operation?.action !== "none" && operation ? `${actionNames[operation.action] || operation.action} · ${outcomeNames[operation.outcome] || operation.outcome}` : "");
   fill(q("active-script"),operation?.running ? `${text("Active handlers","실행 중인 핸들러")} ${stable.handlers} · ${stable.reload_result || status.operation.stage}` : text("Runtime inactive","실행 중인 봇 없음"));
   q("reload-script").disabled = !operation?.running;
   const room = accountView?.selected;
@@ -263,7 +269,7 @@ async function poll() {
       await loadProfile();
       await selectView("rooms");
     }
-    if (operation?.owner && (view === "rooms" || operation.challenge_available)) {
+    if (operation?.owner && (view === "rooms" || view === "overview" || operation.challenge_available)) {
       try { accountView = await api("/api/private"); }
       catch { accountView = null; }
     } else if (!operation?.challenge_available) {
@@ -317,6 +323,7 @@ async function listScripts() {
   const select = q("script-list");
   select.replaceChildren(...scripts.map(name => { const option = document.createElement("option"); option.value = name; fill(option,name); return option; }));
   if (editor.name && scripts.includes(editor.name)) select.value = editor.name;
+  fill(q("available-scripts"),text("Available files: ","저장된 파일: ") + (scripts.join(", ") || text("None","없음")));
 }
 function redrawEditor() {
   const source = q("source"), highlighted = q("highlight");
@@ -472,24 +479,24 @@ on("submit-write",async () => {
   const ticket = review.ticket; dropReview(); await api("/api/test/send",{ticket}); await poll();
 });
 on("activate",async () => {
-  const form = q("activate"), writes = form.elements.writes.checked, trigger = form.elements.trigger.value || null;
-  if (writes && !trigger && !status?.operation?.attested) {
-    q("compatibility-tests").open = true;
-    notify(text("Complete the receive/send tests and owner attestation first.","수신·전송 테스트와 검증 기록을 먼저 완료하세요."));
+  const writes = q("activate").elements.writes.checked;
+  if (!ask("Start the bot in the selected room" + (writes ? " and allow replies?" : " in read-only mode?"),writes ? "선택한 채팅방에서 봇을 실행하고 메시지 전송을 허용할까요?" : "읽기 전용으로 봇을 실행할까요?")) return;
+  const validation = await api("/api/scripts/validate",{confirm:true});
+  if (!validation.ok) {
+    await selectView("scripts");
+    await validateScripts();
     return;
   }
-  if (trigger && !writes) throw new Error(text("Controlled command requires write permission.","명령어 검증에는 전송 권한이 필요합니다."));
-  if (!ask("Activate the selected room with the displayed write scope?","표시된 권한으로 선택한 채팅방을 활성화할까요?")) return;
-  await api("/api/runtime/start",{writes,confirm:true,trigger});
-  form.reset(); await poll();
+  if (writes && !status.write_policy) await api("/api/runtime/policy",{writes:true,prefixes:null,confirm:true});
+  await api("/api/runtime/start",{writes,confirm:true,trigger:null});
+  await poll();
 },"submit");
+on("stop-runtime",async () => { await api("/api/runtime/stop",{confirm:true}); await poll(); });
+on("bot-scripts",async () => selectView("scripts"));
+on("bot-reload",async () => { await api("/api/scripts/reload",{confirm:true}); await poll(); });
 on("reset-room",async () => {
   if (!ask("Clear the saved room and its attestation? Choose a new room after the next login.","저장된 채팅방과 해당 방의 검증 기록을 초기화할까요? 다음 로그인 후 새 방을 선택할 수 있습니다.")) return;
   await api("/api/profile/room/reset",{confirm:true}); await loadProfile(); await poll();
-});
-on("enable-write-policy",async () => {
-  if (!ask("Allow script writes in the host policy? Each run still requires room and write consent.","호스트 정책에서 스크립트 전송을 허용할까요? 실행마다 채팅방 및 전송 권한을 별도로 승인해야 합니다.")) return;
-  await api("/api/runtime/policy",{writes:true,prefixes:null,confirm:true}); await poll();
 });
 on("open-connection",async () => { await selectView("authentication"); q("advanced-connection").open = true; });
 async function saveConnection() {

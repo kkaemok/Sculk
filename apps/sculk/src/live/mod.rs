@@ -165,7 +165,7 @@ fn execute(
                 .await?;
             setup
                 .run(
-                    authorized,
+                    &authorized,
                     None,
                     RunControl {
                         progress,
@@ -194,6 +194,7 @@ pub(super) struct RunSetup {
     directory: Option<Arc<sculk_bot::Directory>>,
     handlers: usize,
     commands: usize,
+    scripts: Vec<String>,
 }
 
 pub(super) struct RunPolicy {
@@ -299,12 +300,13 @@ impl RunSetup {
             directory,
             handlers,
             commands,
+            scripts: script_names(&program),
         })
     }
 
     pub async fn run(
         self,
-        authorized: Authorized,
+        authorized: &Authorized,
         initial: Option<Session>,
         control: RunControl<'_>,
     ) -> Result<()> {
@@ -336,12 +338,12 @@ impl RunSetup {
         runner.observe = observe;
         runner.health.handlers = self.handlers;
         runner.health.commands = self.commands;
+        runner.health.scripts = self.scripts;
         let mut initial = initial;
         runner
             .run(|| {
                 let session = initial.take();
                 let cancel = cancel.clone();
-                let authorized = &authorized;
                 async move {
                     if let Some(session) = session {
                         Ok(session)
@@ -387,7 +389,7 @@ pub(super) enum RuntimeError {
 }
 
 impl RuntimeError {
-    fn diagnostic(&self) -> (&'static str, Option<i64>) {
+    pub(super) fn diagnostic(&self) -> (&'static str, Option<i64>) {
         match self {
             Self::Intervention => ("reauthorization-required", None),
             Self::Continuity => ("room-continuity-unverified", None),
@@ -421,6 +423,7 @@ struct Health {
     writes: u64,
     handlers: usize,
     commands: usize,
+    scripts: Vec<String>,
 }
 
 #[derive(Clone, Default, serde::Serialize)]
@@ -434,6 +437,7 @@ pub(super) struct RuntimeStatus {
     handlers: usize,
     commands: usize,
     reload_result: Option<&'static str>,
+    scripts: Vec<String>,
 }
 
 struct Runner<'a> {
@@ -531,6 +535,7 @@ impl<'a> Runner<'a> {
                     handlers: self.health.handlers,
                     commands: self.health.commands,
                     reload_result,
+                    scripts: self.health.scripts.clone(),
                 };
             }
         }
@@ -907,16 +912,21 @@ impl<'a> Runner<'a> {
             #[cfg(feature = "web")]
             if let Some(scripts) = scripts {
                 return crate::web::installed_snapshot(&host, &scripts, counters).map(
-                    |(bot, program)| (bot, program.handlers().len(), program.commands().count()),
+                    |(bot, program)| {
+                        (bot, program.handlers().len(), program.commands().count(), script_names(&program))
+                    },
                 );
             }
             host.compile(counters)
-                .map(|(bot, program)| (bot, program.handlers().len(), program.commands().count()))
+                .map(|(bot, program)| {
+                    (bot, program.handlers().len(), program.commands().count(), script_names(&program))
+                })
         })
         .await;
-        if let Ok(Ok((mut bot, handlers, commands))) = replacement {
+        if let Ok(Ok((mut bot, handlers, commands, scripts))) = replacement {
             self.health.handlers = handlers;
             self.health.commands = commands;
+            self.health.scripts = scripts;
             if let Some(activity) = &self.activity {
                 bot.activity(activity.clone());
             }
@@ -1074,6 +1084,13 @@ impl<'a> Runner<'a> {
         self.progress.stage.set(stage);
         Ok(())
     }
+}
+
+fn script_names(program: &sculk_script::CompiledScripts) -> Vec<String> {
+    let mut names: Vec<_> = program.handlers().map(|handler| handler.filename.to_owned()).collect();
+    names.sort();
+    names.dedup();
+    names
 }
 
 fn recoverable(error: &managed::Error) -> bool {

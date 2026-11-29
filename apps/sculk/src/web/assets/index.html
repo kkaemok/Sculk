@@ -40,6 +40,35 @@
     <section id="overview" class="view">
       <h1 data-i="overview">Overview</h1>
       <div class="summary" id="runtime"></div>
+      <section class="surface" id="controlled-tests">
+        <h2 data-i="controlledTests">Bot</h2>
+        <p id="activation-note" class="muted"></p>
+        <form id="activate">
+          <label class="check"><input type="checkbox" name="writes" checked><span data-i="approveWrites">Allow bot replies in the selected room</span></label>
+          <div class="actions"><button class="primary" type="submit" data-i="startRuntime">Start bot</button><button type="button" id="stop-runtime" data-i="stopRuntime">Stop bot</button></div>
+        </form>
+        <p id="last-action" role="status"></p>
+        <h3 data-i="loadedScripts">Loaded scripts</h3>
+        <p id="loaded-scripts" class="muted"></p>
+        <p id="available-scripts" class="muted"></p>
+        <div class="actions"><button type="button" id="bot-scripts" data-i="manageScripts">Manage scripts</button><button type="button" id="bot-reload" data-i="reload">Reload active scripts</button></div>
+        <h3 data-i="testMessage">Test message</h3>
+        <form id="send-review">
+          <label><span data-i="messageText">Message</span><textarea name="text" rows="2" required maxlength="4096"></textarea></label>
+          <button type="submit" data-i="review">Send test message</button>
+        </form>
+        <div id="review" class="review" hidden>
+          <p><span data-i="selectedRoom">Authorized room ID</span> <strong id="review-room"></strong></p>
+          <pre id="review-text"></pre>
+          <div class="actions"><button class="primary" id="submit-write" data-i="sendOnce">Send once</button><button id="dismiss-review" data-i="decline">Decline</button></div>
+        </div>
+        <div class="actions"><button id="resolve-write" hidden data-i="resolveWrite">Resolve uncertain test send</button></div>
+        <details id="compatibility-tests" class="advanced">
+          <summary data-i="compatibilityTests">Advanced diagnostics</summary>
+          <p class="muted" data-i="compatibilityHelp">Optional tests. They are not required to start the bot.</p>
+          <div class="actions"><button id="receive" data-i="receive">Test message reception</button><button id="attest" data-i="attest">Record test results</button></div>
+        </details>
+      </section>
       <section class="surface">
         <h2 data-i="validation">Compatibility progress</h2>
         <dl id="stages" class="status-list"></dl>
@@ -94,32 +123,6 @@
         <p data-i="registerInfo">Confirm only for your authorized device. Enter the code in the official KakaoTalk app when prompted.</p>
         <div class="actions" id="registration-actions"><button class="primary" id="register-yes" data-i="register">Authorize registration</button><button id="register-no" data-i="decline">Decline</button></div>
         <output id="challenge" class="code" hidden></output>
-      </section>
-      <section class="surface" id="controlled-tests" hidden>
-        <h2 data-i="controlledTests">Bot activation</h2>
-        <p id="activation-note" class="muted"></p>
-        <div class="actions"><button type="button" id="enable-write-policy" hidden data-i="enableWritePolicy">Allow script sends in host policy</button></div>
-        <form id="activate">
-          <label class="check"><input type="checkbox" name="writes"><span data-i="approveWrites">Authorize loaded scripts to send in this selected room during this run.</span></label>
-          <label><span data-i="command">Controlled command (optional)</span><input name="trigger" maxlength="4096" autocomplete="off"></label>
-          <div class="actions"><button class="primary" type="submit" data-i="startRuntime">Start bot or run command test</button></div>
-        </form>
-        <details id="compatibility-tests" class="advanced">
-        <summary data-i="compatibilityTests">Compatibility tests</summary>
-        <p class="muted" data-i="compatibilityHelp">A first write-enabled continuous run requires successful receive and acknowledged test-send, followed by owner attestation. Read-only bot activation does not require a test send.</p>
-        <div class="actions"><button id="receive" data-i="receive">Receive one message</button><button id="attest" data-i="attest">Record validated profile</button></div>
-        <p id="last-action" class="muted"></p>
-        <form id="send-review">
-          <label><span data-i="testMessage">Test message</span><textarea name="text" rows="2" required maxlength="4096"></textarea></label>
-          <button type="submit" data-i="review">Review test send</button>
-        </form>
-        <div id="review" class="review" hidden>
-          <p><span data-i="selectedRoom">Authorized room ID</span> <strong id="review-room"></strong></p>
-          <pre id="review-text"></pre>
-          <div class="actions"><button class="primary" id="submit-write" data-i="sendOnce">Send exactly once</button><button id="dismiss-review" data-i="decline">Decline</button></div>
-        </div>
-        <div class="actions"><button id="resolve-write" hidden data-i="resolveWrite">Resolve uncertain test send</button></div>
-        </details>
       </section>
     </section>
     <section id="rooms" class="view" hidden>

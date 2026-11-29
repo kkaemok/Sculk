@@ -13,6 +13,7 @@ fn fixture() -> (Arc<Job>, mpsc::Receiver<Request>) {
 fn fixture_with_room(room: Option<RoomId>) -> (Arc<Job>, mpsc::Receiver<Request>) {
     let (stop, _) = watch::channel(false);
     let (reload, _) = watch::channel(0);
+    let (runtime_stop, _) = watch::channel(false);
     let (requests, receiver) = mpsc::channel(1);
     (
         Arc::new(Job {
@@ -26,6 +27,7 @@ fn fixture_with_room(room: Option<RoomId>) -> (Arc<Job>, mpsc::Receiver<Request>
             active: false.into(),
             done: false.into(),
             stop,
+            runtime_stop,
             reload,
             requests,
             details: Mutex::new(Details::default()),
@@ -280,4 +282,15 @@ async fn probe_sends_ping_before_activation() {
         }
     }
     session.disconnect_checked().await.unwrap();
+}
+
+#[test]
+fn runtime_stop_does_not_cancel_account() {
+    let (job, _) = fixture();
+    assert!(job.stop_runtime(7).is_err());
+    job.active.store(true, Ordering::Release);
+    assert!(job.stop_runtime(8).is_err());
+    job.stop_runtime(7).unwrap();
+    assert!(*job.runtime_stop.borrow());
+    assert!(!*job.stop.borrow());
 }

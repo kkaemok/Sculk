@@ -645,12 +645,6 @@ async fn route(state: Arc<State>, request: Request) -> Api<Response> {
             }
             let job = job(&state)?;
             if input.writes
-                && !job.attested.load(std::sync::atomic::Ordering::Acquire)
-                && input.trigger.is_none()
-            {
-                return Err(ApiError::conflict("profile-attestation-required"));
-            }
-            if input.writes
                 && (!state
                     .runtime_config()
                     .is_ok_and(|config| config.live.enable_write)
@@ -666,6 +660,11 @@ async fn route(state: Arc<State>, request: Request) -> Api<Response> {
                 },
             )?;
             json!({"started":true})
+        }
+        "/api/runtime/stop" => {
+            confirm(parse(request).await?)?;
+            job(&state)?.stop_runtime(user.epoch)?;
+            json!({"stopping":true})
         }
         "/api/scripts/open" => {
             let input: OpenScript = parse(request).await?;
@@ -742,6 +741,35 @@ async fn route(state: Arc<State>, request: Request) -> Api<Response> {
         _ => return Err(ApiError(StatusCode::NOT_FOUND, "not-found")),
     };
     Ok(Json(result).into_response())
+}
+
+fn runtime_failure(error: &sculk_auth_client::Failure) -> &'static str {
+    use sculk_client::{managed, synchronization};
+    if let Some(error) = error.downcast_ref::<crate::live::RuntimeError>() {
+        return error.diagnostic().0;
+    }
+    if let Some(error) = error.downcast_ref::<managed::Error>() {
+        return match error {
+            managed::Error::Sync(synchronization::Error::UnsupportedSchema) => "room-sync-schema-unsupported",
+            managed::Error::Sync(synchronization::Error::InvalidResponse) => "room-sync-response-invalid",
+            managed::Error::Sync(synchronization::Error::Storage) => "checkpoint-storage-failed",
+            _ => "room-runtime-connection-failed",
+        };
+    }
+    match error.to_string().as_str() {
+        "script compilation failed" => "script-compilation-failed",
+        "live.checkpoint_dir is required" => "checkpoint-directory-not-configured",
+        "cannot create private live state directory" => "checkpoint-directory-unavailable",
+        "operator-write-policy-denied" => "operator-write-policy-denied",
+        _ => {
+            let category = sculk_auth_client::failure_category(error);
+            if category == "local-validation-or-operation" {
+                "bot-setup-or-runtime-failed"
+            } else {
+                category
+            }
+        }
+    }
 }
 
 fn job(state: &State) -> Api<Arc<session::Job>> {
