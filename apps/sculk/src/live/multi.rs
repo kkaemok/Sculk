@@ -664,11 +664,25 @@ mod tests {
                 wait_boundary(path, 1).await;
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
-            let receipt = rooms.queue_test(second, Zeroizing::new("test message".into())).unwrap();
+            let receipt = rooms
+                .queue_test(second, Zeroizing::new("test message".into()))
+                .unwrap();
             let write = receive(&mut peer, "WRITE").await;
-            assert_eq!(write.document().unwrap().get_i64("chatId").unwrap(), second.get());
-            assert_eq!(write.document().unwrap().get_str("msg").unwrap(), "test message");
-            peer.send(packet(write.id, "WRITE", doc! {"chatId":second.get(),"logId":3_i64,"sendAt":11_i64})).await.unwrap();
+            assert_eq!(
+                write.document().unwrap().get_i64("chatId").unwrap(),
+                second.get()
+            );
+            assert_eq!(
+                write.document().unwrap().get_str("msg").unwrap(),
+                "test message"
+            );
+            peer.send(packet(
+                write.id,
+                "WRITE",
+                doc! {"chatId":second.get(),"logId":3_i64,"sendAt":11_i64},
+            ))
+            .await
+            .unwrap();
             assert_eq!(receipt.await.unwrap(), "acknowledged");
             rooms.toggle(second, false).unwrap();
             tokio::time::timeout(Duration::from_secs(2), async {

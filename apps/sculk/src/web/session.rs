@@ -985,24 +985,47 @@ impl Job {
                 // Enrich all returned rooms concurrently with a bounded request window.
                 use futures_util::{stream, StreamExt};
                 let _ = tokio::time::timeout(Duration::from_secs(30), async {
-                    let mut pending = stream::iter(listing.rooms.iter().enumerate().map(|(index, summary)| {
-                        let cancel = cancel.clone();
-                        async move {
-                            if *cancel.borrow() { return (index, None); }
-                            let details = tokio::time::timeout(Duration::from_secs(4), session.room_details(summary.id)).await;
-                            let Ok(Ok(details)) = details else { return (index, None); };
-                            let name = if details.name.is_some() {
-                                details.name
-                            } else if let Some(link) = details.link {
-                                tokio::time::timeout(Duration::from_secs(3), session.open_link_info(link)).await.ok().and_then(|value| value.ok()).flatten().map(|link| link.name)
-                            } else { None };
-                            (index, name)
-                        }
-                    })).buffer_unordered(4);
+                    let mut pending =
+                        stream::iter(listing.rooms.iter().enumerate().map(|(index, summary)| {
+                            let cancel = cancel.clone();
+                            async move {
+                                if *cancel.borrow() {
+                                    return (index, None);
+                                }
+                                let details = tokio::time::timeout(
+                                    Duration::from_secs(4),
+                                    session.room_details(summary.id),
+                                )
+                                .await;
+                                let Ok(Ok(details)) = details else {
+                                    return (index, None);
+                                };
+                                let name = if details.name.is_some() {
+                                    details.name
+                                } else if let Some(link) = details.link {
+                                    tokio::time::timeout(
+                                        Duration::from_secs(3),
+                                        session.open_link_info(link),
+                                    )
+                                    .await
+                                    .ok()
+                                    .and_then(|value| value.ok())
+                                    .flatten()
+                                    .map(|link| link.name)
+                                } else {
+                                    None
+                                };
+                                (index, name)
+                            }
+                        }))
+                        .buffer_unordered(4);
                     while let Some((index, name)) = pending.next().await {
-                        if let Some(name) = name { rooms[index]["name"] = json!(name); }
+                        if let Some(name) = name {
+                            rooms[index]["name"] = json!(name);
+                        }
                     }
-                }).await;
+                })
+                .await;
                 if let Ok(mut details) = self.details.lock() {
                     details.rooms = Some(json!({
                         "rooms":rooms,"complete":listing.status.is_ok(),

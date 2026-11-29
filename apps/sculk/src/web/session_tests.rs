@@ -45,14 +45,26 @@ async fn running_test_review_is_bound_to_the_requested_room() {
     let (job, _) = fixture();
     let first = job.room().unwrap();
     let second = RoomId::new(9_007_199_254_740_994).unwrap();
-    let rooms = multi::Rooms::new(vec![first, second]).unwrap().with_writes(true);
+    let rooms = multi::Rooms::new(vec![first, second])
+        .unwrap()
+        .with_writes(true);
     rooms.set_active(vec![first, second]);
     *job.room_control.lock().unwrap() = Some(rooms.clone());
     job.phase("running");
-    let preview = job.review(7, Zeroizing::new("test".into()), Some(second)).unwrap();
+    let preview = job
+        .review(7, Zeroizing::new("test".into()), Some(second))
+        .unwrap();
     assert_eq!(preview["room"], second.get().to_string());
-    assert!(job.review(8, Zeroizing::new("test".into()), Some(second)).is_err());
-    assert!(job.review(7, Zeroizing::new("test".into()), Some(RoomId::new(42).unwrap())).is_err());
+    assert!(job
+        .review(8, Zeroizing::new("test".into()), Some(second))
+        .is_err());
+    assert!(job
+        .review(
+            7,
+            Zeroizing::new("test".into()),
+            Some(RoomId::new(42).unwrap())
+        )
+        .is_err());
     job.submit(7, preview["ticket"].as_str().unwrap()).unwrap();
     let request = rooms.next_test().await.unwrap();
     assert_eq!(request.room, second);
