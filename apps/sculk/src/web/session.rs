@@ -20,7 +20,7 @@ use std::{
     io,
     pin::Pin,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex, OnceLock,
     },
     time::{Duration, Instant},
@@ -97,7 +97,8 @@ impl Default for Details {
 }
 
 pub struct Job {
-    pub owner: u64,
+    owner: AtomicU64,
+    verified: AtomicBool,
     room: OnceLock<RoomId>,
     started: Instant,
     pub profile_stamp: [u8; 32],
@@ -167,7 +168,8 @@ impl Coordinator {
         let monitor = Monitor::new(128).map_err(|_| ApiError::internal())?;
         prepared.monitor(monitor.clone());
         let job = Arc::new(Job {
-            owner,
+            owner: AtomicU64::new(owner),
+            verified: AtomicBool::new(false),
             room: room.map_or_else(OnceLock::new, OnceLock::from),
             started: Instant::now(),
             profile_stamp,
@@ -237,15 +239,34 @@ impl Job {
     }
 
     pub fn cancel_untransferred(&self, epoch: u64) {
-        if self.owner == epoch && !self.active.load(Ordering::Acquire) {
-            self.cancel();
+        if self.owner.load(Ordering::Acquire) == epoch {
+            if self.verified.load(Ordering::Acquire) {
+                if let Ok(mut details) = self.details.lock() {
+                    details.review.take();
+                }
+            } else {
+                self.cancel();
+            }
+        }
+    }
+
+    // Called only after a fresh successful administrator login. The console
+    // is single-admin; a rotated web session may manage the verified account.
+    pub(super) fn claim_verified(&self, epoch: u64) {
+        if self.verified.load(Ordering::Acquire) && !self.done.load(Ordering::Acquire)
+            && !*self.stop.borrow()
+        {
+            if let Ok(mut details) = self.details.lock() {
+                details.review.take();
+                self.owner.store(epoch, Ordering::Release);
+            }
         }
     }
 
     async fn watch_owner(&self, admin: &Admin) {
         loop {
             tokio::time::sleep(Duration::from_secs(1)).await;
-            if !self.active.load(Ordering::Acquire) && !admin.active(self.owner) {
+            if !self.verified.load(Ordering::Acquire) && !admin.active(self.owner.load(Ordering::Acquire)) {
                 return;
             }
         }
@@ -304,7 +325,7 @@ impl Job {
     }
 
     fn check_owner(&self, epoch: u64) -> std::result::Result<(), ApiError> {
-        if self.owner != epoch || self.done.load(Ordering::Acquire) || *self.stop.borrow() {
+        if self.owner.load(Ordering::Acquire) != epoch || self.done.load(Ordering::Acquire) || *self.stop.borrow() {
             return Err(ApiError::conflict("no-operation-owned-by-this-session"));
         }
         Ok(())
@@ -502,8 +523,8 @@ impl Job {
             "action": details.action, "outcome": details.outcome, "busy": details.busy,
             "server_status": details.server_status, "http_status": details.http_status,
             "denied_port": details.denied_port,
-            "owner": epoch == self.owner, "registration": epoch == self.owner && details.registration.is_some(),
-            "challenge_available": epoch == self.owner && details.challenge.is_some(),
+            "owner": epoch == self.owner.load(Ordering::Acquire), "registration": epoch == self.owner.load(Ordering::Acquire) && details.registration.is_some(),
+            "challenge_available": epoch == self.owner.load(Ordering::Acquire) && details.challenge.is_some(),
             "running": self.active.load(Ordering::Acquire) && !self.done.load(Ordering::Acquire),
             "attested": self.attested.load(Ordering::Acquire),
             "runtime": &*runtime
@@ -621,7 +642,7 @@ impl Job {
         receiver: mpsc::Receiver<Request>,
         cancel: watch::Receiver<bool>,
     ) -> Result<()> {
-        if !state.admin.active(self.owner) {
+        if !state.admin.active(self.owner.load(Ordering::Acquire)) {
             return Ok(());
         }
         self.phase("authenticating");
@@ -635,6 +656,7 @@ impl Job {
                 tokio::time::timeout(Duration::from_secs(6), session.disconnect_checked()).await;
             return Err(error);
         }
+        self.verified.store(true, Ordering::Release);
         self.probe(state, authorized, session, receiver, cancel)
             .await
     }
@@ -645,7 +667,7 @@ impl Job {
         user_id: u64,
         cancel: &watch::Receiver<bool>,
     ) -> Result<()> {
-        if *cancel.borrow() || !state.admin.active(self.owner) {
+        if *cancel.borrow() || !state.admin.active(self.owner.load(Ordering::Acquire)) {
             return Err("account selection cancelled".into());
         }
         if !(1..=i64::MAX as u64).contains(&user_id) {
@@ -739,7 +761,10 @@ impl Job {
                         },
                         request = requests.recv() => match request { Some(value) => value, None => return Ok(None) },
                     };
-                    if !state.admin.active(self.owner) { return Ok(None); }
+                    if !state.admin.active(self.owner.load(Ordering::Acquire)) {
+                        self.complete_action("management", "administrator-session-required");
+                        continue;
+                    }
                     match request {
                         Request::Rooms => self.list_rooms(&session, cancel.clone()).await,
                         Request::Select(room) => {
@@ -867,7 +892,7 @@ impl Job {
                     continue;
                 }
             };
-            if *cancel.borrow() || !state.admin.active(self.owner) {
+            if *cancel.borrow() {
                 let _ = tokio::time::timeout(Duration::from_secs(6), session.disconnect_checked())
                     .await;
                 return Ok(());
@@ -932,7 +957,7 @@ impl Job {
                 .room_control
                 .lock()
                 .map_err(|_| "room control unavailable")? = None;
-            if *cancel.borrow() || !state.admin.active(self.owner) {
+            if *cancel.borrow() {
                 return result;
             }
             let reason = match &result {
@@ -1050,7 +1075,7 @@ impl Job {
             return Err("room is already selected".into());
         }
         let details = self.verify_room(session, room, cancel.clone()).await?;
-        if *cancel.borrow() || !state.admin.active(self.owner) {
+        if *cancel.borrow() || !state.admin.active(self.owner.load(Ordering::Acquire)) {
             return Err("room selection cancelled".into());
         }
         let bytes = state.files.private.read(PROFILE, 16_384)?;

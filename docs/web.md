@@ -176,3 +176,7 @@ Normal live runs (web and CLI) no longer automatically request SYNCMSG, includin
 ### Room management
 
 The Rooms view presents listed account rooms equally, with name, exact ID, member count when available, and an enable switch. Overview displays the selected or active room identities before a bot start. Advanced connection settings can save up to 16 operating room IDs separately from authentication in the private `web-rooms.json` file; this preference is not authorization. Login still works with no configured operating rooms. Test sends require explicit review of a target room and exact message; during normal bot operation they are serialized through the active shared session, existing rate policy, and the durable test-write ledger. Read-only or disabled rooms cannot receive runtime test sends. Uncertain writes must be reconciled before another test.
+
+### Independent account and management lifetimes
+
+Once account identity is verified, closing the browser, signing out, or the administrator cookie expiring does not cancel the account job or the running bot. A fresh administrator login takes over the verified job; previous session review tickets are discarded. Stop bot suspends scripts without disconnecting the account. Disconnect account cancels both. Incomplete authentication and registration still require the original administrator session. Process shutdown and provider-enforced authentication failures can terminate the account connection; no account password is persisted.

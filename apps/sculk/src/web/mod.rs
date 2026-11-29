@@ -426,6 +426,11 @@ async fn route(state: Arc<State>, request: Request) -> Api<Response> {
             Denial::Busy | Denial::Limited => ApiError::limited(),
             Denial::Storage => ApiError::internal(),
         })?;
+        if let Some(principal) = state.admin.check(&login.token, None) {
+            if let Some(job) = state.coordinator.get() {
+                job.claim_verified(principal.epoch);
+            }
+        }
         let cookie = state.origin.cookie(&login.token, login.seconds);
         return Ok(([(header::SET_COOKIE, cookie)], Json(json!({"ok":true}))).into_response());
     }

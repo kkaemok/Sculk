@@ -12,7 +12,7 @@ const ko = {
   accountExplanation:"본인 계정과 명시적으로 승인한 채팅방만 사용하세요. 비밀번호는 현재 실행에서만 사용합니다.",
   email:"계정 이메일", accountPassword:"카카오톡 비밀번호", selectedRoom:"승인한 채팅방 ID", optionalRoom:"채팅방 ID (선택, 로그인 후 선택 가능)", profile:"프로토콜 프로필",
   approveAccount:"설정한 본인 계정에 접근하도록 승인합니다.", approveRoom:"표시된 채팅방의 확인을 승인합니다.",
-  connect:"인증 시작", stop:"세션 중지", registerTitle:"기기 등록",
+  connect:"인증 시작", stop:"인증 해제", registerTitle:"기기 등록",
   registerInfo:"승인한 기기인지 확인하세요. 코드가 표시되면 공식 카카오톡 앱에서 등록을 완료하세요.",
   register:"기기 등록 승인", decline:"취소", controlledTests:"봇", receive:"메시지 수신 테스트",
   attest:"테스트 결과 기록", testMessage:"메시지 전송 테스트", review:"테스트 메시지 보내기", sendOnce:"전송",
@@ -534,7 +534,7 @@ on("account",async () => {
   await api("/api/account/start",fields); await poll();
 },"submit");
 for (const [id,path] of [
-  ["cancel","/api/account/cancel"],["register-yes","/api/account/register"],["receive","/api/test/receive"],
+  ["register-yes","/api/account/register"],["receive","/api/test/receive"],
   ["members","/api/rooms/members"],["list-rooms","/api/rooms/list"],["attest","/api/profile/attest"],
   ["preflight","/api/preflight"],
 ]) {
@@ -545,6 +545,10 @@ for (const [id,path] of [
     await poll();
   });
 }
+on("cancel",async () => {
+  if (!ask("Disconnect the KakaoTalk account and stop its bot?","카카오톡 인증을 해제하고 봇을 중지할까요?")) return;
+  await api("/api/account/cancel",{confirm:true}); await poll();
+});
 on("register-no",async () => { await api("/api/account/register",{confirm:false}); await poll(); });
 on("resolve-write",async () => {
   if (ask("Confirm that you reconciled the uncertain attempt outside Sculk. No message will be sent.","결과가 불명확한 전송을 외부에서 확인했습니까? 메시지를 다시 보내지 않습니다.")) {

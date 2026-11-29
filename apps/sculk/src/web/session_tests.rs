@@ -17,7 +17,8 @@ fn fixture_with_room(room: Option<RoomId>) -> (Arc<Job>, mpsc::Receiver<Request>
     let (requests, receiver) = mpsc::channel(1);
     (
         Arc::new(Job {
-            owner: 7,
+            owner: AtomicU64::new(7),
+            verified: AtomicBool::new(false),
             room: room.map_or_else(OnceLock::new, OnceLock::from),
             started: Instant::now(),
             profile_stamp: [0; 32],
@@ -380,4 +381,34 @@ fn multi_room_scope_requires_listed_ids_and_owner() {
         .diagnostics(None)
         .to_string()
         .contains(&other.get().to_string()));
+}
+
+#[test]
+fn verified_account_survives_console_logout_and_new_admin_session() {
+    let (job, _) = fixture();
+    job.verified.store(true, Ordering::Release);
+    job.phase("ready");
+    job.review(7, Zeroizing::new("test".into()), None).unwrap();
+    job.cancel_untransferred(7);
+    assert!(!*job.stop.borrow());
+    assert!(job.details.lock().unwrap().review.is_none());
+    job.begin_runtime(false);
+    job.cancel_untransferred(7);
+    assert!(job.running());
+    job.claim_verified(8);
+    assert!(job.private_status(7).is_err());
+    assert!(job.private_status(8).is_ok());
+    job.stop_runtime(8).unwrap();
+    assert!(!*job.stop.borrow());
+    job.cancel();
+    assert!(*job.stop.borrow());
+}
+
+#[test]
+fn unverified_registration_cannot_be_transferred() {
+    let (job, _) = fixture();
+    job.claim_verified(8);
+    assert!(job.private_status(8).is_err());
+    job.cancel_untransferred(7);
+    assert!(*job.stop.borrow());
 }
