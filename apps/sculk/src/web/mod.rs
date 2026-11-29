@@ -651,7 +651,9 @@ async fn route(state: Arc<State>, request: Request) -> Api<Response> {
                 return Err(ApiError::conflict("profile-attestation-required"));
             }
             if input.writes
-                && (!state.runtime_config().is_ok_and(|config| config.live.enable_write)
+                && (!state
+                    .runtime_config()
+                    .is_ok_and(|config| config.live.enable_write)
                     || session::pending_test(&state.files).unwrap_or(true))
             {
                 return Err(ApiError::conflict("operator-write-policy-denied"));
@@ -949,15 +951,16 @@ fn reset_profile_room(state: &State) -> Api {
             .map_err(|_| ApiError::internal())?
             .running
     {
-        return Err(ApiError::conflict("stop-network-operation-before-editing-profile"));
+        return Err(ApiError::conflict(
+            "stop-network-operation-before-editing-profile",
+        ));
     }
     let bytes = state
         .files
         .private
         .read(PROFILE, 16_384)
         .map_err(|_| ApiError::unavailable("private-profile-unavailable"))?;
-    let mut profile: Value =
-        serde_json::from_slice(&bytes).map_err(|_| ApiError::internal())?;
+    let mut profile: Value = serde_json::from_slice(&bytes).map_err(|_| ApiError::internal())?;
     profile["test_room_id"] = Value::Null;
     profile["profile_validated"] = Value::Bool(false);
     profile["validated_protocol_profile"] = Value::Null;

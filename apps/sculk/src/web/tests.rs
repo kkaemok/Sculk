@@ -473,7 +473,6 @@ fn panel_egg_matches_install_script_and_has_no_credential_variables() {
     }));
 }
 
-
 #[tokio::test]
 async fn reference_preset_requires_explicit_consent_and_does_not_replace_profile() {
     let fixture = Fixture::open().await;

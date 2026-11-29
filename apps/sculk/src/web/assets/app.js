@@ -193,7 +193,7 @@ function draw() {
   q("resolve-write").hidden = !status.unresolved_test_write;
   q("controlled-tests").hidden = !["ready","running","controlled-command"].includes(operation?.phase) && !status.unresolved_test_write;
   const ready = operation?.phase === "ready" && operation.owner && !operation.busy;
-  const pending = operation && !["failed","disconnected"].includes(operation.phase);
+  const pending = operation && !["failed","disconnected","reauthorization-required"].includes(operation.phase);
   q("reset-room").hidden = !profile?.test_room_id || Boolean(pending);
   q("account").querySelector('button[type="submit"]').disabled = Boolean(pending);
   q("cancel").disabled = !pending;
