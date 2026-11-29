@@ -21,7 +21,7 @@ pub(super) struct Files {
 pub(crate) struct Folder(File);
 
 impl Folder {
-    fn open(path: &Path) -> Result<Self> {
+    pub(crate) fn open(path: &Path) -> Result<Self> {
         let absolute = std::path::absolute(path)?;
         let mut dir = fs::open(
             "/",

@@ -771,7 +771,7 @@ impl Job {
                             self.complete_action("receive", outcome);
                         }
                         Request::Send(room, text) => {
-                            let result = if self.verify_room(&session, room, cancel.clone()).await.is_ok() {
+                            let result = if Some(room) == self.room() || self.verify_room(&session, room, cancel.clone()).await.is_ok() {
                                 self.send_once(&state.files, &session, room, &text, cancel.clone()).await
                             } else { "room-verification-failed" };
                             if let Ok(mut details) = self.details.lock() {
@@ -974,7 +974,7 @@ impl Job {
         self.progress.stage.set(Stage::RoomPage);
         let listing = tokio::time::timeout(
             Duration::from_secs(25),
-            session.list_rooms(4, 128, cancel.clone()),
+            session.list_rooms(20, 512, cancel.clone()),
         )
         .await;
         let status = match listing {
@@ -982,18 +982,27 @@ impl Job {
                 let mut rooms: Vec<_> = listing.rooms.iter().map(|room| json!({
                     "id":room.id.get().to_string(), "type":room.kind, "member_count":room.active_members,
                 })).collect();
-                // CHATINFO names are optional. Bound enrichment independently of pagination.
-                let _ = tokio::time::timeout(Duration::from_secs(12), async {
-                    for (summary, value) in listing.rooms.iter().zip(&mut rooms).take(32) {
-                        if *cancel.borrow() {
-                            break;
+                // Enrich all returned rooms concurrently with a bounded request window.
+                use futures_util::{stream, StreamExt};
+                let _ = tokio::time::timeout(Duration::from_secs(30), async {
+                    let mut pending = stream::iter(listing.rooms.iter().enumerate().map(|(index, summary)| {
+                        let cancel = cancel.clone();
+                        async move {
+                            if *cancel.borrow() { return (index, None); }
+                            let details = tokio::time::timeout(Duration::from_secs(4), session.room_details(summary.id)).await;
+                            let Ok(Ok(details)) = details else { return (index, None); };
+                            let name = if details.name.is_some() {
+                                details.name
+                            } else if let Some(link) = details.link {
+                                tokio::time::timeout(Duration::from_secs(3), session.open_link_info(link)).await.ok().and_then(|value| value.ok()).flatten().map(|link| link.name)
+                            } else { None };
+                            (index, name)
                         }
-                        if let Ok(details) = session.room_details(summary.id).await {
-                            value["name"] = json!(details.name);
-                        }
+                    })).buffer_unordered(4);
+                    while let Some((index, name)) = pending.next().await {
+                        if let Some(name) = name { rooms[index]["name"] = json!(name); }
                     }
-                })
-                .await;
+                }).await;
                 if let Ok(mut details) = self.details.lock() {
                     details.rooms = Some(json!({
                         "rooms":rooms,"complete":listing.status.is_ok(),

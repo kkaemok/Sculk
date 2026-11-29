@@ -4,10 +4,10 @@ use std::sync::Mutex;
 use tokio::sync::{mpsc, oneshot};
 use zeroize::Zeroizing;
 
-struct TestSend {
-    room: RoomId,
-    text: Zeroizing<String>,
-    result: oneshot::Sender<&'static str>,
+pub(crate) struct TestSend {
+    pub(crate) room: RoomId,
+    pub(crate) text: Zeroizing<String>,
+    pub(crate) result: oneshot::Sender<&'static str>,
 }
 
 #[derive(Clone)]
@@ -65,7 +65,7 @@ impl Rooms {
             .map_err(|_| "test-send-unavailable")?;
         Ok(receiver)
     }
-    async fn next_test(&self) -> Option<TestSend> {
+    pub(crate) async fn next_test(&self) -> Option<TestSend> {
         self.test_receiver.lock().await.recv().await
     }
     pub(crate) fn toggle(&self, room: RoomId, enabled: bool) -> Result<()> {
@@ -99,7 +99,7 @@ impl Rooms {
             .collect::<Vec<_>>())
     }
 
-    fn set_active(&self, rooms: Vec<RoomId>) {
+    pub(crate) fn set_active(&self, rooms: Vec<RoomId>) {
         *self
             .active
             .lock()
@@ -591,13 +591,14 @@ mod tests {
     #[tokio::test]
     async fn shared_session_routes_two_rooms_and_toggles_without_relogin() {
         let root = tempfile::tempdir().unwrap();
+        let private = crate::web::Folder::open(root.path()).unwrap();
         let first = RoomId::new(9_007_199_254_740_993).unwrap();
         let second = RoomId::new(9_007_199_254_740_994).unwrap();
         let paths = [root.path().join("first"), root.path().join("second")];
         let progress = Progress::default();
         let (stop, cancel) = watch::channel(false);
         let (session, mut peer) = connect_pair(cancel.clone(), Duration::from_secs(30)).await;
-        let rooms = Rooms::new(vec![first, second]).unwrap();
+        let rooms = Rooms::new(vec![first, second]).unwrap().with_writes(true);
         let mut group = Group {
             runners: Vec::new(),
             control: RunControl {
@@ -610,7 +611,7 @@ mod tests {
             },
             rooms: rooms.clone(),
             generation: 1,
-            test_dir: None,
+            test_dir: Some(&private),
         };
         for (room, path) in [first, second].into_iter().zip(&paths) {
             let state = State::open(room, path, true, 1, None).unwrap();
@@ -663,6 +664,12 @@ mod tests {
                 wait_boundary(path, 1).await;
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
+            let receipt = rooms.queue_test(second, Zeroizing::new("test message".into())).unwrap();
+            let write = receive(&mut peer, "WRITE").await;
+            assert_eq!(write.document().unwrap().get_i64("chatId").unwrap(), second.get());
+            assert_eq!(write.document().unwrap().get_str("msg").unwrap(), "test message");
+            peer.send(packet(write.id, "WRITE", doc! {"chatId":second.get(),"logId":3_i64,"sendAt":11_i64})).await.unwrap();
+            assert_eq!(receipt.await.unwrap(), "acknowledged");
             rooms.toggle(second, false).unwrap();
             tokio::time::timeout(Duration::from_secs(2), async {
                 while rooms.status()[1]["active"] != false {

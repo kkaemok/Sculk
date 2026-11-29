@@ -41,6 +41,28 @@ fn fixture_with_room(room: Option<RoomId>) -> (Arc<Job>, mpsc::Receiver<Request>
 }
 
 #[tokio::test]
+async fn running_test_review_is_bound_to_the_requested_room() {
+    let (job, _) = fixture();
+    let first = job.room().unwrap();
+    let second = RoomId::new(9_007_199_254_740_994).unwrap();
+    let rooms = multi::Rooms::new(vec![first, second]).unwrap().with_writes(true);
+    rooms.set_active(vec![first, second]);
+    *job.room_control.lock().unwrap() = Some(rooms.clone());
+    job.phase("running");
+    let preview = job.review(7, Zeroizing::new("test".into()), Some(second)).unwrap();
+    assert_eq!(preview["room"], second.get().to_string());
+    assert!(job.review(8, Zeroizing::new("test".into()), Some(second)).is_err());
+    assert!(job.review(7, Zeroizing::new("test".into()), Some(RoomId::new(42).unwrap())).is_err());
+    job.submit(7, preview["ticket"].as_str().unwrap()).unwrap();
+    let request = rooms.next_test().await.unwrap();
+    assert_eq!(request.room, second);
+    assert_eq!(&*request.text, "test");
+    request.result.send("acknowledged").unwrap();
+    tokio::task::yield_now().await;
+    assert_eq!(job.status(7)["outcome"], "acknowledged");
+}
+
+#[tokio::test]
 async fn browser_registration_is_private_single_use_and_cancellable() {
     let (job, _) = fixture();
     let (stop, cancel) = watch::channel(false);
@@ -171,7 +193,7 @@ async fn browser_review_binds_text_and_room_and_uncertain_tls_write_cannot_resen
             assert!(!job.progress.milestones().write_acknowledged);
             assert!(pending_test(&files).unwrap());
             assert_eq!(
-                job.send_once(&files, &session, "second write", cancel)
+                job.send_once(&files, &session, room, "second write", cancel)
                     .await,
                 "unresolved-prior-write"
             );

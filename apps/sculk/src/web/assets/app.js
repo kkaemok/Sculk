@@ -247,12 +247,13 @@ function draw() {
   const listed = new Map((listing?.rooms || []).map(item => [String(item.id), item]));
   if (room?.id) listed.set(String(room.id), {...listed.get(String(room.id)), ...room});
   for (const entry of runtimeRooms) if (!listed.has(entry.id)) listed.set(entry.id, entry);
+  for (const id of savedRooms) if (!listed.has(id)) listed.set(id,{id,unverified:true});
   const labelFor = item => item.name || text("Room ","채팅방 ") + item.id;
   const target = q("send-review").elements.room;
   const previousTarget = target.value;
   const targets = [...listed.values()].filter(item => operation?.running
     ? runtimeRooms.some(entry => entry.id === String(item.id) && entry.test_allowed)
-    : operation?.phase === "ready");
+    : operation?.phase === "ready" && !item.unverified);
   target.replaceChildren();
   for (const item of targets) {
     const option = document.createElement("option");
@@ -287,12 +288,12 @@ function draw() {
       state.className = "room-state";
       fill(title,labelFor(item));
       fill(meta,[id,item.type,item.member_count == null ? null : item.member_count + text(" members","명")].filter(value => value != null).join(" · "));
-      fill(state,operation?.running
+      fill(state,item.unverified ? text("Not verified","미확인") : operation?.running
         ? (current?.active ? text("Running","실행 중") : current?.enabled ? text("Starting","시작 중") : text("Off","꺼짐"))
         : selected ? text("Selected","선택됨") : text("Off","꺼짐"));
       toggle.type = "checkbox"; toggle.className = "room-switch"; toggle.checked = selected;
       toggle.setAttribute("role","switch"); toggle.setAttribute("aria-label",labelFor(item));
-      toggle.disabled = operation?.running ? !current : !["ready","awaiting-room-selection"].includes(operation?.phase) || Boolean(operation?.busy);
+      toggle.disabled = operation?.running ? !current : item.unverified || !["ready","awaiting-room-selection"].includes(operation?.phase) || Boolean(operation?.busy);
       toggle.addEventListener("change",run(async () => {
         if (discovery) {
           if (!ask("Verify this room? " + id,"이 채팅방을 확인할까요? " + id)) {draw();return;}
@@ -346,7 +347,9 @@ async function poll() {
     if (operation?.phase === "ready" && accountView?.rooms) {
       const available = new Set((accountView.rooms.rooms || []).map(item => String(item.id)));
       if (accountView.selected?.id) available.add(String(accountView.selected.id));
-      chosenRooms = new Set([...chosenRooms].filter(id => available.has(id)));
+      // Keep configured IDs visible even if a partial listing does not include them.
+      // The server still rejects rooms outside the verified account listing.
+      if (accountView.rooms.complete) chosenRooms = new Set([...chosenRooms].filter(id => available.has(id)));
     }
     draw();
   } finally {
