@@ -1,6 +1,10 @@
 #!/bin/bash
 set -euo pipefail
 umask 077
+if [[ "$EUID" == 0 ]]; then
+    echo "Configure the panel runtime to use a non-root UID and GID." >&2
+    exit 1
+fi
 cd /home/container
 binary="./.sculk/current/sculk"
 mode=${SCULK_MODE:-web}

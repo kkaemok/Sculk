@@ -10,7 +10,7 @@
   "description": "Native Rust script bot with optional HTTPS-proxied management. Use a trusted HTTPS reverse proxy and private panel console.",
   "features": [],
   "docker_images": {
-    "Debian (Pterodactyl yolks)": "ghcr.io/pterodactyl/yolks:debian"
+    "Debian (Pelican yolks)": "ghcr.io/pelican-eggs/yolks:debian"
   },
   "file_denylist": [],
   "startup": "exec ./.sculk/current/start",

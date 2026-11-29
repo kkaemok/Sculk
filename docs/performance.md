@@ -1,5 +1,24 @@
 # Performance record
 
+## Optional web management — 2026-11-29
+
+Two locked x86-64 release builds used the same source and default release
+optimization profile. The CLI command idled in the offline console and the
+web command idled before administrator sign-in. The five-second samples
+measured 3,920 KiB CLI RSS and 5,708 KiB web RSS. Neither process advanced CPU
+ticks during that window. A loopback native web start reached the listener in
+4.0 ms. Administrator setup with PBKDF2 took 163 ms wall and about 130 ms CPU.
+Two hundred serial authenticated status requests averaged 0.383 ms wall per
+request without a connected KakaoTalk session.
+
+The release Chromium test reached the listener in 33 ms, saved and validated a
+script in 169 ms including browser interaction, and averaged 5.5 ms per status
+fetch. The tested x86-64 non-root panel-layout container took 17.0 seconds on one
+cold start including Docker CLI and daemon overhead. These samples do not
+measure KakaoTalk authentication resource usage, live throughput while an
+active browser polls, a full panel installation or Oracle hardware.
+[Web verification commands](verification.md)
+
 ## Compiled scripting standard library — 2026-11-29
 
 Comparison against `1aa9353ceb4bc72602dd14a80329f401b4c27306` on the same

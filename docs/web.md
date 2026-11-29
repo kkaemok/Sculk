@@ -21,6 +21,9 @@ enabled = true
 bind = "127.0.0.1"
 port = 8080
 session_timeout_minutes = 30
+
+[live]
+checkpoint_dir = "private/checkpoint"
 ```
 
 Open `http://127.0.0.1:8080` on that machine. Bind loopback only for HTTP. Remote

@@ -1,5 +1,41 @@
 # Verification record
 
+## Web management and hosting-panel deployment — 2026-11-29
+
+Baseline `0b00222fa5eeb2412a3175211a5e8bd903da2e44`. Local measurements use
+x86-64 Linux with Rust 1.100.0.
+
+| Check | Result |
+| --- | --- |
+| Formatting, strict all-target/all-feature Clippy, release build, rustdoc, fuzz-manifest check | Passed |
+| Locked default and all-feature workspace tests | 165 and 252 passed |
+| Web authorization tests | Real loopback HTTP with no peer credential, single-use and expiring bootstrap, login rotation, logout, same-origin policy, session CSRF, filesystem isolation, exact profile IDs and authorized room scope |
+| Local encrypted tests | Existing Android provider tests, browser registration approval and private challenge cancellation, one-use send review, TLS WRITE ACK and ambiguous delivery, device ownership, durable recovery and reload |
+| Chromium | Administrator setup, Korean localization, source editing and compiling, private export, mobile layout, logout and SIGTERM |
+| Local HTTPS reverse proxy | Trust verified against the fixture certificate. Secure cookie and authenticated dashboard passed. Plain traffic with the same Host header was denied. |
+| Deployment | The Egg matches the installation script and the importer schema. The x86-64 standalone container and non-root panel-layout runtime both started and shut down cleanly. Static systemd validation passed. |
+| Dependency audit | Both lockfiles passed with no advisories or warnings in RustSec revision `3eebb903ba6c43f60c57dc0e15fa61eef06231d1`. |
+
+The Rust installer, standalone Debian base and Pelican Debian yolk published
+Linux amd64 and arm64 manifests. The yolk used in the x86-64 panel-layout smoke
+test reported glibc 2.41. A panel administrator must configure a non-root runtime
+UID/GID. In the native architecture workflow the runner builds `sculk` with
+`web` on both architectures. No actual Hydrodactyl installation, AArch64
+container start or KakaoTalk account authentication was performed.
+[Deployment guide](../deploy/hydrodactyl/README.md)
+
+```sh
+cargo test -p sculk --features web --locked web::
+cargo build -p sculk --release --locked --no-default-features
+cargo build -p sculk --release --locked --features web
+NODE_PATH=/path/to/test/node_modules CHROMIUM_PATH=/usr/bin/chromium \
+  node scripts/web-smoke.cjs target/release/sculk
+docker build -f deploy/container/Dockerfile -t sculk-web .
+```
+
+The Chromium test uses Node and Playwright as development tools. Sculk's
+production executable serves its own assets. [Web verification and trust](web.md)
+
 ## Scripting standard library — 2026-11-29
 
 Baseline `1aa9353ceb4bc72602dd14a80329f401b4c27306`. Local verification ran
