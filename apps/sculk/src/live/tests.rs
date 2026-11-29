@@ -25,7 +25,7 @@ fn packet(id: u32, method: &str, body: bson::Document) -> Packet {
     Packet::from_document(id, WireCommand::new(method).unwrap(), &body).unwrap()
 }
 
-async fn connect_pair(cancel: watch::Receiver<bool>, lease: Duration) -> (Session, Peer) {
+pub(super) async fn connect_pair(cancel: watch::Receiver<bool>, lease: Duration) -> (Session, Peer) {
     let (settings, acceptor) = tls_support::tls_pair();
     let (left, right) = tokio::io::duplex(8192);
     let (guest, server) = tokio::join!(
@@ -65,7 +65,7 @@ async fn connect_pair(cancel: watch::Receiver<bool>, lease: Duration) -> (Sessio
     (guest, peer)
 }
 
-async fn receive<T: AsyncRead + AsyncWrite + Unpin>(
+pub(super) async fn receive<T: AsyncRead + AsyncWrite + Unpin>(
     peer: &mut Framed<T, LocoCodec>,
     method: &str,
 ) -> Packet {
@@ -126,7 +126,7 @@ async fn history(peer: &mut Peer, from: i64, through: i64) {
     .unwrap();
 }
 
-async fn wait_boundary(path: &Path, id: i64) {
+pub(super) async fn wait_boundary(path: &Path, id: i64) {
     let path = path.join("checkpoint");
     tokio::time::timeout(Duration::from_secs(2), async {
         loop {
@@ -145,7 +145,7 @@ async fn wait_boundary(path: &Path, id: i64) {
     .unwrap();
 }
 
-fn program(milliseconds: u64) -> Bot {
+pub(super) fn program(milliseconds: u64) -> Bot {
     Compiler::new(Limits {
         handler_time: Duration::from_millis(milliseconds),
         ..Limits::default()
