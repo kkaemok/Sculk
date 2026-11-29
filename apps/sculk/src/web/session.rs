@@ -19,7 +19,7 @@ use std::{
     pin::Pin,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
     },
     time::{Duration, Instant},
 };
@@ -37,6 +37,7 @@ pub struct Coordinator {
 
 pub enum Request {
     Rooms,
+    Select(RoomId),
     Members,
     Receive,
     Send(Zeroizing<String>),
@@ -86,9 +87,10 @@ impl Default for Details {
 
 pub struct Job {
     pub owner: u64,
-    pub room: RoomId,
+    room: OnceLock<RoomId>,
     started: Instant,
     pub profile_stamp: [u8; 32],
+    selected_profile_stamp: OnceLock<[u8; 32]>,
     pub attested: AtomicBool,
     active: AtomicBool,
     pub done: AtomicBool,
@@ -103,7 +105,7 @@ pub struct Job {
 
 pub struct Start {
     pub owner: u64,
-    pub room: RoomId,
+    pub room: Option<RoomId>,
     pub prepared: Prepared,
     pub approval: Approved,
     pub profile_stamp: [u8; 32],
@@ -151,10 +153,11 @@ impl Coordinator {
         prepared.monitor(monitor.clone());
         let job = Arc::new(Job {
             owner,
-            room,
+            room: room.map_or_else(OnceLock::new, OnceLock::from),
             started: Instant::now(),
             profile_stamp,
-            attested: AtomicBool::new(prepared.require_validated_profile().is_ok()),
+            selected_profile_stamp: OnceLock::new(),
+            attested: AtomicBool::new(room.is_some() && prepared.require_validated_profile().is_ok()),
             active: AtomicBool::new(false),
             done: AtomicBool::new(false),
             stop,
@@ -192,6 +195,10 @@ impl Drop for Completion {
 }
 
 impl Job {
+    fn room(&self) -> Option<RoomId> {
+        self.room.get().copied()
+    }
+
     pub fn cancel(&self) {
         self.stop.send_replace(true);
         self.clear_challenge();
@@ -259,7 +266,18 @@ impl Job {
     pub fn enqueue(&self, epoch: u64, request: Request) -> std::result::Result<(), ApiError> {
         self.check_owner(epoch)?;
         let mut details = self.details.lock().map_err(|_| ApiError::internal())?;
-        if details.phase != "ready" || details.busy {
+        let allowed = match &request {
+            Request::Rooms => matches!(details.phase, "ready" | "awaiting-room-selection"),
+            Request::Select(room) => {
+                details.phase == "awaiting-room-selection"
+                    && self.room().is_none()
+                    && details.rooms.as_ref().and_then(|listing| listing["rooms"].as_array()).is_some_and(|rooms| {
+                        rooms.iter().any(|item| item["id"].as_str() == Some(room.get().to_string().as_str()))
+                    })
+            }
+            _ => details.phase == "ready" && self.room().is_some(),
+        };
+        if !allowed || details.busy {
             return Err(ApiError::conflict("selected-room-probe-is-not-idle"));
         }
         self.requests
@@ -283,7 +301,8 @@ impl Job {
             return Err(ApiError::conflict("test-send-unavailable"));
         }
         let token = Zeroizing::new(super::security::token().map_err(|_| ApiError::internal())?);
-        let preview = json!({"room": self.room.get().to_string(),"text":&*text,"ticket":&*token});
+        let room = self.room().ok_or_else(|| ApiError::conflict("select-a-room-first"))?;
+        let preview = json!({"room": room.get().to_string(),"text":&*text,"ticket":&*token});
         details.review = Some(Review {
             token,
             text,
@@ -318,7 +337,8 @@ impl Job {
     pub fn can_attest(&self, epoch: u64, hash: [u8; 32]) -> bool {
         let milestones = self.progress.milestones();
         self.check_owner(epoch).is_ok()
-            && hash == self.profile_stamp
+            && self.room().is_some()
+            && hash == self.selected_profile_stamp.get().copied().unwrap_or(self.profile_stamp)
             && milestones.https_authentication
             && milestones.loginlist
             && milestones.selected_room
@@ -351,7 +371,7 @@ impl Job {
         Ok(json!({
             "challenge":details.challenge.as_deref().map(String::as_str),
             "selected":details.selected, "rooms": details.rooms, "snapshot": details.snapshot,
-            "room_id": self.room.get().to_string()
+            "room_id": self.room().map(|room| room.get().to_string())
         }))
     }
 
@@ -456,23 +476,16 @@ impl Job {
     ) -> Result<()> {
         let mut session_state = session.subscribe();
         let outcome = async {
-            self.progress.stage.set(Stage::RoomSelection);
-            let details = tokio::select! {biased;
-                _ = crate::live::wait_cancel(&mut cancel) => return Ok(None),
-                details = session.room_details(self.room) => details?,
-            };
-            self.progress.completed(Stage::RoomSelection);
-            {
-                let mut shared = self.details.lock().map_err(|_| "room status unavailable")?;
-                shared.selected = Some(json!({
-                    "id":details.info.id.get().to_string(),
-                    "name":details.name,
-                    "type":details.kind.map(|kind|match kind {RoomKind::Named(name)=>Value::from(name),RoomKind::Numeric(code)=>Value::from(code)}),
-                    "member_count":details.info.active_members,
-                    "role":Value::Null,
-                }));
+            if let Some(room) = self.room() {
+                let details = self.verify_room(&session, room, cancel.clone()).await?;
+                self.progress.completed(Stage::RoomSelection);
+                self.details.lock().map_err(|_| "room status unavailable")?.selected = Some(details);
+                self.phase("ready");
+            } else {
+                self.phase("listing-rooms");
+                self.list_rooms(&session, cancel.clone()).await;
+                self.phase("awaiting-room-selection");
             }
-            self.phase("ready");
             loop {
                 let request = tokio::select! { biased;
                     _ = crate::live::wait_cancel(&mut cancel) => return Ok(None),
@@ -494,28 +507,18 @@ impl Job {
                 };
                 if !state.admin.active(self.owner) { return Ok(None); }
                 match request {
-                    Request::Rooms => {
-                        self.progress.stage.set(Stage::RoomPage);
-                        let listing = tokio::time::timeout(Duration::from_secs(25), session.list_rooms(4, 128, cancel.clone())).await;
-                        let status = match listing {
-                            Ok(Ok(listing)) => {
-                                let rooms: Vec<_> = listing.rooms.into_iter().map(|room| json!({
-                                    "id":room.id.get().to_string(), "type":room.kind, "member_count":room.active_members,
-                                })).collect();
-                                if let Ok(mut details) = self.details.lock() {
-                                    details.rooms = Some(json!({
-                                        "rooms":rooms,"complete":listing.status.is_ok(),
-                                        "limit":listing.status.err().map(|limit| format!("{limit:?}")),
-                                    }));
-                                }
-                                "passed"
-                            },
-                            _ => "read-failed",
-                        };
-                        self.complete_action("room-list",status);
+                    Request::Rooms => self.list_rooms(&session, cancel.clone()).await,
+                    Request::Select(room) => {
+                        let result = self.select_room(&state, &session, room, cancel.clone()).await;
+                        self.complete_action("room-selection", if result.is_ok() { "passed" } else { "read-failed" });
+                        if result.is_ok() {
+                            self.phase("ready");
+                        } else if self.room().is_some() {
+                            return Err("room selection could not be completed safely".into());
+                        }
                     }
                     Request::Members => {
-                        let results = tokio::time::timeout(Duration::from_secs(25), session.room_member_snapshot(self.room, cancel.clone())).await;
+                        let results = tokio::time::timeout(Duration::from_secs(25), session.room_member_snapshot(self.room().ok_or("selected room required")?, cancel.clone())).await;
                         let status = match results {
                             Ok(Ok(snapshot)) => {
                                 let (complete, count, expected, reason) = match snapshot {
@@ -533,7 +536,7 @@ impl Job {
                     }
                     Request::Receive => {
                         let received = sculk_auth_client::validation::receive_one(
-                            &session, self.room, Duration::from_secs(35), cancel.clone(), &self.progress,
+                            &session, self.room().ok_or("selected room required")?, Duration::from_secs(35), cancel.clone(), &self.progress,
                         ).await;
                         self.complete_action("receive", match received {
                             Ok(()) => "passed",
@@ -567,7 +570,7 @@ impl Job {
         let state_for_setup = state.clone();
         let single = trigger.is_some();
         let vetted = self.attested.load(Ordering::Acquire);
-        let room = self.room;
+        let room = self.room().ok_or("selected room required")?;
         let setup = tokio::task::spawn_blocking(move || {
             let config = state_for_setup.runtime_config()?;
             if !vetted && !single {
@@ -643,6 +646,100 @@ impl Job {
             .await
     }
 
+    async fn verify_room(
+        &self,
+        session: &Session,
+        room: RoomId,
+        mut cancel: watch::Receiver<bool>,
+    ) -> Result<Value> {
+        self.progress.stage.set(Stage::RoomSelection);
+        let details = tokio::select! {
+            biased;
+            _ = crate::live::wait_cancel(&mut cancel) => return Err("room verification cancelled".into()),
+            details = session.room_details(room) => details?,
+        };
+        Ok(json!({
+            "id":details.info.id.get().to_string(),
+            "name":details.name,
+            "type":details.kind.map(|kind|match kind {RoomKind::Named(name)=>Value::from(name),RoomKind::Numeric(code)=>Value::from(code)}),
+            "member_count":details.info.active_members,
+            "role":Value::Null,
+        }))
+    }
+
+    async fn list_rooms(&self, session: &Session, cancel: watch::Receiver<bool>) {
+        self.progress.stage.set(Stage::RoomPage);
+        let listing = tokio::time::timeout(
+            Duration::from_secs(25),
+            session.list_rooms(4, 128, cancel.clone()),
+        )
+        .await;
+        let status = match listing {
+            Ok(Ok(listing)) => {
+                let mut rooms: Vec<_> = listing.rooms.iter().map(|room| json!({
+                    "id":room.id.get().to_string(), "type":room.kind, "member_count":room.active_members,
+                })).collect();
+                // CHATINFO names are optional. Bound enrichment independently of pagination.
+                let _ = tokio::time::timeout(Duration::from_secs(12), async {
+                    for (summary, value) in listing.rooms.iter().zip(&mut rooms).take(32) {
+                        if *cancel.borrow() {
+                            break;
+                        }
+                        if let Ok(details) = session.room_details(summary.id).await {
+                            value["name"] = json!(details.name);
+                        }
+                    }
+                }).await;
+                if let Ok(mut details) = self.details.lock() {
+                    details.rooms = Some(json!({
+                        "rooms":rooms,"complete":listing.status.is_ok(),
+                        "limit":listing.status.err().map(|limit| format!("{limit:?}")),
+                    }));
+                }
+                "passed"
+            }
+            _ => "read-failed",
+        };
+        self.complete_action("room-list", status);
+    }
+
+    async fn select_room(
+        &self,
+        state: &State,
+        session: &Session,
+        room: RoomId,
+        cancel: watch::Receiver<bool>,
+    ) -> Result<()> {
+        if self.room().is_some() {
+            return Err("room is already selected".into());
+        }
+        let details = self.verify_room(session, room, cancel.clone()).await?;
+        if *cancel.borrow() || !state.admin.active(self.owner) {
+            return Err("room selection cancelled".into());
+        }
+        let bytes = state.files.private.read(PROFILE, 16_384)?;
+        if stamp(&bytes) != self.profile_stamp {
+            return Err("profile changed externally".into());
+        }
+        let mut profile: Value = serde_json::from_slice(&bytes)?;
+        if !profile["test_room_id"].is_null() {
+            return Err("profile already contains a room".into());
+        }
+        profile["test_room_id"] = json!(room.get());
+        profile["profile_validated"] = Value::Bool(false);
+        profile["validated_protocol_profile"] = Value::Null;
+        let replacement = serde_json::to_vec_pretty(&profile)?;
+        state.files.private.atomic(PROFILE, &replacement, true)?;
+        self.selected_profile_stamp
+            .set(stamp(&replacement))
+            .map_err(|_| "selection stamp already set")?;
+        self.room.set(room).map_err(|_| "room already selected")?;
+        self.attested.store(false, Ordering::Release);
+        self.details.lock().map_err(|_| "room status unavailable")?.selected = Some(details);
+        self.progress.completed(Stage::RoomSelection);
+        Ok(())
+    }
+
     async fn send_once(
         &self,
         files: &Files,
@@ -650,6 +747,9 @@ impl Job {
         text: &str,
         cancel: watch::Receiver<bool>,
     ) -> &'static str {
+        let Some(room) = self.room() else {
+            return "not-submitted";
+        };
         if *cancel.borrow() {
             return "cancelled-before-submission";
         }
@@ -658,11 +758,11 @@ impl Job {
             Ok(true) => return "unresolved-prior-write",
             Err(_) => return "write-ledger-unavailable",
         }
-        if record_test(files, self.room, "pending").is_err() {
+        if record_test(files, room, "pending").is_err() {
             return "write-ledger-unavailable";
         }
         self.progress.stage.set(Stage::MessageSend);
-        let outcome = match session.send_text(self.room, text, cancel).await {
+        let outcome = match session.send_text(room, text, cancel).await {
             Ok(_) => {
                 self.progress.completed(Stage::MessageSend);
                 "acknowledged"
@@ -676,7 +776,7 @@ impl Job {
                 return "delivery-unknown"
             }
         };
-        if record_test(files, self.room, outcome).is_err() {
+        if record_test(files, room, outcome).is_err() {
             return if outcome == "acknowledged" {
                 "acknowledged-ledger-unconfirmed"
             } else {

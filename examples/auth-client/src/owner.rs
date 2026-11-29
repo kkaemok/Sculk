@@ -407,10 +407,10 @@ impl Prepared {
         &self,
         email: &str,
         password: Zeroizing<String>,
-        selected_room: RoomId,
+        selected_room: impl Into<Option<RoomId>>,
     ) -> Result<Approved, Failure> {
         if !self.matches_account(email)
-            || self.room != Some(selected_room)
+            || self.room != selected_room.into()
             || password.is_empty()
             || password.len() > 1024
             || password.contains(['\r', '\n', '\0'])

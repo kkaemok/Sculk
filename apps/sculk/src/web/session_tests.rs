@@ -7,16 +7,20 @@ use tokio_util::codec::Framed;
 use crate::tls_support;
 
 fn fixture() -> (Arc<Job>, mpsc::Receiver<Request>) {
-    let room = RoomId::new(9_007_199_254_740_993).unwrap();
+    fixture_with_room(Some(RoomId::new(9_007_199_254_740_993).unwrap()))
+}
+
+fn fixture_with_room(room: Option<RoomId>) -> (Arc<Job>, mpsc::Receiver<Request>) {
     let (stop, _) = watch::channel(false);
     let (reload, _) = watch::channel(0);
     let (requests, receiver) = mpsc::channel(1);
     (
         Arc::new(Job {
             owner: 7,
-            room,
+            room: room.map_or_else(OnceLock::new, OnceLock::from),
             started: Instant::now(),
             profile_stamp: [0; 32],
+            selected_profile_stamp: OnceLock::new(),
             attested: false.into(),
             active: false.into(),
             done: false.into(),
@@ -130,7 +134,7 @@ async fn browser_review_binds_text_and_room_and_uncertain_tls_write_cannot_resen
                 let write = peer.next().await.unwrap().unwrap();
                 let body = write.document().unwrap();
                 assert_eq!(write.command.as_str(), "WRITE");
-                assert_eq!(body.get_i64("chatId").unwrap(), job.room.get());
+                assert_eq!(body.get_i64("chatId").unwrap(), job.room().unwrap().get());
                 assert_eq!(body.get_str("msg").unwrap(), "합성 메시지 😀");
                 assert!(pending_test(&files).unwrap());
                 if ack {
@@ -138,7 +142,7 @@ async fn browser_review_binds_text_and_room_and_uncertain_tls_write_cannot_resen
                         Packet::from_document(
                             write.id,
                             Command::new("WRITE").unwrap(),
-                            &bson::doc! {"chatId":job.room.get(),"logId":1_i64,"sendAt":1_i64},
+                            &bson::doc! {"chatId":job.room().unwrap().get(),"logId":1_i64,"sendAt":1_i64},
                         )
                         .unwrap(),
                     )
@@ -177,4 +181,24 @@ async fn browser_review_binds_text_and_room_and_uncertain_tls_write_cannot_resen
                 && !report.contains("synthetic-only")
         );
     }
+}
+
+#[test]
+fn discovery_is_read_only_until_an_explicit_listed_room_is_selected() {
+    let (job, mut queue) = fixture_with_room(None);
+    let room = RoomId::new(9_007_199_254_740_993).unwrap();
+    job.phase("awaiting-room-selection");
+    assert!(job.enqueue(7, Request::Receive).is_err());
+    assert!(job.enqueue(7, Request::Members).is_err());
+    assert!(job.enqueue(7, Request::Activate { writes: true, trigger: None }).is_err());
+    assert!(job.review(7, Zeroizing::new("fixture".into())).is_err());
+    assert!(job.submit(7, "fixture").is_err());
+    assert!(job.enqueue(7, Request::Select(room)).is_err());
+    job.details.lock().unwrap().rooms = Some(json!({"rooms":[{"id":room.get().to_string()}]}));
+    assert!(job.enqueue(8, Request::Select(room)).is_err());
+    assert!(job.enqueue(7, Request::Select(RoomId::new(42).unwrap())).is_err());
+    job.enqueue(7, Request::Select(room)).unwrap();
+    assert!(matches!(queue.try_recv(), Ok(Request::Select(id)) if id == room));
+    assert!(job.room().is_none());
+    assert!(!job.can_attest(7, [0; 32]));
 }

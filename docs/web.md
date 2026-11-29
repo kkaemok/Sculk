@@ -142,3 +142,7 @@ trust. Entrypoint execution forwards SIGTERM directly to the native binary.
 Native Linux CI builds the web feature on x86-64 and AArch64. Panel deployment,
 actual KakaoTalk compatibility and an Oracle soak require their own tests.
 [Ubuntu and SSH](ubuntu.md) · [Hydrodactyl/Pterodactyl Egg](../deploy/hydrodactyl/README.md)
+
+### First-use room discovery
+
+The web profile may leave the selected room ID blank. After explicit account consent and the existing exact account identity and secure route checks, the browser lists the account's rooms without enabling writes, script dispatch, member snapshots, receive tests or attestation. Select an observed room and explicitly approve it. The current session checks CHATINFO for that exact room, persists its decimal ID without floating-point conversion, and only then enters the selected-room test workflow. The bounded list may be partial; optional names are obtained from a limited number of read-only CHATINFO requests. No automatic join or activation occurs. Existing profiles with a room and CLI workflows retain their behavior. The exact account ID, trusted public key and authorized endpoints are still required.

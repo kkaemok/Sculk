@@ -6,7 +6,7 @@ const ko = {
   overview:"개요", authentication:"인증", rooms:"채팅방", scripts:"스크립트", configuration:"설정", diagnostics:"진단", logout:"로그아웃",
   validation:"호환성 검증 단계", account:"카카오톡 계정 접근",
   accountExplanation:"본인 계정과 명시적으로 승인한 채팅방만 사용하세요. 비밀번호는 현재 실행에서만 사용합니다.",
-  email:"계정 이메일", accountPassword:"카카오톡 비밀번호", selectedRoom:"승인한 채팅방 ID", profile:"프로토콜 프로필",
+  email:"계정 이메일", accountPassword:"카카오톡 비밀번호", selectedRoom:"승인한 채팅방 ID", optionalRoom:"채팅방 ID (선택, 로그인 후 선택 가능)", profile:"프로토콜 프로필",
   approveAccount:"설정한 본인 계정에 접근하도록 승인합니다.", approveRoom:"표시된 채팅방의 확인을 승인합니다.",
   connect:"인증 시작", stop:"세션 중지", registerTitle:"기기 등록",
   registerInfo:"승인한 기기인지 확인하세요. 코드가 표시되면 공식 카카오톡 앱에서 등록을 완료하세요.",
@@ -155,6 +155,7 @@ const milestones = [
 const phases = {
   "awaiting-authorization":["Awaiting authorization","승인 대기"], authenticating:["Authenticating","인증 중"],
   "awaiting-device-approval":["Device approval","기기 승인 대기"], connecting:["Connecting","연결 중"],
+  "listing-rooms":["Listing account rooms","채팅방 조회 중"], "awaiting-room-selection":["Choose a room","채팅방 선택 대기"],
   ready:["Selected room verified","선택한 방 확인됨"], running:["Bot active","봇 실행 중"],
   "controlled-command":["Command validation active","명령어 검증 중"],
   disconnected:["Disconnected","연결 종료"], failed:["Failed","실패"], "reauthorization-required":["Reauthorization required","재인증 필요"],
@@ -183,6 +184,10 @@ function draw() {
   q("challenge").hidden = !accountView?.challenge || !operation?.challenge_available;
   q("resolve-write").hidden = !status.unresolved_test_write;
   q("receive").disabled = operation?.phase !== "ready" || operation.busy;
+  q("members").disabled = operation?.phase !== "ready" || operation.busy;
+  q("list-rooms").disabled = !["ready","awaiting-room-selection"].includes(operation?.phase) || operation.busy;
+  q("send-review").querySelector("button").disabled = operation?.phase !== "ready" || operation.busy;
+  q("activate").querySelector("button").disabled = operation?.phase !== "ready" || operation.busy;
   q("attest").disabled = !operation?.milestones?.write_acknowledged || !operation?.milestones?.controlled_message || operation.busy;
   fill(q("last-action"),operation?.action !== "none" && operation ? `${operation.action} · ${operation.outcome}` : "");
   fill(q("active-script"),operation?.running ? `${text("Active handlers","실행 중인 핸들러")} ${stable.handlers} · ${stable.reload_result || status.operation.stage}` : text("Runtime inactive","실행 중인 봇 없음"));
@@ -203,9 +208,17 @@ function draw() {
       const entry = document.createElement("div");
       entry.className = "actions";
       const line = document.createElement("span"), select = document.createElement("button");
-      fill(line,`${item.id} · ${item.type ?? "—"} · ${item.member_count ?? "—"}`);
-      fill(select,text("Use ID in settings","설정에 ID 입력"));
-      select.addEventListener("click",run(async () => { await selectView("configuration"); q("settings").elements.test_room_id.value = item.id; }));
+      fill(line,`${item.name ? item.name + " · " : ""}${item.id} · ${item.type ?? "—"} · ${item.member_count ?? "—"}`);
+      const discovery = operation?.phase === "awaiting-room-selection";
+      fill(select,discovery ? text("Select room","채팅방 선택") : text("Use ID in settings","설정에 ID 입력"));
+      select.disabled = Boolean(operation?.busy);
+      select.addEventListener("click",run(async () => {
+        if (!discovery) { await selectView("configuration"); q("settings").elements.test_room_id.value = item.id; return; }
+        if (!ask("Authorize this room for the current session? " + item.id,"현재 세션에서 이 채팅방의 확인을 승인할까요? " + item.id)) return;
+        await api("/api/rooms/select",{room:item.id,confirm:true});
+        notify(text("Verifying selected room. No messages will be sent.","선택한 방을 확인합니다. 메시지는 전송하지 않습니다."));
+        await poll();
+      }));
       entry.append(line,select); q("room-list").append(entry);
     }
   }
@@ -217,12 +230,18 @@ async function poll() {
   try {
     status = await api("/api/status");
     const operation = status.operation;
+    if (operation?.owner && operation.phase === "awaiting-room-selection" && view === "authentication") {
+      await selectView("rooms");
+    }
     if (operation?.owner && (view === "rooms" || operation.challenge_available)) {
       try { accountView = await api("/api/private"); }
       catch { accountView = null; }
     } else if (!operation?.challenge_available) {
       if (accountView) accountView.challenge = null;
       if (!operation?.owner || operation.phase === "disconnected" || operation.phase === "failed") accountView = null;
+    }
+    if (operation?.phase === "ready" && accountView?.selected?.id && profile?.test_room_id !== accountView.selected.id) {
+      await loadProfile();
     }
     draw();
   } finally {
@@ -365,6 +384,7 @@ on("account",async () => {
   const form = q("account"), e = form.elements;
   const fields = {email:e.email.value,password:e.password.value,room:e.room.value,
     account_approved:e.account_approved.checked,room_approved:e.room_approved.checked};
+  if (fields.room && !fields.room_approved) throw new Error(text("Approve the specified room first.","지정한 채팅방을 승인하세요."));
   e.password.value = ""; e.account_approved.checked = false; e.room_approved.checked = false;
   dropReview(); accountView = null;
   await api("/api/account/start",fields); await poll();

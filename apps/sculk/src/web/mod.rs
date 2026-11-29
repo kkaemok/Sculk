@@ -259,6 +259,12 @@ struct Confirm {
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct SelectRoom {
+    room: String,
+    confirm: bool,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Activate {
     writes: bool,
     confirm: bool,
@@ -480,7 +486,7 @@ async fn route(state: Arc<State>, request: Request) -> Api<Response> {
         }
         "/api/account/start" => {
             let input: StartBody = parse(request).await?;
-            if !input.account_approved || !input.room_approved {
+            if !input.account_approved || (!input.room.is_empty() && !input.room_approved) {
                 return Err(ApiError::bad("account-and-room-consent-required"));
             }
             if state
@@ -491,21 +497,31 @@ async fn route(state: Arc<State>, request: Request) -> Api<Response> {
             {
                 return Err(ApiError::conflict("preflight-in-progress"));
             }
-            let room = RoomId::new(
-                input
-                    .room
-                    .parse()
+            let room = if input.room.is_empty() {
+                None
+            } else {
+                Some(
+                    RoomId::new(
+                        input
+                            .room
+                            .parse()
+                            .map_err(|_| ApiError::bad("invalid-room-id"))?,
+                    )
                     .map_err(|_| ApiError::bad("invalid-room-id"))?,
-            )
-            .map_err(|_| ApiError::bad("invalid-room-id"))?;
+                )
+            };
             let bytes = state
                 .files
                 .private
                 .read(PROFILE, 16_384)
                 .map_err(|_| ApiError::unavailable("profile-not-configured"))?;
             let progress = Progress::default();
-            let prepared = Prepared::load(&state.files.private_path.join(PROFILE), &progress, true)
-                .map_err(|_| ApiError::unavailable("profile-validation-required"))?;
+            let prepared = Prepared::load(
+                &state.files.private_path.join(PROFILE),
+                &progress,
+                room.is_some(),
+            )
+            .map_err(|_| ApiError::unavailable("profile-validation-required"))?;
             let approved = prepared
                 .permit_confirmed_browser(&input.email, input.password, room)
                 .map_err(|_| ApiError::denied())?;
@@ -543,6 +559,21 @@ async fn route(state: Arc<State>, request: Request) -> Api<Response> {
                 _ => Operation::Receive,
             };
             job(&state)?.enqueue(user.epoch, operation)?;
+            json!({"started":true})
+        }
+        "/api/rooms/select" => {
+            let input: SelectRoom = parse(request).await?;
+            if !input.confirm {
+                return Err(ApiError::bad("explicit-room-consent-required"));
+            }
+            let room = RoomId::new(
+                input
+                    .room
+                    .parse()
+                    .map_err(|_| ApiError::bad("invalid-room-id"))?,
+            )
+            .map_err(|_| ApiError::bad("invalid-room-id"))?;
+            job(&state)?.enqueue(user.epoch, Operation::Select(room))?;
             json!({"started":true})
         }
         "/api/test/review" => {
@@ -830,13 +861,13 @@ fn profile_view(state: &State) -> Api {
     let path = state.files.private_path.join(PROFILE);
     let profile = sculk_auth_client::browser_profile(&path)
         .map_err(|_| ApiError::unavailable("private-profile-unavailable"))?;
-    let identity = Prepared::load(&path, &Progress::default(), true)
+    let identity = Prepared::load(&path, &Progress::default(), false)
         .is_ok_and(|prepared| prepared.has_device_identity());
     Ok(json!({"profile":profile,"device_identity_present":identity}))
 }
 fn validate_profile(state: &State) -> Value {
     let progress = Progress::default();
-    let configured = Prepared::load(&state.files.private_path.join(PROFILE), &progress, true);
+    let configured = Prepared::load(&state.files.private_path.join(PROFILE), &progress, false);
     match configured {
         Ok(_) => json!({"ok":true,"milestones":progress.milestones()}),
         Err(error) => json!({
@@ -868,8 +899,14 @@ fn save_profile(state: &State, input: Profile) -> Api {
         .as_object_mut()
         .ok_or_else(|| ApiError::bad("invalid-profile-fields"))?;
     for key in ["expected_user_id", "test_room_id"] {
-        let number = fields
-            .get(key)
+        let field = fields.get(key);
+        if key == "test_room_id"
+            && (field.is_none_or(Value::is_null) || field.and_then(Value::as_str) == Some(""))
+        {
+            fields.insert(key.to_owned(), Value::Null);
+            continue;
+        }
+        let number = field
             .and_then(Value::as_str)
             .and_then(|value| value.parse::<i64>().ok())
             .filter(|number| *number > 0)
@@ -996,7 +1033,7 @@ fn save_profile(state: &State, input: Profile) -> Api {
             .atomic(&candidate, &config, false)
             .map_err(|_| ApiError::internal())?;
         let progress = Progress::default();
-        let validated = Prepared::load(&state.files.private_path.join(&candidate), &progress, true);
+        let validated = Prepared::load(&state.files.private_path.join(&candidate), &progress, false);
         state
             .files
             .private

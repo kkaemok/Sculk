@@ -312,6 +312,27 @@ async fn profile_browser_keeps_exact_ids_and_requires_independent_pin_and_owner_
         .await;
     assert_eq!(saved.code, 200);
     assert_eq!(saved.value["ok"], true);
+    let mut no_room = profile.clone();
+    no_room["test_room_id"] = "".into();
+    let discovery = fixture
+        .http(
+            "/api/profile/save",
+            Some(json!({"settings":no_room,"key":null,"trust_approved":true})),
+            &headers,
+        )
+        .await;
+    assert_eq!(discovery.code, 200);
+    assert_eq!(discovery.value["ok"], true);
+    let viewed = fixture.http("/api/profile", None, &headers).await;
+    assert!(viewed.value["profile"]["test_room_id"].is_null());
+    let restored = fixture
+        .http(
+            "/api/profile/save",
+            Some(json!({"settings":profile,"key":null,"trust_approved":true})),
+            &headers,
+        )
+        .await;
+    assert_eq!(restored.value["ok"], true);
     let legacy_device = fixture.state.files.private_path.join("legacy-device");
     sculk_client::auth::DeviceIdentity::load_or_create(&legacy_device).unwrap();
     let legacy_key = fixture.state.files.private_path.join("operator-public.der");

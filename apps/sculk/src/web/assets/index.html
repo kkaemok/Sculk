@@ -54,11 +54,11 @@
           <div class="fields">
             <label><span data-i="email">Account email</span><input name="email" type="email" required maxlength="320" autocomplete="off"></label>
             <label><span data-i="accountPassword">KakaoTalk password</span><input name="password" type="password" required maxlength="1024" autocomplete="off"></label>
-            <label><span data-i="selectedRoom">Authorized room ID</span><input name="room" inputmode="numeric" pattern="[0-9]+" required maxlength="19"></label>
+            <label><span data-i="optionalRoom">Room ID (optional, choose after login)</span><input name="room" inputmode="numeric" pattern="[0-9]+" maxlength="19"></label>
             <div><div class="caption" data-i="profile">Protocol profile</div><div class="value" id="selected-profile">—</div></div>
           </div>
           <label class="check"><input name="account_approved" type="checkbox" required><span data-i="approveAccount">I authorize access to my configured account.</span></label>
-          <label class="check"><input name="room_approved" type="checkbox" required><span data-i="approveRoom">I authorize verification of the displayed room.</span></label>
+          <label class="check"><input name="room_approved" type="checkbox"><span data-i="approveRoom">I authorize verification of the displayed room.</span></label>
           <div class="actions"><button class="primary" type="submit" data-i="connect">Authenticate</button><button type="button" id="cancel" data-i="stop">Stop session</button></div>
         </form>
       </div>
@@ -127,7 +127,7 @@
             <label><span data-i="profile">Protocol profile</span><select name="protocol_profile"><option value="android-legacy">Android Legacy</option><option value="android-tablet">Android Tablet</option></select></label>
             <label><span data-i="email">Account email</span><input name="email" type="email" required maxlength="320"></label>
             <label><span data-i="accountId">Exact account ID</span><input name="expected_user_id" inputmode="numeric" pattern="[0-9]+" required maxlength="19"></label>
-            <label><span data-i="selectedRoom">Authorized room ID</span><input name="test_room_id" inputmode="numeric" pattern="[0-9]+" required maxlength="19"></label>
+            <label><span data-i="optionalRoom">Room ID (optional, choose after login)</span><input name="test_room_id" inputmode="numeric" pattern="[0-9]+" maxlength="19"></label>
             <label><span data-i="appVersion">App version</span><input name="app_version" required maxlength="64"></label>
             <label><span data-i="osVersion">OS version</span><input name="os_version" required maxlength="64"></label>
             <label><span data-i="apiLevel">API level</span><input name="api_level" required maxlength="16"></label>
