@@ -311,14 +311,22 @@ fn multi_room_scope_requires_listed_ids_and_owner() {
         trigger: None,
         rooms,
     };
-    assert!(job.enqueue(8, request(vec![job.room().unwrap(), other])).is_err());
-    assert!(job.enqueue(7, request(vec![job.room().unwrap(), unknown])).is_err());
-    assert!(job.enqueue(7, request(vec![job.room().unwrap(), job.room().unwrap()])).is_err());
-    job.enqueue(7, request(vec![job.room().unwrap(), other])).unwrap();
+    assert!(job
+        .enqueue(8, request(vec![job.room().unwrap(), other]))
+        .is_err());
+    assert!(job
+        .enqueue(7, request(vec![job.room().unwrap(), unknown]))
+        .is_err());
+    assert!(job
+        .enqueue(7, request(vec![job.room().unwrap(), job.room().unwrap()]))
+        .is_err());
+    job.enqueue(7, request(vec![job.room().unwrap(), other]))
+        .unwrap();
     assert!(
         matches!(queue.try_recv().unwrap(), Request::Activate { rooms, .. } if rooms == vec![job.room().unwrap(), other])
     );
-    *job.room_control.lock().unwrap() = Some(multi::Rooms::new(vec![job.room().unwrap(), other]).unwrap());
+    *job.room_control.lock().unwrap() =
+        Some(multi::Rooms::new(vec![job.room().unwrap(), other]).unwrap());
     job.active.store(true, Ordering::Release);
     assert!(job.toggle_room(8, other, false).is_err());
     assert!(job.toggle_room(7, unknown, true).is_err());
