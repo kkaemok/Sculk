@@ -33,6 +33,7 @@ pub enum Capability {
     ReadMessage,
     ReadIdentity,
     Reply,
+    Http,
     Application(PermissionId),
 }
 /// Pattern parameter in declaration order. Values are immutable primitive types.

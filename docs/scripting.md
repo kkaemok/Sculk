@@ -626,3 +626,43 @@ on message:
 `json-string` returns bounded serialized text. Exact signed integer access
 rejects decimal JSON numbers and values outside the signed 64-bit range.
 These facilities have no HTTP, secret, filesystem or cross-room access.
+
+## External HTTP APIs
+
+Configure named HTTPS origins and secret header environment variables in `sculk.toml`:
+
+```toml
+[limits]
+handler_ms = 15000
+
+[http.profiles.gemini]
+origin = "https://generativelanguage.googleapis.com"
+headers = { "x-goog-api-key" = "GEMINI_API_KEY" }
+```
+
+Set GEMINI_API_KEY in the server process environment. Header values above are
+environment variable names, not the secrets themselves. Do not place API keys in
+scripts, URLs or messages. Restart or reload with the updated configuration.
+
+```vb
+command /ask <question>:
+    trigger:
+        set {_q} to json quote arg-1
+        set {_body} to "{\"contents\":[{\"parts\":[{\"text\":%{_q}%}]}]}"
+        http request "POST" to "/v1beta/models/gemini-2.5-flash:generateContent" with {_body} using "gemini"
+        if http response status is 200:
+            reply (http json text at "/candidates/0/content/parts/0/text")
+        else:
+            reply "API error: %http response status%"
+```
+
+Choose a model available to your account. Quote multiword arguments. Methods are
+GET, HEAD, POST, PUT, PATCH and DELETE. GET and HEAD require an empty body.
+The latest status and body are local to one invocation. JSON text uses JSON
+Pointer. Missing or malformed JSON and transport errors stop the handler.
+Non-2xx responses remain readable. JSON quote safely encodes a string literal.
+Limits: two requests per invocation, 16 KiB request/response, 12 seconds per
+request within the existing handler deadline. HTTPS only, no redirects, no
+proxy, no automatic retry. Slow requests delay subsequent runtime events.
+Only explicitly configured origins are allowed; data sent to those services
+may incur charges. Review commands and use cooldowns.

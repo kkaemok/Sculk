@@ -1472,9 +1472,5 @@ pub(super) fn compile_snapshot(
         .zip(&texts)
         .map(|(filename, text)| sculk_script::Source { filename, text })
         .collect();
-    Ok(sculk_script::Compiler::new(host.config.script_limits())
-        .case_sensitive(host.config.bot.case_sensitive)
-        .default_prefixes(host.config.bot.default_prefixes.clone())
-        .with_globals(globals)
-        .compile(&sources))
+    Ok(host.compiler(globals)?.compile(&sources))
 }

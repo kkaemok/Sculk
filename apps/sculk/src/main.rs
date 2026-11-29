@@ -1,5 +1,6 @@
 mod config;
 mod fixtures;
+mod http;
 #[cfg(all(unix, feature = "live-validation"))]
 mod live;
 mod offline_schedule;
@@ -427,11 +428,16 @@ impl<'a> Host<'a> {
         &self,
         counters: Arc<GlobalCounters>,
     ) -> Result<std::result::Result<CompiledScripts, Vec<sculk_script::Diagnostic>>> {
+        Ok(self.compiler(counters)?.load_files(&self.script_paths()?))
+    }
+
+    fn compiler(&self, counters: Arc<GlobalCounters>) -> Result<Compiler> {
         Ok(Compiler::new(self.config.script_limits())
             .case_sensitive(self.config.bot.case_sensitive)
             .default_prefixes(self.config.bot.default_prefixes.clone())
             .with_globals(counters)
-            .load_files(&self.script_paths()?))
+            .with_registry(http::registry(&self.config.http)?)
+            .capabilities([sculk_script::addon::Capability::Http]))
     }
 
     fn install(&self, program: &CompiledScripts) -> Result<Bot> {

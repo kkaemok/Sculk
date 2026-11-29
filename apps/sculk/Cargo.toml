@@ -12,6 +12,7 @@ live-validation = ["dep:sculk-auth-client", "dep:sculk-client", "sculk-client/se
 web = ["live-validation", "dep:axum", "dep:base64", "dep:hyper", "dep:hyper-util", "dep:ring", "dep:subtle", "dep:toml_edit", "dep:zeroize"]
 
 [dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "json"] }
 base64 = { version = "0.22", optional = true }
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"], optional = true }
 hyper = { version = "1", default-features = false, features = ["http1", "server"], optional = true }

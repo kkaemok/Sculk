@@ -23,6 +23,7 @@ pub struct Configuration {
     pub offline_schedule: OfflineSchedule,
     pub permissions: Vec<Permission>,
     pub rooms: Vec<RoomSettings>,
+    pub http: crate::http::Settings,
 }
 
 #[derive(Clone, Deserialize)]

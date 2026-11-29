@@ -2,7 +2,7 @@ use super::Capability;
 use sculk_bot::{Context, OutboundError, OutboundReceipt};
 use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
-    Arc,
+    Arc, Mutex,
 };
 use tokio::{sync::watch, time::Instant};
 
@@ -31,12 +31,18 @@ pub enum AddonError {
     #[error(transparent)]
     Outbound(#[from] OutboundError),
 }
+#[derive(Default)]
+struct HttpState {
+    attempts: usize,
+    response: Option<(u16, String)>,
+}
 pub(crate) struct Meter {
     used: AtomicUsize,
     replies: AtomicUsize,
     exhausted: AtomicBool,
     limit: usize,
     pub deadline: Instant,
+    http: Mutex<HttpState>,
 }
 impl Meter {
     pub fn new(used: usize, limit: usize, deadline: Instant) -> Self {
@@ -46,6 +52,7 @@ impl Meter {
             exhausted: AtomicBool::new(false),
             limit,
             deadline,
+            http: Mutex::new(HttpState::default()),
         }
     }
     pub fn used(&self) -> usize {
@@ -131,6 +138,29 @@ impl AddonContext {
             return Err(AddonError::Capability);
         }
         Ok(())
+    }
+    /// Begin a bounded host HTTP request; discard any previous response.
+    pub fn begin_http(&self) -> Result<(), AddonError> {
+        self.require(Capability::Http)?;
+        let mut state = self.meter.http.lock().map_err(|_| AddonError::Failed)?;
+        state.response = None;
+        if state.attempts >= 2 {
+            return Err(AddonError::Steps);
+        }
+        state.attempts += 1;
+        Ok(())
+    }
+    pub fn set_http_response(&self, status: u16, body: String) -> Result<(), AddonError> {
+        self.require(Capability::Http)?;
+        if body.len() > self.string_limit {
+            return Err(AddonError::StringLimit);
+        }
+        self.meter.http.lock().map_err(|_| AddonError::Failed)?.response = Some((status, body));
+        Ok(())
+    }
+    pub fn http_response(&self) -> Result<(u16, String), AddonError> {
+        self.require(Capability::Http)?;
+        self.meter.http.lock().map_err(|_| AddonError::Failed)?.response.clone().ok_or(AddonError::Context)
     }
     pub fn message(&self) -> Result<&str, AddonError> {
         self.require(Capability::ReadMessage)?;
