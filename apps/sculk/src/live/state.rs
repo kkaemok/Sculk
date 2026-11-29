@@ -71,9 +71,7 @@ impl State {
         let legacy = legacy_room(&path.join("checkpoint"))?;
         let attempts_path = path.join("write-attempts");
         let attempts = match attempts_path.symlink_metadata() {
-            Ok(metadata) if metadata.is_dir() => {
-                legacy_room(&attempts_path.join("checkpoint"))?
-            }
+            Ok(metadata) if metadata.is_dir() => legacy_room(&attempts_path.join("checkpoint"))?,
             Ok(_) => return Err("invalid legacy write directory".into()),
             Err(error) if error.kind() == ErrorKind::NotFound => None,
             Err(error) => return Err(error.into()),
