@@ -1126,7 +1126,10 @@ async fn previous_reply_stays_in_room_and_rejects_known_gaps() {
         ) -> BoxFuture<'a, Result<OutboundReceipt, OutboundError>> {
             Box::pin(async move {
                 assert_eq!(message.kind(), sculk_bot::MessageType::Reply);
-                self.0.lock().unwrap().push((room.get(), message.text().into()));
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push((room.get(), message.text().into()));
                 Ok(OutboundReceipt::MockAccepted)
             })
         }
