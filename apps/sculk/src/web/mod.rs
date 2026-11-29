@@ -263,6 +263,14 @@ struct Activate {
     writes: bool,
     confirm: bool,
     trigger: Option<Zeroizing<String>>,
+    rooms: Option<Vec<String>>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RoomToggle {
+    room: String,
+    enabled: bool,
+    confirm: bool,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -600,14 +608,32 @@ async fn route(state: Arc<State>, request: Request) -> Api<Response> {
             {
                 return Err(ApiError::conflict("operator-write-policy-denied"));
             }
+            let rooms = match input.rooms {
+                Some(rooms) if (1..=16).contains(&rooms.len()) => rooms.iter().map(|id| {
+                    id.parse::<i64>().ok().and_then(|id| RoomId::new(id).ok()).ok_or_else(|| ApiError::bad("invalid-room-scope"))
+                }).collect::<Api<Vec<_>>>()?,
+                Some(_) => return Err(ApiError::bad("invalid-room-scope")),
+                None => vec![job.room],
+            };
             job.enqueue(
                 user.epoch,
                 Operation::Activate {
                     writes: input.writes,
                     trigger: input.trigger,
+                    rooms,
                 },
             )?;
             json!({"started":true})
+        }
+        "/api/runtime/room" => {
+            let input: RoomToggle = parse(request).await?;
+            if !input.confirm {
+                return Err(ApiError::bad("confirmation-required"));
+            }
+            let room = input.room.parse::<i64>().ok().and_then(|id| RoomId::new(id).ok())
+                .ok_or_else(|| ApiError::bad("invalid-room-scope"))?;
+            job(&state)?.toggle_room(user.epoch, room, input.enabled)?;
+            json!({"requested":true})
         }
         "/api/scripts/open" => {
             let input: OpenScript = parse(request).await?;
