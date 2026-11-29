@@ -223,7 +223,10 @@ pub(crate) async fn run(
                 || async {
                     match tokio::time::timeout(
                         Duration::from_secs(65),
-                        authorized.connect_persistent(group.control.progress, group.control.cancel.clone()),
+                        authorized.connect_persistent(
+                            group.control.progress,
+                            group.control.cancel.clone(),
+                        ),
                     )
                     .await
                     {
@@ -278,8 +281,12 @@ pub(crate) async fn run(
                 let recover = error
                     .downcast_ref::<managed::Error>()
                     .is_some_and(recoverable)
-                    || error.downcast_ref::<ReceiveError>().is_some_and(|error| matches!(error, ReceiveError::Expired))
-                    || error.downcast_ref::<RequestError>().is_some_and(|error| matches!(error, RequestError::Expired));
+                    || error
+                        .downcast_ref::<ReceiveError>()
+                        .is_some_and(|error| matches!(error, ReceiveError::Expired))
+                    || error
+                        .downcast_ref::<RequestError>()
+                        .is_some_and(|error| matches!(error, RequestError::Expired));
                 if !recover {
                     group.control.progress.stage.set(failed_stage);
                     return Err(error);

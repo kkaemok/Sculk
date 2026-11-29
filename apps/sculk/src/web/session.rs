@@ -253,7 +253,8 @@ impl Job {
     // Called only after a fresh successful administrator login. The console
     // is single-admin; a rotated web session may manage the verified account.
     pub(super) fn claim_verified(&self, epoch: u64) {
-        if self.verified.load(Ordering::Acquire) && !self.done.load(Ordering::Acquire)
+        if self.verified.load(Ordering::Acquire)
+            && !self.done.load(Ordering::Acquire)
             && !*self.stop.borrow()
         {
             if let Ok(mut details) = self.details.lock() {
@@ -266,7 +267,9 @@ impl Job {
     async fn watch_owner(&self, admin: &Admin) {
         loop {
             tokio::time::sleep(Duration::from_secs(1)).await;
-            if !self.verified.load(Ordering::Acquire) && !admin.active(self.owner.load(Ordering::Acquire)) {
+            if !self.verified.load(Ordering::Acquire)
+                && !admin.active(self.owner.load(Ordering::Acquire))
+            {
                 return;
             }
         }
@@ -325,7 +328,10 @@ impl Job {
     }
 
     fn check_owner(&self, epoch: u64) -> std::result::Result<(), ApiError> {
-        if self.owner.load(Ordering::Acquire) != epoch || self.done.load(Ordering::Acquire) || *self.stop.borrow() {
+        if self.owner.load(Ordering::Acquire) != epoch
+            || self.done.load(Ordering::Acquire)
+            || *self.stop.borrow()
+        {
             return Err(ApiError::conflict("no-operation-owned-by-this-session"));
         }
         Ok(())
@@ -833,9 +839,17 @@ impl Job {
                     if matches!(closed, Ok(Ok(()))) {
                         self.progress.completed(Stage::Shutdown);
                     }
-                    if !*cancel.borrow() && other.as_ref().err().is_some_and(|error| {
-                        matches!(error.downcast_ref::<sculk_client::session::AuthError>(), Some(sculk_client::session::AuthError::Interrupted | sculk_client::session::AuthError::Expired))
-                    }) {
+                    if !*cancel.borrow()
+                        && other.as_ref().err().is_some_and(|error| {
+                            matches!(
+                                error.downcast_ref::<sculk_client::session::AuthError>(),
+                                Some(
+                                    sculk_client::session::AuthError::Interrupted
+                                        | sculk_client::session::AuthError::Expired
+                                )
+                            )
+                        })
+                    {
                         self.phase("connecting");
                         self.complete_action("account", "reconnecting");
                         session = self.reconnect_account(&authorized, cancel.clone()).await?;
@@ -996,7 +1010,10 @@ impl Job {
     ) -> Result<Session> {
         use sculk_client::recovery::AttemptError;
         loop {
-            match authorized.connect_persistent(&self.progress, cancel.clone()).await {
+            match authorized
+                .connect_persistent(&self.progress, cancel.clone())
+                .await
+            {
                 Ok(session) => return Ok(session),
                 Err(error) => match sculk_client::managed::classify(error) {
                     AttemptError::Transient(_) => {

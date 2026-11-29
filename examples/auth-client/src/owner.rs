@@ -714,11 +714,16 @@ impl Authorized {
         progress: &Progress,
         cancel: watch::Receiver<bool>,
     ) -> Result<Session, connect::Error> {
-        let token = self.authorization.lock().await.1.protocol_token()
-            .map_err(|error| match error {
-                auth::Error::Expired => connect::Error::Expired,
-                _ => connect::Error::Config,
-            })?;
+        let token =
+            self.authorization
+                .lock()
+                .await
+                .1
+                .protocol_token()
+                .map_err(|error| match error {
+                    auth::Error::Expired => connect::Error::Expired,
+                    _ => connect::Error::Config,
+                })?;
         let session = self
             .connector
             .connect(token, &self.device, cancel.clone(), |stage, endpoint| {
@@ -748,7 +753,9 @@ impl Authorized {
             let (provider, credentials) = &mut *authorization;
             if credentials.expires_at() <= tokio::time::Instant::now() {
                 progress.stage.set(Stage::ExplicitRefresh);
-                *credentials = provider.renew_expired(credentials, cancel.clone()).await
+                *credentials = provider
+                    .renew_expired(credentials, cancel.clone())
+                    .await
                     .map_err(|_| connect::Error::Expired)?;
             }
         }
