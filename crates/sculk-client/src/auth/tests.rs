@@ -851,3 +851,45 @@ async fn first_login_discovery_pins_account_and_rejects_refresh_mismatch() {
         task.await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn persistent_renewal_rotates_only_expired_current_credentials() {
+    let (base, task) = server(vec![
+        response(0),
+        r#"{"status":0,"access_token":"first-access","refresh_token":"first-refresh","expires_in":60}"#.into(),
+        r#"{"status":0,"access_token":"second-access","refresh_token":"second-refresh","expires_in":60}"#.into(),
+        r#"{"status":-950}"#.into(),
+    ])
+    .await;
+    let mut p = provider(base);
+    let (_tx, cancel) = watch::channel(false);
+    let mut c = p
+        .login("owner@example.invalid", "synthetic-password", cancel.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        p.renew_expired(&c, cancel.clone()).await.err(),
+        Some(Error::State)
+    );
+    for expected in ["first-access", "second-access"] {
+        c.expires = Instant::now() - Duration::from_secs(1);
+        p.credential_deadline = Some(c.expires);
+        let next = p.renew_expired(&c, cancel.clone()).await.unwrap();
+        assert_eq!(next.user_id(), USER);
+        assert_eq!(next.access.as_str(), expected);
+        assert_eq!(
+            p.renew_expired(&c, cancel.clone()).await.err(),
+            Some(Error::State)
+        );
+        c = next;
+    }
+    c.expires = Instant::now() - Duration::from_secs(1);
+    p.credential_deadline = Some(c.expires);
+    assert_eq!(
+        p.renew_expired(&c, cancel.clone()).await.err(),
+        Some(Error::Rejected(-950))
+    );
+    assert_eq!(p.renew_expired(&c, cancel).await.err(), Some(Error::State));
+    assert_eq!(task.await.unwrap().len(), 4);
+}
