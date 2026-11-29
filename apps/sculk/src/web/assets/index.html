@@ -173,7 +173,9 @@
         <p id="kick-note" class="muted"></p>
         <form id="kick-permission">
           <label><span data-i="rooms">Rooms</span><select name="room" required></select></label>
-          <label><span data-i="kickMemberId">Administrator member ID</span><input name="sender" inputmode="numeric" pattern="[1-9][0-9]{0,18}" maxlength="19" required autocomplete="off"></label>
+          <label><span data-i="memberSearch">Search nickname</span><input name="query" type="search" autocomplete="off" maxlength="256"></label>
+          <label><span data-i="kickMember">Administrator</span><select name="sender" required></select></label>
+          <div class="room-toolbar"><p id="kick-member-status" class="muted"></p><button type="button" id="refresh-kick-members" data-i="refresh">Refresh</button></div>
           <button class="primary" type="submit" data-i="grantKick">Grant kick permission</button>
         </form>
         <div id="kick-rules" class="room-list"></div>

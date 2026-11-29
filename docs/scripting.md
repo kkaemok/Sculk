@@ -711,4 +711,4 @@ room = 987654321
 grant = true
 ```
 
-The web console also manages these grants in Settings → Kick permissions. Choose a room, enter the administrator's exact member ID, and grant or revoke permission. Stop the bot before editing; start it again to load the saved configuration. Account authentication stays separate. Existing permissions are preserved.
+The web console also manages these grants in Settings → Kick permissions. Choose a room, search its member list by nickname, and select the administrator. IDs are handled internally; identical nicknames are distinguished by their exact room-local IDs. Stop the bot before editing; start it again to load the saved configuration. Account authentication stays separate. Existing permissions are preserved.

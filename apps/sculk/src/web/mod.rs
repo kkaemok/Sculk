@@ -603,6 +603,14 @@ async fn route(state: Arc<State>, request: Request) -> Api<Response> {
             job(&state)?.enqueue(user.epoch, operation)?;
             json!({"started":true})
         }
+        "/api/rooms/member-list" => {
+            let input: SelectRoom = parse(request).await?;
+            if !input.confirm {
+                return Err(ApiError::bad("confirmation-required"));
+            }
+            job(&state)?.enqueue(user.epoch, Operation::MemberList(parse_room_id(&input.room)?))?;
+            json!({"started":true})
+        }
         "/api/rooms/preferences" => {
             let input: RoomPreferences = parse(request).await?;
             let rooms = parse_room_ids(&input.rooms)?;

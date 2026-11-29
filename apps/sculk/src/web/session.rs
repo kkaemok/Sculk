@@ -42,6 +42,7 @@ pub enum Request {
     Rooms,
     Select(RoomId),
     Members,
+    MemberList(RoomId),
     Receive,
     Send(RoomId, Zeroizing<String>),
     Activate {
@@ -72,7 +73,26 @@ struct Details {
     selected: Option<Value>,
     rooms: Option<Value>,
     snapshot: Option<Value>,
+    member_list: Option<Value>,
     test_write_used: bool,
+}
+
+fn member_list_view(room: RoomId, snapshot: MemberSnapshot) -> Value {
+    let (complete, members) = match snapshot {
+        MemberSnapshot::Complete(members) => (true, members),
+        MemberSnapshot::Partial { members, .. } => (false, members),
+    };
+    if members.room != room {
+        return json!({"room":room.get().to_string(),"error":"read-failed"});
+    }
+    json!({
+        "room": room.get().to_string(),
+        "complete": complete,
+        "members": members.members.iter().map(|member| json!({
+            "id": member.user_id.to_string(),
+            "name": member.nickname,
+        })).collect::<Vec<_>>(),
+    })
 }
 
 impl Default for Details {
@@ -91,6 +111,7 @@ impl Default for Details {
             selected: None,
             rooms: None,
             snapshot: None,
+            member_list: None,
             test_write_used: false,
         }
     }
@@ -355,6 +376,13 @@ impl Job {
                             })
                         })
             }
+            Request::MemberList(room) => {
+                matches!(details.phase, "ready" | "awaiting-room-selection")
+                    && (Some(*room) == self.room()
+                        || details.rooms.as_ref().and_then(|listing| listing["rooms"].as_array()).is_some_and(|rooms| {
+                            rooms.iter().any(|item| item["id"].as_str() == Some(room.get().to_string().as_str()))
+                        }))
+            }
             _ => details.phase == "ready" && self.room().is_some(),
         };
         if !allowed || details.busy {
@@ -384,9 +412,13 @@ impl Job {
                 return Err(ApiError::bad("invalid-room-scope"));
             }
         }
+        let member_lookup = matches!(&request, Request::MemberList(_));
         self.requests
             .try_send(request)
             .map_err(|_| ApiError::conflict("operation-unavailable"))?;
+        if member_lookup {
+            details.member_list = None;
+        }
         details.busy = true;
         Ok(())
     }
@@ -542,7 +574,7 @@ impl Job {
         let details = self.details.lock().map_err(|_| ApiError::internal())?;
         Ok(json!({
             "challenge":details.challenge.as_deref().map(String::as_str),
-            "selected":details.selected, "rooms": details.rooms, "snapshot": details.snapshot,
+            "selected":details.selected, "rooms": details.rooms, "snapshot": details.snapshot, "member_list": details.member_list,
             "room_id": self.room().map(|room| room.get().to_string()),
             "runtime_rooms": self.room_control.lock().map_err(|_| ApiError::internal())?.as_ref().map(multi::Rooms::status),
         }))
@@ -781,6 +813,18 @@ impl Job {
                             } else if self.room().is_some() {
                                 return Err("room selection could not be completed safely".into());
                             }
+                        }
+                        Request::MemberList(room) => {
+                            let result = tokio::time::timeout(Duration::from_secs(25), session.room_member_snapshot(room, cancel.clone())).await;
+                            let listing = match result {
+                                Ok(Ok(snapshot)) => member_list_view(room, snapshot),
+                                _ => json!({"room":room.get().to_string(),"error":"read-failed"}),
+                            };
+                            let outcome = if listing.get("error").is_some() { "read-failed" } else { "passed" };
+                            if let Ok(mut details) = self.details.lock() {
+                                details.member_list = Some(listing);
+                            }
+                            self.complete_action("member-list", outcome);
                         }
                         Request::Members => {
                             let results = tokio::time::timeout(Duration::from_secs(25), session.room_member_snapshot(self.room().ok_or("selected room required")?, cancel.clone())).await;

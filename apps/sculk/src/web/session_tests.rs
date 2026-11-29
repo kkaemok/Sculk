@@ -337,6 +337,29 @@ fn runtime_stop_does_not_cancel_account() {
 }
 
 #[test]
+fn member_lookup_is_scoped_to_listed_rooms_and_private() {
+    let (job, mut queue) = fixture();
+    job.phase("ready");
+    let other = RoomId::new(9_007_199_254_740_994).unwrap();
+    job.details.lock().unwrap().rooms = Some(json!({"rooms":[{"id":other.get().to_string()}]}));
+    assert!(job.enqueue(8, Request::MemberList(other)).is_err());
+    assert!(job.enqueue(7, Request::MemberList(RoomId::new(42).unwrap())).is_err());
+    job.enqueue(7, Request::MemberList(other)).unwrap();
+    assert!(matches!(queue.try_recv(), Ok(Request::MemberList(id)) if id == other));
+    let members = sculk_client::read_only::Members {
+        room: other,
+        members: vec![sculk_client::read_only::Member { user_id: 9_007_199_254_740_995, nickname: Some("fixture-name".into()) }],
+        token: 0,
+    };
+    job.details.lock().unwrap().member_list = Some(member_list_view(other, MemberSnapshot::Complete(members)));
+    assert_eq!(job.private_status(7).unwrap()["member_list"]["members"][0]["id"], "9007199254740995");
+    assert_eq!(job.private_status(7).unwrap()["member_list"]["members"][0]["name"], "fixture-name");
+    assert!(job.private_status(8).is_err());
+    assert!(!job.status(7).to_string().contains("fixture-name"));
+    assert!(!job.diagnostics(None).to_string().contains("fixture-name"));
+}
+
+#[test]
 fn multi_room_scope_requires_listed_ids_and_owner() {
     let (job, mut queue) = fixture();
     job.phase("ready");
