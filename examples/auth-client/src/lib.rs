@@ -3,9 +3,12 @@
 mod diagnostics;
 mod owner;
 mod ui;
-mod validation;
+pub mod validation;
 pub use diagnostics::{Milestones, Progress, Stage};
-pub use owner::{permit_service, preflight, signal_channel, Approved, Authorized, Prepared};
+pub use owner::{
+    browser_attestation, browser_configuration, browser_profile, permit_service, preflight,
+    signal_channel, Approved, Authorized, ConfigurationIssues, Prepared, RegistrationUi,
+};
 use sculk_client::{
     auth,
     messaging::{Event as MessageEvent, SendError},
@@ -184,7 +187,7 @@ fn status_codes(error: &Failure) -> (Option<i64>, Option<u16>) {
     (None, None)
 }
 // Only typed, static categories enter reports. Never format raw error/source text.
-fn failure_category(error: &Failure) -> &'static str {
+pub fn failure_category(error: &Failure) -> &'static str {
     if error
         .downcast_ref::<sculk_client::profile::UnsupportedProfile>()
         .is_some()

@@ -10,16 +10,18 @@ use sculk_client::{
     Config,
 };
 use sculk_protocol::handshake::ServerKey;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{
+    future::Future,
     io,
     path::{Path, PathBuf},
+    pin::Pin,
     time::Duration,
 };
 use tokio::{net::TcpStream, sync::watch};
 use zeroize::Zeroizing;
 
-#[derive(Default, Deserialize)]
+#[derive(Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 struct Configuration {
     expected_user_id: u64,
@@ -43,7 +45,7 @@ struct Configuration {
     credential_age_seconds: Option<u64>,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Default, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
 enum ConnectionMode {
     #[default]
@@ -51,7 +53,7 @@ enum ConnectionMode {
     Direct,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Destination {
     host: String,
@@ -115,6 +117,82 @@ impl Configuration {
     }
 }
 
+/// Specific local validation requirements. All entries are static labels.
+#[derive(Debug)]
+pub struct ConfigurationIssues(pub Vec<&'static str>);
+impl std::fmt::Display for ConfigurationIssues {
+    fn fmt(&self, output: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        output.write_str("check the listed private configuration settings")
+    }
+}
+impl std::error::Error for ConfigurationIssues {}
+
+/// Build the same private schema for a browser-managed installation. The fixed
+/// paths and validated-profile attestation belong to the local host.
+pub fn browser_configuration(
+    settings: serde_json::Value,
+    device: &Path,
+    key: &Path,
+) -> Result<Vec<u8>, Failure> {
+    let settings = settings
+        .as_object()
+        .ok_or_else(|| fail("profile settings must be an object"))?;
+    if [
+        "device_file",
+        "server_key_file",
+        "test_message_file",
+        "profile_validated",
+        "validated_protocol_profile",
+    ]
+    .iter()
+    .any(|name| settings.contains_key(*name))
+    {
+        return Err(fail(
+            "managed profile paths and live validation are host controlled",
+        ));
+    }
+    let mut config: Configuration =
+        serde_json::from_value(serde_json::Value::Object(settings.clone()))
+            .map_err(|_| fail("invalid managed profile settings"))?;
+    config.device_file = device.to_owned();
+    config.server_key_file = key.to_owned();
+    Ok(serde_json::to_vec_pretty(&config)?)
+}
+
+pub fn browser_profile(path: &Path) -> Result<serde_json::Value, Failure> {
+    let config = Configuration::read(path)?;
+    let mut view = serde_json::to_value(&config)?;
+    let fields = view
+        .as_object_mut()
+        .ok_or_else(|| fail("invalid managed profile"))?;
+    for field in ["device_file", "server_key_file", "test_message_file"] {
+        fields.remove(field);
+    }
+    fields.insert(
+        "expected_user_id".into(),
+        config.expected_user_id.to_string().into(),
+    );
+    fields.insert(
+        "test_room_id".into(),
+        config.test_room_id.map(|id| id.to_string()).into(),
+    );
+    Ok(view)
+}
+
+/// Persist an owner attestation only when the caller can prove the complete
+/// selected-room compatibility sequence for this very configuration.
+pub fn browser_attestation(path: &Path) -> Result<Vec<u8>, Failure> {
+    let mut config = Configuration::read(path)?;
+    config.profile_validated = true;
+    config.validated_protocol_profile = Some(
+        config
+            .protocol_profile
+            .clone()
+            .unwrap_or_else(|| "android-legacy".into()),
+    );
+    Ok(serde_json::to_vec_pretty(&config)?)
+}
+
 /// Checked local settings. Loading them does not open a socket or create a device.
 pub struct Prepared {
     config: Configuration,
@@ -129,6 +207,38 @@ pub struct Prepared {
 pub struct Approved {
     password: Zeroizing<String>,
     registered_only: bool,
+}
+
+/// Trusted, private human interaction for the shared account workflow.
+/// A challenge must only be delivered to the principal that approved the run.
+pub trait RegistrationUi: Sync {
+    fn approve(
+        &self,
+        cancel: watch::Receiver<bool>,
+    ) -> Pin<Box<dyn Future<Output = io::Result<bool>> + Send + '_>>;
+    fn challenge(&self, code: &str) -> io::Result<()>;
+    fn clear_challenge(&self);
+}
+
+struct Terminal;
+impl RegistrationUi for Terminal {
+    fn approve(
+        &self,
+        cancel: watch::Receiver<bool>,
+    ) -> Pin<Box<dyn Future<Output = io::Result<bool>> + Send + '_>> {
+        Box::pin(ui::registration_approval(cancel))
+    }
+    fn challenge(&self, code: &str) -> io::Result<()> {
+        ui::show_challenge(code)
+    }
+    fn clear_challenge(&self) {}
+}
+
+struct ClearChallenge<'a>(&'a dyn RegistrationUi);
+impl Drop for ClearChallenge<'_> {
+    fn drop(&mut self) {
+        self.0.clear_challenge();
+    }
 }
 
 /// Owner-approved credentials and the exact route/profile bound to their UUID.
@@ -224,10 +334,10 @@ impl Prepared {
             issues.push("credential_age_seconds must be 1..86400");
         }
         if !issues.is_empty() {
-            for issue in issues {
+            for issue in &issues {
                 eprintln!("configuration missing or invalid: {issue}");
             }
-            return Err(fail("check the listed private configuration settings"));
+            return Err(Box::new(ConfigurationIssues(issues)));
         }
         let endpoints = endpoints?;
         let route = Route::configure(&config, &endpoints)?;
@@ -281,6 +391,38 @@ impl Prepared {
         };
         println!("protocol-profile={selected} device-identity-present={existing_identity} owner-profile-validation-recorded={} room-configured={}", prepared.profile_validated(), room.is_some());
         Ok(prepared)
+    }
+
+    pub fn matches_account(&self, email: &str) -> bool {
+        self.config.email == email
+    }
+
+    pub fn has_device_identity(&self) -> bool {
+        self.existing_identity
+    }
+
+    /// The frontend is responsible for verifying its principal and explicit,
+    /// single-run account, room and write consent before calling this method.
+    pub fn permit_confirmed_browser(
+        &self,
+        email: &str,
+        password: Zeroizing<String>,
+        selected_room: RoomId,
+    ) -> Result<Approved, Failure> {
+        if !self.matches_account(email)
+            || self.room != Some(selected_room)
+            || password.is_empty()
+            || password.len() > 1024
+            || password.contains(['\r', '\n', '\0'])
+        {
+            return Err(fail(
+                "browser authorization does not match the configured account and room",
+            ));
+        }
+        Ok(Approved {
+            password,
+            registered_only: false,
+        })
     }
 
     pub fn room(&self) -> Option<RoomId> {
@@ -373,6 +515,19 @@ impl Prepared {
         progress: &Progress,
         cancel: watch::Receiver<bool>,
     ) -> Result<Authorized, Failure> {
+        self.authorize_with(approval, refresh, progress, cancel, &Terminal)
+            .await
+    }
+
+    /// Reuse the same provider, device lock and bounded registration sequence.
+    pub async fn authorize_with(
+        self,
+        approval: Approved,
+        refresh: bool,
+        progress: &Progress,
+        cancel: watch::Receiver<bool>,
+        frontend: &dyn RegistrationUi,
+    ) -> Result<Authorized, Failure> {
         progress.stage.set(Stage::DeviceIdentity);
         let identity = if approval.registered_only {
             if !self.existing_identity {
@@ -408,7 +563,8 @@ impl Prepared {
             }
             None => {
                 progress.stage.set(Stage::DeviceRegistrationApproval);
-                if !ui::registration_approval(cancel.clone())
+                if !frontend
+                    .approve(cancel.clone())
                     .await
                     .map_err(|_| fail("registration approval unavailable or cancelled"))?
                 {
@@ -420,13 +576,16 @@ impl Prepared {
                 let challenge = provider
                     .request_challenge(&email, &approval.password, cancel.clone())
                     .await?;
-                ui::show_challenge(challenge.expose_code())
+                let clear = ClearChallenge(frontend);
+                frontend
+                    .challenge(challenge.expose_code())
                     .map_err(|_| fail("cannot display approval code privately"))?;
                 drop(challenge);
                 progress.stage.set(Stage::DeviceConfirmation);
                 provider
                     .confirm_device(&email, &approval.password, cancel.clone())
                     .await?;
+                drop(clear);
                 progress.stage.set(Stage::PostRegistrationLogin);
                 provider
                     .login(&email, &approval.password, cancel.clone())

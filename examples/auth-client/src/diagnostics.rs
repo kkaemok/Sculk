@@ -1,6 +1,6 @@
 //! Fixed diagnostic labels and evidence bits; no user/peer strings are serializable.
 use serde::Serialize;
-use std::cell::Cell;
+use std::sync::Mutex;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Stage {
@@ -85,24 +85,44 @@ pub struct Milestones {
     pub write_acknowledged: bool,
     pub shutdown: bool,
 }
+pub struct StageState(Mutex<Stage>);
+impl StageState {
+    pub fn get(&self) -> Stage {
+        *self.0.lock().unwrap_or_else(|poison| poison.into_inner())
+    }
+    pub fn replace(&self, stage: Stage) -> Stage {
+        let mut value = self.0.lock().unwrap_or_else(|poison| poison.into_inner());
+        std::mem::replace(&mut *value, stage)
+    }
+
+    pub fn set(&self, stage: Stage) {
+        *self.0.lock().unwrap_or_else(|poison| poison.into_inner()) = stage;
+    }
+}
 pub struct Progress {
-    pub stage: Cell<Stage>,
-    milestones: Cell<Milestones>,
+    pub stage: StageState,
+    milestones: Mutex<Milestones>,
 }
 impl Default for Progress {
     fn default() -> Self {
         Self {
-            stage: Cell::new(Stage::Configuration),
-            milestones: Cell::new(Milestones::default()),
+            stage: StageState(Mutex::new(Stage::Configuration)),
+            milestones: Mutex::new(Milestones::default()),
         }
     }
 }
 impl Progress {
     pub fn milestones(&self) -> Milestones {
-        self.milestones.get()
+        *self
+            .milestones
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
     }
     pub fn completed(&self, stage: Stage) {
-        let mut m = self.milestones.get();
+        let mut m = self
+            .milestones
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
         match stage {
             Stage::Configuration => m.configuration = true,
             Stage::ServerKey => m.server_key = true,
@@ -121,7 +141,6 @@ impl Progress {
             Stage::Shutdown => m.shutdown = true,
             _ => {}
         }
-        self.milestones.set(m);
     }
     // The existing connector calls its dialer for the next stage only AFTER the
     // prior command's reply and endpoint schema were validated.
