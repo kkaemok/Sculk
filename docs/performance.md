@@ -44,7 +44,13 @@ The all-feature workspace benchmarks also covered local framing, BSON,
 encryption, session correlation, room reads, caches and checkpoint commits.
 The updated local encrypted-peer idle sample read 3,884 KiB of RSS after five
 seconds at 0.15% of one CPU core. None of these runs contacted KakaoTalk or ran
-on Oracle Cloud. [Verification](verification.md).
+on Oracle Cloud.
+
+The native GitHub-hosted Ubuntu AArch64 job recorded 1.536 seconds for the
+2,000-counter workload with per-command commits and 0.075 seconds with a group
+size of 32. These numbers apply to commit `ddd6616` on that runner's filesystem.
+[Native AArch64 job](https://github.com/kkaemok/Sculk/actions/runs/46205645403/job/141167588741) ·
+[Verification](verification.md).
 
 Measured 2026-10-24 on the managed x86-64 Linux development host with Rust 1.99.1,
 Tokio 1.54.1, default Cargo release settings. Host reported five logical CPUs
