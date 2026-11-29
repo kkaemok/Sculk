@@ -204,7 +204,9 @@ fn discovery_is_read_only_until_an_explicit_listed_room_is_selected() {
             }
         )
         .is_err());
-    assert!(job.review(7, Zeroizing::new("fixture".into()), None).is_err());
+    assert!(job
+        .review(7, Zeroizing::new("fixture".into()), None)
+        .is_err());
     assert!(job.submit(7, "fixture").is_err());
     assert!(job.enqueue(7, Request::Select(room)).is_err());
     job.details.lock().unwrap().rooms = Some(json!({"rooms":[{"id":room.get().to_string()}]}));

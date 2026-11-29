@@ -381,15 +381,34 @@ impl Job {
             return Err(ApiError::bad("invalid-test-message"));
         }
         let mut details = self.details.lock().map_err(|_| ApiError::internal())?;
-        if !matches!(details.phase, "ready" | "running") || details.busy || details.test_write_used {
+        if !matches!(details.phase, "ready" | "running") || details.busy || details.test_write_used
+        {
             return Err(ApiError::conflict("test-send-unavailable"));
         }
-        let room = requested.or_else(|| self.room()).ok_or_else(|| ApiError::conflict("select-a-room-first"))?;
+        let room = requested
+            .or_else(|| self.room())
+            .ok_or_else(|| ApiError::conflict("select-a-room-first"))?;
         if details.phase == "running" {
-            if !self.room_control.lock().map_err(|_| ApiError::internal())?.as_ref().is_some_and(|control| control.can_test(room)) {
+            if !self
+                .room_control
+                .lock()
+                .map_err(|_| ApiError::internal())?
+                .as_ref()
+                .is_some_and(|control| control.can_test(room))
+            {
                 return Err(ApiError::conflict("test-room-not-active-or-read-only"));
             }
-        } else if Some(room) != self.room() && !details.rooms.as_ref().and_then(|listing| listing["rooms"].as_array()).is_some_and(|rooms| rooms.iter().any(|item| item["id"].as_str() == Some(room.get().to_string().as_str()))) {
+        } else if Some(room) != self.room()
+            && !details
+                .rooms
+                .as_ref()
+                .and_then(|listing| listing["rooms"].as_array())
+                .is_some_and(|rooms| {
+                    rooms
+                        .iter()
+                        .any(|item| item["id"].as_str() == Some(room.get().to_string().as_str()))
+                })
+        {
             return Err(ApiError::bad("invalid-room-scope"));
         }
         let token = Zeroizing::new(super::security::token().map_err(|_| ApiError::internal())?);
@@ -407,7 +426,8 @@ impl Job {
         use subtle::ConstantTimeEq;
         self.check_owner(epoch)?;
         let mut details = self.details.lock().map_err(|_| ApiError::internal())?;
-        if !matches!(details.phase, "ready" | "running") || details.busy || details.test_write_used {
+        if !matches!(details.phase, "ready" | "running") || details.busy || details.test_write_used
+        {
             return Err(ApiError::conflict("test-send-unavailable"));
         }
         let review = details
@@ -420,8 +440,11 @@ impl Job {
             .ok_or_else(|| ApiError::conflict("test-send-review-missing-or-expired"))?;
         if details.phase == "running" {
             let control = self.room_control.lock().map_err(|_| ApiError::internal())?;
-            let response = control.as_ref().ok_or_else(|| ApiError::conflict("test-send-unavailable"))?
-                .queue_test(review.room, review.text).map_err(|_| ApiError::conflict("test-send-unavailable"))?;
+            let response = control
+                .as_ref()
+                .ok_or_else(|| ApiError::conflict("test-send-unavailable"))?
+                .queue_test(review.room, review.text)
+                .map_err(|_| ApiError::conflict("test-send-unavailable"))?;
             let job = self.clone();
             tokio::spawn(async move {
                 let outcome = response.await.unwrap_or("not-submitted");
@@ -433,7 +456,8 @@ impl Job {
                 }
             });
         } else {
-            self.requests.try_send(Request::Send(review.room, review.text))
+            self.requests
+                .try_send(Request::Send(review.room, review.text))
                 .map_err(|_| ApiError::conflict("operation-unavailable"))?;
         }
         details.busy = true;
@@ -870,7 +894,15 @@ impl Job {
                         best_effort_live: true,
                     };
                     if let Some(control) = control {
-                        multi::run(setups, &authorized, session, run_control, control, &state.files.private).await
+                        multi::run(
+                            setups,
+                            &authorized,
+                            session,
+                            run_control,
+                            control,
+                            &state.files.private,
+                        )
+                        .await
                     } else {
                         setups
                             .pop()
@@ -1172,20 +1204,29 @@ pub(crate) async fn send_runtime_test(
     progress: &Progress,
 ) -> &'static str {
     use sculk_bot::{Outbound, OutboundError};
-    if *cancel.borrow() { return "cancelled-before-submission"; }
+    if *cancel.borrow() {
+        return "cancelled-before-submission";
+    }
     match pending_test_in(private) {
         Ok(false) => {}
         Ok(true) => return "unresolved-prior-write",
         Err(_) => return "write-ledger-unavailable",
     }
-    if record_test_in(private, room, "pending").is_err() { return "write-ledger-unavailable"; }
+    if record_test_in(private, room, "pending").is_err() {
+        return "write-ledger-unavailable";
+    }
     let outcome = match adapter.send(room, text, cancel).await {
-        Ok(_) => { progress.completed(Stage::MessageSend); "acknowledged" }
+        Ok(_) => {
+            progress.completed(Stage::MessageSend);
+            "acknowledged"
+        }
         Err(OutboundError::NotSent | OutboundError::Unavailable) => "not-submitted",
         Err(OutboundError::Cancelled) => "cancelled-before-submission",
         Err(OutboundError::Rejected(_)) => "rejected",
         Err(_) => return "delivery-unknown",
     };
-    if record_test_in(private, room, outcome).is_err() { return "write-ledger-unconfirmed"; }
+    if record_test_in(private, room, outcome).is_err() {
+        return "write-ledger-unconfirmed";
+    }
     outcome
 }

@@ -600,7 +600,21 @@ async fn route(state: Arc<State>, request: Request) -> Api<Response> {
         "/api/rooms/preferences" => {
             let input: RoomPreferences = parse(request).await?;
             let rooms = parse_room_ids(&input.rooms)?;
-            state.files.private.atomic("web-rooms.json", &serde_json::to_vec(&rooms.iter().map(|room| room.get().to_string()).collect::<Vec<_>>()).map_err(|_| ApiError::internal())?, true).map_err(|_| ApiError::internal())?;
+            state
+                .files
+                .private
+                .atomic(
+                    "web-rooms.json",
+                    &serde_json::to_vec(
+                        &rooms
+                            .iter()
+                            .map(|room| room.get().to_string())
+                            .collect::<Vec<_>>(),
+                    )
+                    .map_err(|_| ApiError::internal())?,
+                    true,
+                )
+                .map_err(|_| ApiError::internal())?;
             json!({"ok":true})
         }
         "/api/rooms/select" => {
@@ -972,22 +986,43 @@ struct RoomPreferences {
     rooms: Vec<String>,
 }
 fn parse_room_id(id: &str) -> Api<RoomId> {
-    id.parse::<i64>().ok().and_then(|id| RoomId::new(id).ok()).ok_or_else(|| ApiError::bad("invalid-room-id"))
+    id.parse::<i64>()
+        .ok()
+        .and_then(|id| RoomId::new(id).ok())
+        .ok_or_else(|| ApiError::bad("invalid-room-id"))
 }
 fn parse_room_ids(ids: &[String]) -> Api<Vec<RoomId>> {
-    if ids.len() > 16 { return Err(ApiError::bad("invalid-room-scope")); }
+    if ids.len() > 16 {
+        return Err(ApiError::bad("invalid-room-scope"));
+    }
     let mut rooms = Vec::new();
     for id in ids {
         let room = parse_room_id(id)?;
-        if rooms.contains(&room) { return Err(ApiError::bad("invalid-room-scope")); }
+        if rooms.contains(&room) {
+            return Err(ApiError::bad("invalid-room-scope"));
+        }
         rooms.push(room);
     }
     Ok(rooms)
 }
 fn profile_view(state: &State) -> Api {
-    let room_ids: Vec<String> = if state.files.private.exists("web-rooms.json").map_err(|_| ApiError::internal())? {
-        serde_json::from_slice(&state.files.private.read("web-rooms.json", 4096).map_err(|_| ApiError::internal())?).map_err(|_| ApiError::internal())?
-    } else { Vec::new() };
+    let room_ids: Vec<String> = if state
+        .files
+        .private
+        .exists("web-rooms.json")
+        .map_err(|_| ApiError::internal())?
+    {
+        serde_json::from_slice(
+            &state
+                .files
+                .private
+                .read("web-rooms.json", 4096)
+                .map_err(|_| ApiError::internal())?,
+        )
+        .map_err(|_| ApiError::internal())?
+    } else {
+        Vec::new()
+    };
     parse_room_ids(&room_ids)?;
     if !state
         .files

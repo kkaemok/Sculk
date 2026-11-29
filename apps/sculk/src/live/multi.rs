@@ -47,12 +47,22 @@ impl Rooms {
         self
     }
     pub(crate) fn can_test(&self, room: RoomId) -> bool {
-        self.writes && self.desired.borrow().contains(&room) && self.active.lock().is_ok_and(|rooms| rooms.contains(&room))
+        self.writes
+            && self.desired.borrow().contains(&room)
+            && self.active.lock().is_ok_and(|rooms| rooms.contains(&room))
     }
-    pub(crate) fn queue_test(&self, room: RoomId, text: Zeroizing<String>) -> Result<oneshot::Receiver<&'static str>> {
-        if !self.can_test(room) { return Err("test-room-not-active-or-read-only".into()); }
+    pub(crate) fn queue_test(
+        &self,
+        room: RoomId,
+        text: Zeroizing<String>,
+    ) -> Result<oneshot::Receiver<&'static str>> {
+        if !self.can_test(room) {
+            return Err("test-room-not-active-or-read-only".into());
+        }
         let (result, receiver) = oneshot::channel();
-        self.tests.try_send(TestSend { room, text, result }).map_err(|_| "test-send-unavailable")?;
+        self.tests
+            .try_send(TestSend { room, text, result })
+            .map_err(|_| "test-send-unavailable")?;
         Ok(receiver)
     }
     async fn next_test(&self) -> Option<TestSend> {
