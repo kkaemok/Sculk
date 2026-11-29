@@ -190,13 +190,23 @@ fn discovery_is_read_only_until_an_explicit_listed_room_is_selected() {
     job.phase("awaiting-room-selection");
     assert!(job.enqueue(7, Request::Receive).is_err());
     assert!(job.enqueue(7, Request::Members).is_err());
-    assert!(job.enqueue(7, Request::Activate { writes: true, trigger: None }).is_err());
+    assert!(job
+        .enqueue(
+            7,
+            Request::Activate {
+                writes: true,
+                trigger: None
+            }
+        )
+        .is_err());
     assert!(job.review(7, Zeroizing::new("fixture".into())).is_err());
     assert!(job.submit(7, "fixture").is_err());
     assert!(job.enqueue(7, Request::Select(room)).is_err());
     job.details.lock().unwrap().rooms = Some(json!({"rooms":[{"id":room.get().to_string()}]}));
     assert!(job.enqueue(8, Request::Select(room)).is_err());
-    assert!(job.enqueue(7, Request::Select(RoomId::new(42).unwrap())).is_err());
+    assert!(job
+        .enqueue(7, Request::Select(RoomId::new(42).unwrap()))
+        .is_err());
     job.enqueue(7, Request::Select(room)).unwrap();
     assert!(matches!(queue.try_recv(), Ok(Request::Select(id)) if id == room));
     assert!(job.room().is_none());

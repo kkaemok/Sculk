@@ -1033,7 +1033,8 @@ fn save_profile(state: &State, input: Profile) -> Api {
             .atomic(&candidate, &config, false)
             .map_err(|_| ApiError::internal())?;
         let progress = Progress::default();
-        let validated = Prepared::load(&state.files.private_path.join(&candidate), &progress, false);
+        let validated =
+            Prepared::load(&state.files.private_path.join(&candidate), &progress, false);
         state
             .files
             .private

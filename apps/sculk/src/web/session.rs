@@ -157,7 +157,9 @@ impl Coordinator {
             started: Instant::now(),
             profile_stamp,
             selected_profile_stamp: OnceLock::new(),
-            attested: AtomicBool::new(room.is_some() && prepared.require_validated_profile().is_ok()),
+            attested: AtomicBool::new(
+                room.is_some() && prepared.require_validated_profile().is_ok(),
+            ),
             active: AtomicBool::new(false),
             done: AtomicBool::new(false),
             stop,
@@ -271,9 +273,15 @@ impl Job {
             Request::Select(room) => {
                 details.phase == "awaiting-room-selection"
                     && self.room().is_none()
-                    && details.rooms.as_ref().and_then(|listing| listing["rooms"].as_array()).is_some_and(|rooms| {
-                        rooms.iter().any(|item| item["id"].as_str() == Some(room.get().to_string().as_str()))
-                    })
+                    && details
+                        .rooms
+                        .as_ref()
+                        .and_then(|listing| listing["rooms"].as_array())
+                        .is_some_and(|rooms| {
+                            rooms.iter().any(|item| {
+                                item["id"].as_str() == Some(room.get().to_string().as_str())
+                            })
+                        })
             }
             _ => details.phase == "ready" && self.room().is_some(),
         };
@@ -301,7 +309,9 @@ impl Job {
             return Err(ApiError::conflict("test-send-unavailable"));
         }
         let token = Zeroizing::new(super::security::token().map_err(|_| ApiError::internal())?);
-        let room = self.room().ok_or_else(|| ApiError::conflict("select-a-room-first"))?;
+        let room = self
+            .room()
+            .ok_or_else(|| ApiError::conflict("select-a-room-first"))?;
         let preview = json!({"room": room.get().to_string(),"text":&*text,"ticket":&*token});
         details.review = Some(Review {
             token,
@@ -338,7 +348,12 @@ impl Job {
         let milestones = self.progress.milestones();
         self.check_owner(epoch).is_ok()
             && self.room().is_some()
-            && hash == self.selected_profile_stamp.get().copied().unwrap_or(self.profile_stamp)
+            && hash
+                == self
+                    .selected_profile_stamp
+                    .get()
+                    .copied()
+                    .unwrap_or(self.profile_stamp)
             && milestones.https_authentication
             && milestones.loginlist
             && milestones.selected_room
@@ -689,7 +704,8 @@ impl Job {
                             value["name"] = json!(details.name);
                         }
                     }
-                }).await;
+                })
+                .await;
                 if let Ok(mut details) = self.details.lock() {
                     details.rooms = Some(json!({
                         "rooms":rooms,"complete":listing.status.is_ok(),
@@ -735,7 +751,10 @@ impl Job {
             .map_err(|_| "selection stamp already set")?;
         self.room.set(room).map_err(|_| "room already selected")?;
         self.attested.store(false, Ordering::Release);
-        self.details.lock().map_err(|_| "room status unavailable")?.selected = Some(details);
+        self.details
+            .lock()
+            .map_err(|_| "room status unavailable")?
+            .selected = Some(details);
         self.progress.completed(Stage::RoomSelection);
         Ok(())
     }
