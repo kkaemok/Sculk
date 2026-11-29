@@ -750,8 +750,12 @@ fn runtime_failure(error: &sculk_auth_client::Failure) -> &'static str {
     }
     if let Some(error) = error.downcast_ref::<managed::Error>() {
         return match error {
-            managed::Error::Sync(synchronization::Error::UnsupportedSchema) => "room-sync-schema-unsupported",
-            managed::Error::Sync(synchronization::Error::InvalidResponse) => "room-sync-response-invalid",
+            managed::Error::Sync(synchronization::Error::UnsupportedSchema) => {
+                "room-sync-schema-unsupported"
+            }
+            managed::Error::Sync(synchronization::Error::InvalidResponse) => {
+                "room-sync-response-invalid"
+            }
             managed::Error::Sync(synchronization::Error::Storage) => "checkpoint-storage-failed",
             _ => "room-runtime-connection-failed",
         };

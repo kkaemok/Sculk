@@ -913,14 +913,23 @@ impl<'a> Runner<'a> {
             if let Some(scripts) = scripts {
                 return crate::web::installed_snapshot(&host, &scripts, counters).map(
                     |(bot, program)| {
-                        (bot, program.handlers().len(), program.commands().count(), script_names(&program))
+                        (
+                            bot,
+                            program.handlers().len(),
+                            program.commands().count(),
+                            script_names(&program),
+                        )
                     },
                 );
             }
-            host.compile(counters)
-                .map(|(bot, program)| {
-                    (bot, program.handlers().len(), program.commands().count(), script_names(&program))
-                })
+            host.compile(counters).map(|(bot, program)| {
+                (
+                    bot,
+                    program.handlers().len(),
+                    program.commands().count(),
+                    script_names(&program),
+                )
+            })
         })
         .await;
         if let Ok(Ok((mut bot, handlers, commands, scripts))) = replacement {
@@ -1087,7 +1096,10 @@ impl<'a> Runner<'a> {
 }
 
 fn script_names(program: &sculk_script::CompiledScripts) -> Vec<String> {
-    let mut names: Vec<_> = program.handlers().map(|handler| handler.filename.to_owned()).collect();
+    let mut names: Vec<_> = program
+        .handlers()
+        .map(|handler| handler.filename.to_owned())
+        .collect();
     names.sort();
     names.dedup();
     names

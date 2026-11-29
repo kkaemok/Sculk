@@ -595,215 +595,218 @@ impl Job {
         mut cancel: watch::Receiver<bool>,
     ) -> Result<()> {
         loop {
-        let mut session_state = session.subscribe();
-        let outcome = tokio::select! {
-            result = async {
-            if let Some(room) = self.room() {
-                let details = self.verify_room(&session, room, cancel.clone()).await?;
-                self.progress.completed(Stage::RoomSelection);
-                self.details.lock().map_err(|_| "room status unavailable")?.selected = Some(details);
-                self.phase("ready");
-            } else {
-                self.phase("listing-rooms");
-                self.list_rooms(&session, cancel.clone()).await;
-                self.phase("awaiting-room-selection");
-            }
-            loop {
-                let request = tokio::select! { biased;
-                    _ = crate::live::wait_cancel(&mut cancel) => return Ok(None),
-                    change = session_state.changed() => {
-                        if change.is_err() {
-                            return Err(sculk_client::session::AuthError::Interrupted.into());
-                        }
-                        match &*session_state.borrow() {
-                            SessionState::Authenticated => continue,
-                            SessionState::Closed => return Err(sculk_client::session::AuthError::Interrupted.into()),
-                            SessionState::Failed(sculk_client::session::AuthError::Expired) => {
-                                return Err(RuntimeError::Intervention.into());
+            let mut session_state = session.subscribe();
+            let outcome = tokio::select! {
+                result = async {
+                if let Some(room) = self.room() {
+                    let details = self.verify_room(&session, room, cancel.clone()).await?;
+                    self.progress.completed(Stage::RoomSelection);
+                    self.details.lock().map_err(|_| "room status unavailable")?.selected = Some(details);
+                    self.phase("ready");
+                } else {
+                    self.phase("listing-rooms");
+                    self.list_rooms(&session, cancel.clone()).await;
+                    self.phase("awaiting-room-selection");
+                }
+                loop {
+                    let request = tokio::select! { biased;
+                        _ = crate::live::wait_cancel(&mut cancel) => return Ok(None),
+                        change = session_state.changed() => {
+                            if change.is_err() {
+                                return Err(sculk_client::session::AuthError::Interrupted.into());
                             }
-                            SessionState::Failed(error) => return Err(error.clone().into()),
-                            _ => return Err(sculk_client::session::AuthError::State.into()),
-                        }
-                    },
-                    request = requests.recv() => match request { Some(value) => value, None => return Ok(None) },
-                };
-                if !state.admin.active(self.owner) { return Ok(None); }
-                match request {
-                    Request::Rooms => self.list_rooms(&session, cancel.clone()).await,
-                    Request::Select(room) => {
-                        let result = self.select_room(&state, &session, room, cancel.clone()).await;
-                        self.complete_action("room-selection", if result.is_ok() { "passed" } else { "read-failed" });
-                        if result.is_ok() {
-                            self.phase("ready");
-                        } else if self.room().is_some() {
-                            return Err("room selection could not be completed safely".into());
-                        }
-                    }
-                    Request::Members => {
-                        let results = tokio::time::timeout(Duration::from_secs(25), session.room_member_snapshot(self.room().ok_or("selected room required")?, cancel.clone())).await;
-                        let status = match results {
-                            Ok(Ok(snapshot)) => {
-                                let (complete, count, expected, reason) = match snapshot {
-                                    MemberSnapshot::Complete(members) => (true, members.members.len(), None, None),
-                                    MemberSnapshot::Partial {members, expected_count, reason} => (false,members.members.len(),expected_count,Some(format!("{reason:?}"))),
-                                };
-                                if let Ok(mut details) = self.details.lock() {
-                                    details.snapshot = Some(json!({"complete":complete,"observed":count,"expected":expected,"reason":reason}));
+                            match &*session_state.borrow() {
+                                SessionState::Authenticated => continue,
+                                SessionState::Closed => return Err(sculk_client::session::AuthError::Interrupted.into()),
+                                SessionState::Failed(sculk_client::session::AuthError::Expired) => {
+                                    return Err(RuntimeError::Intervention.into());
                                 }
-                                "passed"
-                            },
-                            _ => "read-failed",
-                        };
-                        self.complete_action("member-snapshot",status);
-                    }
-                    Request::Receive => {
-                        let received = sculk_auth_client::validation::receive_one(
-                            &session, self.room().ok_or("selected room required")?, Duration::from_secs(35), cancel.clone(), &self.progress,
-                        ).await;
-                        let outcome = match received {
-                            Ok(()) => "passed",
-                            Err(error) => {
-                                let error: sculk_auth_client::Failure = Box::new(error);
-                                sculk_auth_client::failure_category(&error)
+                                SessionState::Failed(error) => return Err(error.clone().into()),
+                                _ => return Err(sculk_client::session::AuthError::State.into()),
                             }
-                        };
-                        println!("controlled-receive outcome={outcome}");
-                        self.complete_action("receive", outcome);
-                    }
-                    Request::Send(text) => {
-                        let result = self.send_once(&state.files, &session, &text, cancel.clone()).await;
-                        if let Ok(mut details) = self.details.lock() {
-                            details.test_write_used = false;
+                        },
+                        request = requests.recv() => match request { Some(value) => value, None => return Ok(None) },
+                    };
+                    if !state.admin.active(self.owner) { return Ok(None); }
+                    match request {
+                        Request::Rooms => self.list_rooms(&session, cancel.clone()).await,
+                        Request::Select(room) => {
+                            let result = self.select_room(&state, &session, room, cancel.clone()).await;
+                            self.complete_action("room-selection", if result.is_ok() { "passed" } else { "read-failed" });
+                            if result.is_ok() {
+                                self.phase("ready");
+                            } else if self.room().is_some() {
+                                return Err("room selection could not be completed safely".into());
+                            }
                         }
-                        self.complete_action("send", result);
-                    }
-                    Request::Activate {writes, trigger} => {
-                        return Ok(Some((writes, trigger)));
+                        Request::Members => {
+                            let results = tokio::time::timeout(Duration::from_secs(25), session.room_member_snapshot(self.room().ok_or("selected room required")?, cancel.clone())).await;
+                            let status = match results {
+                                Ok(Ok(snapshot)) => {
+                                    let (complete, count, expected, reason) = match snapshot {
+                                        MemberSnapshot::Complete(members) => (true, members.members.len(), None, None),
+                                        MemberSnapshot::Partial {members, expected_count, reason} => (false,members.members.len(),expected_count,Some(format!("{reason:?}"))),
+                                    };
+                                    if let Ok(mut details) = self.details.lock() {
+                                        details.snapshot = Some(json!({"complete":complete,"observed":count,"expected":expected,"reason":reason}));
+                                    }
+                                    "passed"
+                                },
+                                _ => "read-failed",
+                            };
+                            self.complete_action("member-snapshot",status);
+                        }
+                        Request::Receive => {
+                            let received = sculk_auth_client::validation::receive_one(
+                                &session, self.room().ok_or("selected room required")?, Duration::from_secs(35), cancel.clone(), &self.progress,
+                            ).await;
+                            let outcome = match received {
+                                Ok(()) => "passed",
+                                Err(error) => {
+                                    let error: sculk_auth_client::Failure = Box::new(error);
+                                    sculk_auth_client::failure_category(&error)
+                                }
+                            };
+                            println!("controlled-receive outcome={outcome}");
+                            self.complete_action("receive", outcome);
+                        }
+                        Request::Send(text) => {
+                            let result = self.send_once(&state.files, &session, &text, cancel.clone()).await;
+                            if let Ok(mut details) = self.details.lock() {
+                                details.test_write_used = false;
+                            }
+                            self.complete_action("send", result);
+                        }
+                        Request::Activate {writes, trigger} => {
+                            return Ok(Some((writes, trigger)));
+                        }
                     }
                 }
-            }
-            } => result,
-            _ = Self::probe_keepalive(&session) => unreachable!("heartbeat loop does not return"),
-        };
-        let (writes, trigger) = match outcome {
-            Ok(Some(action)) => action,
-            other => {
-                let closed =
-                    tokio::time::timeout(Duration::from_secs(6), session.disconnect_checked())
-                        .await;
-                if matches!(closed, Ok(Ok(()))) {
-                    self.progress.completed(Stage::Shutdown);
-                }
-                return other.map(|_| ());
-            }
-        };
-
-        let state_for_setup = state.clone();
-        let single = trigger.is_some();
-        let room = self.room().ok_or("selected room required")?;
-        let setup = tokio::task::spawn_blocking(move || {
-            let config = state_for_setup.runtime_config()?;
-            if writes && (!config.live.enable_write || pending_test(&state_for_setup.files)?) {
-                return Err("operator-write-policy-denied".into());
-            }
-            let host = Host {
-                config: config.clone(),
-                directory: &state_for_setup.root,
+                } => result,
+                _ = Self::probe_keepalive(&session) => unreachable!("heartbeat loop does not return"),
             };
-            let progress = Progress::default();
-            let setup = RunSetup::prepare(
-                &host,
-                room,
-                RunPolicy {
-                    writes,
-                    durable: true,
-                    allow_multiple: !single,
-                },
-                &progress,
-                |counters| {
-                    super::installed_snapshot(&host, &state_for_setup.files.scripts, counters)
-                },
-            )?;
-            Ok((setup, config))
-        })
-        .await;
-        let (setup, config) = match setup {
-            Ok(Ok(setup)) => setup,
-            Ok(Err(error)) => {
-                let reason = super::runtime_failure(&error);
-                eprintln!("bot-start-failed outcome={reason}");
-                self.complete_action("bot-start", reason);
-                continue;
-            }
-            Err(_) => {
-                self.complete_action("bot-start", "runtime-setup-worker-failed");
-                continue;
-            }
-        };
-        if *cancel.borrow() || !state.admin.active(self.owner) {
-            let _ =
-                tokio::time::timeout(Duration::from_secs(6), session.disconnect_checked()).await;
-            return Ok(());
-        }
-        self.runtime_stop.send_replace(false);
-        let run_cancel = self.runtime_stop.subscribe();
-        self.active.store(true, Ordering::Release);
-        self.phase(if trigger.is_some() {
-            "controlled-command"
-        } else {
-            "running"
-        });
-        let reload = if trigger.is_none() {
-            Some(Reload {
-                signal: None,
-                requests: Some(self.reload.subscribe()),
-                scripts: Some(state.files.scripts.clone()),
-                config,
-                directory: state.root.clone(),
-            })
-        } else {
-            None
-        };
-        let result = {
-            let run = setup.run(
-                &authorized,
-                Some(session),
-                RunControl {
-                    progress: &self.progress,
-                    cancel: run_cancel,
-                    trigger: trigger.as_deref().map(String::as_str),
-                    reload,
-                    observe: Some(self.runtime.clone()),
-                },
-            );
-            tokio::pin!(run);
-            tokio::select! {
-                result = &mut run => result,
-                _ = crate::live::wait_cancel(&mut cancel) => {
-                    self.runtime_stop.send_replace(true);
-                    run.await
+            let (writes, trigger) = match outcome {
+                Ok(Some(action)) => action,
+                other => {
+                    let closed =
+                        tokio::time::timeout(Duration::from_secs(6), session.disconnect_checked())
+                            .await;
+                    if matches!(closed, Ok(Ok(()))) {
+                        self.progress.completed(Stage::Shutdown);
+                    }
+                    return other.map(|_| ());
                 }
+            };
+
+            let state_for_setup = state.clone();
+            let single = trigger.is_some();
+            let room = self.room().ok_or("selected room required")?;
+            let setup = tokio::task::spawn_blocking(move || {
+                let config = state_for_setup.runtime_config()?;
+                if writes && (!config.live.enable_write || pending_test(&state_for_setup.files)?) {
+                    return Err("operator-write-policy-denied".into());
+                }
+                let host = Host {
+                    config: config.clone(),
+                    directory: &state_for_setup.root,
+                };
+                let progress = Progress::default();
+                let setup = RunSetup::prepare(
+                    &host,
+                    room,
+                    RunPolicy {
+                        writes,
+                        durable: true,
+                        allow_multiple: !single,
+                    },
+                    &progress,
+                    |counters| {
+                        super::installed_snapshot(&host, &state_for_setup.files.scripts, counters)
+                    },
+                )?;
+                Ok((setup, config))
+            })
+            .await;
+            let (setup, config) = match setup {
+                Ok(Ok(setup)) => setup,
+                Ok(Err(error)) => {
+                    let reason = super::runtime_failure(&error);
+                    eprintln!("bot-start-failed outcome={reason}");
+                    self.complete_action("bot-start", reason);
+                    continue;
+                }
+                Err(_) => {
+                    self.complete_action("bot-start", "runtime-setup-worker-failed");
+                    continue;
+                }
+            };
+            if *cancel.borrow() || !state.admin.active(self.owner) {
+                let _ = tokio::time::timeout(Duration::from_secs(6), session.disconnect_checked())
+                    .await;
+                return Ok(());
             }
-        };
-        self.active.store(false, Ordering::Release);
-        if *cancel.borrow() || !state.admin.active(self.owner) {
-            return result;
-        }
-        let reason = match &result {
-            Ok(()) => "stopped",
-            Err(error) => super::runtime_failure(error),
-        };
-        eprintln!("bot-stopped outcome={reason}");
-        if result.as_ref().err().is_some_and(|error| {
-            matches!(error.downcast_ref::<RuntimeError>(), Some(RuntimeError::Intervention))
-        }) {
-            return result;
-        }
-        // The runner owns and closes its TCP session. Keep the verified
-        // in-memory authorization and reconnect without a password login.
-        self.phase("connecting");
-        self.complete_action("bot-stop", reason);
-        session = authorized.connect(&self.progress, cancel.clone()).await?;
+            self.runtime_stop.send_replace(false);
+            let run_cancel = self.runtime_stop.subscribe();
+            self.active.store(true, Ordering::Release);
+            self.phase(if trigger.is_some() {
+                "controlled-command"
+            } else {
+                "running"
+            });
+            let reload = if trigger.is_none() {
+                Some(Reload {
+                    signal: None,
+                    requests: Some(self.reload.subscribe()),
+                    scripts: Some(state.files.scripts.clone()),
+                    config,
+                    directory: state.root.clone(),
+                })
+            } else {
+                None
+            };
+            let result = {
+                let run = setup.run(
+                    &authorized,
+                    Some(session),
+                    RunControl {
+                        progress: &self.progress,
+                        cancel: run_cancel,
+                        trigger: trigger.as_deref().map(String::as_str),
+                        reload,
+                        observe: Some(self.runtime.clone()),
+                    },
+                );
+                tokio::pin!(run);
+                tokio::select! {
+                    result = &mut run => result,
+                    _ = crate::live::wait_cancel(&mut cancel) => {
+                        self.runtime_stop.send_replace(true);
+                        run.await
+                    }
+                }
+            };
+            self.active.store(false, Ordering::Release);
+            if *cancel.borrow() || !state.admin.active(self.owner) {
+                return result;
+            }
+            let reason = match &result {
+                Ok(()) => "stopped",
+                Err(error) => super::runtime_failure(error),
+            };
+            eprintln!("bot-stopped outcome={reason}");
+            if result.as_ref().err().is_some_and(|error| {
+                matches!(
+                    error.downcast_ref::<RuntimeError>(),
+                    Some(RuntimeError::Intervention)
+                )
+            }) {
+                return result;
+            }
+            // The runner owns and closes its TCP session. Keep the verified
+            // in-memory authorization and reconnect without a password login.
+            self.phase("connecting");
+            self.complete_action("bot-stop", reason);
+            session = authorized.connect(&self.progress, cancel.clone()).await?;
         }
     }
 
