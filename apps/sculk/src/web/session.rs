@@ -1004,7 +1004,7 @@ impl Job {
                         if *cancel.borrow() {
                             break;
                         }
-                        let get = |index| async move {
+                        let get = |index: usize| async move {
                             match summaries.get(index) {
                                 Some(summary) => name(session, summary.id).await,
                                 None => None,
