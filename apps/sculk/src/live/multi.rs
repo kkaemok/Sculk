@@ -201,6 +201,7 @@ pub(crate) async fn run(
         let shared = Arc::new(session);
         group.generation += 1;
         let result = group.drive(shared.clone()).await;
+        let failed_stage = group.control.progress.stage.get();
         group.rooms.set_active(Vec::new());
         for runner in &mut group.runners {
             runner.room.detach_shared();
@@ -210,23 +211,30 @@ pub(crate) async fn run(
             tokio::time::timeout(Duration::from_secs(6), session.disconnect_checked()).await,
             Ok(Ok(()))
         );
-        if group.stopping() {
-            if closed {
-                group.control.progress.completed(Stage::Shutdown);
-                group.status("closed");
-                return Ok(());
-            }
-            return Err(RuntimeError::Shutdown.into());
+        if closed {
+            group.control.progress.completed(Stage::Shutdown);
         }
         match result {
-            Ok(()) if closed => return Ok(()),
+            Ok(()) if closed => {
+                group.status("closed");
+                group.control.progress.stage.set(Stage::Complete);
+                return Ok(());
+            }
             Ok(()) => return Err(RuntimeError::Shutdown.into()),
             Err(error) => {
                 let recover = error
                     .downcast_ref::<managed::Error>()
                     .is_some_and(recoverable);
                 if !recover {
+                    group.control.progress.stage.set(failed_stage);
                     return Err(error);
+                }
+                if group.stopping() {
+                    return if closed {
+                        Ok(())
+                    } else {
+                        Err(RuntimeError::Shutdown.into())
+                    };
                 }
             }
         }
@@ -325,10 +333,9 @@ impl Group<'_> {
         let mut selection = self.rooms.desired.subscribe();
         let mut active = Vec::new();
         for runner in &mut self.runners {
-            // Verify membership in the requested room before issuing any WRITE.
-            // Also keep an attached handle for account heartbeat when all are off.
+            // Keep an attached handle for account heartbeat even when all rooms
+            // are disabled. Each enabled room is verified by apply_rooms.
             runner.room.attach_shared(session.clone())?;
-            runner.synchronize().await?;
         }
         let desired = selection.borrow_and_update().clone();
         self.apply_rooms(&desired, &mut active, &session).await?;
@@ -427,8 +434,17 @@ impl Group<'_> {
                     }
                     self.status("healthy");
                 }
-                Ok(Incoming::Malformed(_)) | Err(ReceiveError::Lagged(_)) => {
+                Ok(Incoming::Malformed(_)) => {
                     self.status("lagged");
+                    self.reconcile_all(&active).await?;
+                }
+                Err(ReceiveError::Lagged(count)) => {
+                    self.status("lagged");
+                    for runner in &mut self.runners {
+                        if active.contains(&runner.room.room_id()) {
+                            runner.notify(Event::Lagged(count)).await?;
+                        }
+                    }
                     self.reconcile_all(&active).await?;
                 }
                 Ok(event) => {
@@ -470,7 +486,9 @@ impl Group<'_> {
             for _ in 1..count {
                 bots.push(host.install(&program)?);
             }
-            Ok((bots, program.handlers().len(), program.commands().count()))
+            let handlers = program.handlers().len();
+            let commands = program.commands().count();
+            Ok((bots, handlers, commands))
         })
         .await;
         if let Ok(Ok((bots, handlers, commands))) = replacement {
@@ -488,6 +506,107 @@ impl Group<'_> {
             self.status("scripts-reloaded");
         } else {
             self.status("script-reload-rejected");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::live::tests::{connect_pair, program, receive, wait_boundary};
+    use bson::doc;
+    use futures_util::SinkExt;
+    use sculk_protocol::{Command, Packet};
+
+    #[tokio::test]
+    async fn shared_session_routes_two_rooms_and_toggles_without_relogin() {
+        let root = tempfile::tempdir().unwrap();
+        let first = RoomId::new(9_007_199_254_740_993).unwrap();
+        let second = RoomId::new(9_007_199_254_740_994).unwrap();
+        let paths = [root.path().join("first"), root.path().join("second")];
+        let progress = Progress::default();
+        let (stop, cancel) = watch::channel(false);
+        let (session, mut peer) = connect_pair(cancel.clone(), Duration::from_secs(30)).await;
+        let rooms = Rooms::new(vec![first, second]).unwrap();
+        let mut group = Group {
+            runners: Vec::new(),
+            control: RunControl {
+                progress: &progress,
+                cancel: cancel.clone(),
+                trigger: None,
+                reload: None,
+                observe: None,
+            },
+            rooms: rooms.clone(),
+            generation: 1,
+        };
+        for (room, path) in [first, second].into_iter().zip(&paths) {
+            let state = State::open(room, path, true, 1, None).unwrap();
+            let tracker = Room::new(room, 32, managed::Budget::default(), &state.staged).unwrap();
+            group.runners.push(Runner::new(
+                program(1000),
+                tracker,
+                state,
+                &progress,
+                cancel.clone(),
+                None,
+                Some(Duration::from_millis(1)),
+            ));
+        }
+        let shared = Arc::new(session);
+        let packet = |id, name, body: bson::Document| {
+            Packet::from_document(id, Command::new(name).unwrap(), &body).unwrap()
+        };
+        let (result, ()) = tokio::join!(group.drive(shared.clone()), async {
+            for room in [first, second] {
+                let query = receive(&mut peer, "CHATINFO").await;
+                assert_eq!(query.document().unwrap(), doc! {"chatId":room.get()});
+                peer.send(packet(query.id, "CHATINFO", doc! {
+                    "chatInfo":{"chatId":room.get(),"lastLogId":0_i64}
+                })).await.unwrap();
+            }
+            for (room, path) in [first, second].into_iter().zip(&paths) {
+                peer.send(packet(0, "MSG", doc! {
+                    "chatId":room.get(),
+                    "chatLog":{"chatId":room.get(),"logId":1_i64,"prevId":0_i64,"authorId":2_i64,"type":1_i32,"sendAt":10_i64,"message":"!ping"}
+                })).await.unwrap();
+                let write = receive(&mut peer, "WRITE").await;
+                assert_eq!(write.document().unwrap().get_i64("chatId").unwrap(), room.get());
+                peer.send(packet(write.id, "WRITE", doc! {"chatId":room.get(),"logId":2_i64,"sendAt":11_i64})).await.unwrap();
+                wait_boundary(path, 1).await;
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            rooms.toggle(second, false).unwrap();
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while rooms.status()[1]["active"] != false {
+                    tokio::task::yield_now().await;
+                }
+            }).await.unwrap();
+            // An unapproved/disabled message cannot enter the second handler.
+            peer.send(packet(0, "MSG", doc! {
+                "chatId":second.get(),
+                "chatLog":{"chatId":second.get(),"logId":2_i64,"prevId":1_i64,"authorId":2_i64,"type":1_i32,"sendAt":12_i64,"message":"!ping"}
+            })).await.unwrap();
+            rooms.toggle(second, true).unwrap();
+            let query = receive(&mut peer, "CHATINFO").await;
+            assert_eq!(query.document().unwrap(), doc! {"chatId":second.get()});
+            peer.send(packet(query.id, "CHATINFO", doc! {
+                "chatInfo":{"chatId":second.get(),"lastLogId":2_i64}
+            })).await.unwrap();
+            let sync = receive(&mut peer, "SYNCMSG").await;
+            assert_eq!(sync.document().unwrap().get_i64("chatId").unwrap(), second.get());
+            peer.send(packet(sync.id, "SYNCMSG", doc! {
+                "isOK":true,"chatLogs":[{"chatId":second.get(),"logId":2_i64,"prevId":1_i64,"authorId":2_i64,"type":1_i32,"sendAt":12_i64,"message":"!ping"}]
+            })).await.unwrap();
+            wait_boundary(&paths[1], 2).await;
+            stop.send_replace(true);
+        });
+        result.unwrap();
+        assert_eq!(group.runners[0].health.writes, 1);
+        assert_eq!(group.runners[1].health.writes, 1);
+        assert_eq!(group.runners[1].health.reconciled, 1);
+        for runner in &mut group.runners {
+            runner.room.detach_shared();
         }
     }
 }
