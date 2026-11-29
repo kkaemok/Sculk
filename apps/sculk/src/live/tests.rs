@@ -873,9 +873,10 @@ async fn explicit_web_start_skips_old_history_and_dispatches_new_command() {
                 let incoming = packet(0, "MSG", doc! {"chatId":ROOM,"chatLog":message});
                 assert!(Message::from_packet(incoming.clone()).is_ok());
                 peer.send(incoming).await.unwrap();
-                let write = tokio::time::timeout(Duration::from_secs(3), receive(&mut peer, "WRITE"))
-                    .await
-                    .expect("first command must write without SYNCMSG");
+                let write =
+                    tokio::time::timeout(Duration::from_secs(3), receive(&mut peer, "WRITE"))
+                        .await
+                        .expect("first command must write without SYNCMSG");
                 assert_eq!(write.document().unwrap().get_str("msg").unwrap(), "Pong!");
                 peer.send(packet(
                     write.id,
@@ -890,9 +891,10 @@ async fn explicit_web_start_skips_old_history_and_dispatches_new_command() {
                 // inside its one-second pacing window.
                 tokio::time::sleep(Duration::from_millis(1100)).await;
                 push(&mut peer, 24, 23).await;
-                let write = tokio::time::timeout(Duration::from_secs(3), receive(&mut peer, "WRITE"))
-                    .await
-                    .expect("second command must write without SYNCMSG");
+                let write =
+                    tokio::time::timeout(Duration::from_secs(3), receive(&mut peer, "WRITE"))
+                        .await
+                        .expect("second command must write without SYNCMSG");
                 assert_eq!(write.document().unwrap().get_str("msg").unwrap(), "Pong!");
                 peer.send(packet(
                     write.id,
@@ -937,12 +939,9 @@ async fn live_activity_survives_sqlite_restart_without_counting_history() {
             .resume_live_at(Some(MessageId::new(10).unwrap()), &mut runner.state.staged)
             .unwrap();
         runner.persist(false).await.unwrap();
-        let incoming = Message::from_packet(packet(
-            0,
-            "MSG",
-            doc! {"chatId":ROOM,"chatLog":log(11,10)},
-        ))
-        .unwrap();
+        let incoming =
+            Message::from_packet(packet(0, "MSG", doc! {"chatId":ROOM,"chatLog":log(11,10)}))
+                .unwrap();
         runner.dispatch(&incoming, None).await.unwrap();
         assert_eq!(activity.member(id, member).unwrap().messages, 1);
     }
