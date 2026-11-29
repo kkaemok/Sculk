@@ -1,3 +1,5 @@
+#[cfg(feature = "web")]
+pub(super) mod multi;
 mod outbound;
 mod state;
 #[cfg(test)]
@@ -272,6 +274,20 @@ impl RunSetup {
         } else {
             State::probe(room)
         };
+        Self::from_state(host, room, writes, state, progress, compile)
+    }
+
+    fn from_state(
+        host: &Host<'_>,
+        room: RoomId,
+        writes: bool,
+        state: State,
+        progress: &Progress,
+        compile: impl FnOnce(
+            Arc<sculk_script::GlobalCounters>,
+        ) -> Result<(Bot, sculk_script::CompiledScripts)>,
+    ) -> Result<Self> {
+        let live = &host.config.live;
         progress.stage.set(Stage::Configuration);
         let (mut bot, program) =
             compile(state.counters.clone()).map_err(|_| SetupError::Scripts)?;
