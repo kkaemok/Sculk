@@ -445,6 +445,18 @@ mod tests {
     use std::{collections::HashSet, sync::atomic::AtomicI64};
 
     #[test]
+    fn kick_requires_room_link_and_correlated_status() {
+        let room = RoomId::new(42).unwrap();
+        let packet = |name, doc| Packet::from_document(0, Command::new(name).unwrap(), &doc).unwrap();
+        assert_eq!(kick_link(room, &packet("CHATINFO", bson::doc! {"chatInfo":{"chatId":42_i64,"li":99_i64}})), Ok(99));
+        assert!(kick_link(room, &packet("CHATINFO", bson::doc! {"chatInfo":{"chatId":43_i64,"li":99_i64}})).is_err());
+        assert!(kick_link(room, &packet("CHATINFO", bson::doc! {"chatInfo":{"chatId":42_i64}})).is_err());
+        assert_eq!(kick_status(&packet("KICKMEM", bson::doc! {})), Ok(()));
+        assert_eq!(kick_status(&packet("KICKMEM", bson::doc! {"status":-1_i32})), Err(SendError::Rejected(-1)));
+        assert_eq!(kick_status(&packet("WRITE", bson::doc! {})), Err(SendError::DeliveryUnknown));
+    }
+
+    #[test]
     fn tablet_ids_stay_positive_across_a_clock_fold_and_skip_zero() {
         let sequence = AtomicI64::new(-1);
         let before = 0x7fff_ff9a;

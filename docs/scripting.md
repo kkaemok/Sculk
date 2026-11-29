@@ -691,9 +691,22 @@ the existing room-scoped structured send path and write policy. The remaining-te
 
 ```vb
 command !강퇴 <id: integer>:
-    permission: moderation.kick
+    permissions: "moderation.kick"
     trigger:
         kick arg-1
 ```
 
 The `kick` effect requires an explicit `moderation.kick` permission for the current actor and room, and live writes. The bot account must have the KakaoTalk host/co-host role. It accepts an exact positive integer ID or a room-scoped member (including an available optional member). The client resolves the open link via CHATINFO and sends one KICKMEM request; it does not retry ambiguous delivery or pretend a message log ID exists. A kick consumes one existing per-event write slot. Exact protocol fields are corroborated by node-kakao stable and Agent Messenger; live Sculk compatibility is not verified. Whether the peer accepts a departed user ID remains unverified. No local blocklist entry is misrepresented as a server kick.
+
+Register the permission in `sculk.toml` with a room-specific grant (replace the example IDs with exact values):
+
+```toml
+[[permissions]]
+name = "moderation.kick"
+default = false
+
+[[permissions.rules]]
+sender = 123456789
+room = 987654321
+grant = true
+```

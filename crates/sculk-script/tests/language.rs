@@ -1173,3 +1173,49 @@ command !답장하기 <text: remaining-text>:
     assert_eq!(report.failures, 0);
     assert_eq!(*mock.0.lock().unwrap(), [(10, "hello world".into())]);
 }
+
+#[tokio::test]
+async fn kick_effect_requires_room_permission_even_without_command_permission() {
+    #[derive(Default)]
+    struct Moderation(Mutex<Vec<(i64, i64)>>);
+    impl Outbound for Moderation {
+        fn send<'a>(
+            &'a self,
+            _: RoomId,
+            _: &'a str,
+            _: watch::Receiver<bool>,
+        ) -> BoxFuture<'a, Result<OutboundReceipt, OutboundError>> {
+            Box::pin(async { Err(OutboundError::NotSent) })
+        }
+        fn kick_member<'a>(
+            &'a self,
+            room: RoomId,
+            member: sculk_bot::RoomMemberId,
+            _: watch::Receiver<bool>,
+        ) -> BoxFuture<'a, Result<OutboundReceipt, OutboundError>> {
+            Box::pin(async move {
+                self.0.lock().unwrap().push((room.get(), member.get()));
+                Ok(OutboundReceipt::ModerationAcknowledged)
+            })
+        }
+    }
+    let p = compile("command !강퇴 <id: integer>:\n    trigger:\n        kick arg-1\n");
+    for allowed in [false, true] {
+        let mock = Arc::new(Moderation::default());
+        let mut bot = Bot::new(Config::default()).unwrap();
+        bot.permission(sculk_bot::PermissionId::new("moderation.kick").unwrap(), allowed).unwrap();
+        bot.outbound(mock.clone());
+        let bot = p.install(bot).unwrap();
+        let (tx, source) = sculk_bot::channel(1).unwrap();
+        tx.send(event(1, "!강퇴 9007199254740993")).await.unwrap();
+        drop(tx);
+        let (_tx, cancel) = watch::channel(false);
+        let report = bot.run(source, cancel).await;
+        assert_eq!(report.failures, if allowed { 0 } else { 1 });
+        if allowed {
+            assert_eq!(*mock.0.lock().unwrap(), [(i64::MAX, 9_007_199_254_740_993)]);
+        } else {
+            assert!(mock.0.lock().unwrap().is_empty());
+        }
+    }
+}
