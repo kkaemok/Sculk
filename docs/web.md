@@ -84,9 +84,13 @@ receive, send and command dispatch have independent results. The room metadata
 check validates the selected room ID and read response. The protocol evidence
 does not establish server management roles. The browser can retrieve a bounded
 account room listing and a partial or complete member snapshot for the selected
-room. The selected test room is fixed per authorized run. Choose a different
-room in the profile after disconnecting. Other rooms are never activated
-implicitly.
+room. The test room can be selected after login without entering an ID.
+For normal web bot operation, explicitly select up to 16 listed rooms and
+approve that scope before starting. The account session is shared, with
+independent room checkpoints and write fences. Approved rooms can be enabled
+or disabled while running. Re-enabling starts at the current live watermark
+under the live-only policy; no old messages are replayed into scripts.
+Controlled command checks remain bound to the selected test room.
 
 One-shot send review freezes the exact destination and text behind an expiring
 one-use ticket. The write ledger stores only its room and outcome and is
