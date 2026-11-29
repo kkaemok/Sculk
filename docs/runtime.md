@@ -179,3 +179,36 @@ The optional offline storage setting commit_every defaults to 1. Setting it to
 boundary and on clean EOF or :quit. A crash can lose the uncommitted group.
 The live host always saves changed counters before recording the associated
 processed checkpoint. [Storage measurements](performance.md).
+
+
+## Advanced offline fixture and read-only directory
+
+Build the executable, then run this example in a fresh directory.
+
+```sh
+cargo build -p sculk --locked
+SCULK="$(pwd)/target/debug/sculk"
+ADVANCED="$(pwd)/examples/openchat-bot/advanced.sculk"
+work="$(mktemp -d)"
+cd "$work"
+"$SCULK" init
+cp "$ADVANCED" scripts/chat.sculk
+printf '\n[statistics]\nenabled = true\ntimezone_offset_minutes = 540\n' >> sculk.toml
+"$SCULK" script check
+printf ':ready\n:member-add 2 홍 길동\n안녕\n/정보\n!채팅수\n스컬크야 멘션\n:quit\n' |
+    "$SCULK" run --offline
+```
+
+The offline console also accepts `:member-leave ID` and `:bot-join ID NAME`.
+Use the configured `offline_sender` as the synthetic target of `:bot-join`.
+The fixture events exist only in the local console.
+
+For an existing owner-authorized live installation, `[live] member_directory = true`
+allows additional read-only CHATINFO and GETMEM snapshots in the selected room.
+It is off by default. The runner starts one time-bounded refresh after
+synchronization and refreshes at most once per five minutes within a connection
+generation. A candidate membership change or a gap invalidates member data.
+Lookups and structured mentions fail locally until a complete, unexpired
+snapshot is available. Room queries never enter a room or mark it read. The
+application keeps the same directory and activity state across script reload.
+[Authentication](authentication.md) · [Script availability](scripting.md).

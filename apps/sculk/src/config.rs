@@ -18,8 +18,39 @@ pub struct Configuration {
     pub limits: LimitsSettings,
     pub storage: StorageSettings,
     pub live: LiveSettings,
+    pub statistics: StatisticsSettings,
     pub permissions: Vec<Permission>,
     pub rooms: Vec<RoomSettings>,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct StatisticsSettings {
+    pub enabled: bool,
+    pub member_capacity: usize,
+    pub timezone_offset_minutes: i16,
+}
+impl Default for StatisticsSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            member_capacity: 1024,
+            timezone_offset_minutes: 0,
+        }
+    }
+}
+impl StatisticsSettings {
+    pub fn open(&self, rooms: &[RoomId]) -> crate::Result<Option<Arc<sculk_bot::Activity>>> {
+        if self.enabled {
+            Ok(Some(Arc::new(sculk_bot::Activity::new(
+                rooms,
+                self.member_capacity,
+                self.timezone_offset_minutes,
+            )?)))
+        } else {
+            Ok(None)
+        }
+    }
 }
 
 #[derive(Clone, Deserialize)]
@@ -83,6 +114,8 @@ pub struct LiveSettings {
     pub checkpoint_dir: Option<PathBuf>,
     #[cfg_attr(not(all(unix, feature = "live-validation")), allow(dead_code))]
     pub enable_write: bool,
+    #[cfg_attr(not(all(unix, feature = "live-validation")), allow(dead_code))]
+    pub member_directory: bool,
     pub write_interval_seconds: u64,
 }
 
@@ -91,6 +124,7 @@ impl Default for LiveSettings {
         Self {
             checkpoint_dir: None,
             enable_write: false,
+            member_directory: false,
             write_interval_seconds: 2,
         }
     }
@@ -146,6 +180,11 @@ impl Configuration {
         }
         if !(1..=60).contains(&config.live.write_interval_seconds) {
             return Err("write_interval_seconds must be within 1..60".into());
+        }
+        if !(1..=4096).contains(&config.statistics.member_capacity)
+            || !(-840..=840).contains(&config.statistics.timezone_offset_minutes)
+        {
+            return Err("invalid bounded statistics configuration".into());
         }
         let default_room = RoomId::new(config.bot.offline_room)?;
         SenderId::new(config.bot.offline_sender)?;

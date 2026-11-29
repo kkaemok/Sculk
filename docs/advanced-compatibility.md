@@ -83,6 +83,22 @@ implemented row remains owner-unverified against KakaoTalk.
 | PING, SYNCMSG and recovery | Agent `protocol/session.ts`, `client.ts`, `sync-state-store.ts` and tests; node `src/packet/chat/sync-msg.ts`; Kiwi headless updater | Bounded PING, room history cursor and last log, MSG reconciliation. Agent LOGINLIST cache is device-scoped; its cached token is not credential expiry. | Existing Sculk managed chat lifecycle, checkpoint and bounded history fixtures. No adoption of upstream credential persistence or cached LOGINLIST state. |
 | OpenChat entry, roles and moderation | node `src/openlink/`, `src/packet/chat/{join-link,chat-on-room,kl-sync}.ts`; Agent `client.ts` | Historical join/entry and administrative APIs can mutate room or unread state. No owner-approved current mutation or event contract for Sculk. | Unavailable. Read-only snapshots do not use entry fallback. |
 
+## Script-facing operation status
+
+| Capability | Current status |
+| --- | --- |
+| Typed metadata, message filters, room-scoped member lookup, mentions and quotes | Implemented and offline verified. Existing SDK messaging and snapshot requests are covered by local peer tests. Current real-service behavior awaits owner checks. |
+| Member join, departure, rejoin and bot membership addition | Explicit host and console fixtures only. Agent's NEWMEM and DELMEM fields support candidate snapshot invalidation. They do not establish attendance reasons or verified own-room membership for Android. |
+| Bot ready | Explicit authorized application fixture, separate from membership and reconnection. |
+| Script-visible message history or nickname history, calendars, native moderation, media transfer, read or mutation events | Unsupported in the script runtime. Native mutation and media work also require independent profile-specific request, privilege and receipt evidence. |
+| Multi-room application recovery and multiple live effects | Bounded multi-room SDK remains available. The executable retains one selected room and the existing single-attempt durable fence. |
+
+The public repository heads listed below were checked again on 2026-11-28.
+Agent Messenger, KiwiTalk, node-kakao, OpenKakao CLI, KakaoForge and loco-wrapper
+all matched the pinned revisions. The review found no independent Android
+evidence for additional membership, moderation or media behavior. No account
+requests were issued. [Source limitations](research.md).
+
 ## Pinned reference inventory
 
 | Reference | Exact revision and license | Inspected paths and scope |

@@ -305,3 +305,144 @@ fn a_piped_live_command_validation_stops_at_operator_authorization() {
     assert!(!report.contains("fixture@example.invalid") && !report.contains("!ping"));
     assert!(!root.join("device").exists());
 }
+
+#[test]
+fn room_scoped_fixtures_exercise_typed_context_options_statistics_and_messaging() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    assert!(command(root).arg("init").status().unwrap().success());
+    fs::write(
+        root.join("sculk.toml"),
+        "[bot]\noffline_room = 9007199254740993\noffline_sender = 1\n[statistics]\nenabled = true\n[[rooms]]\nid = 9007199254740993\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("scripts/chat.sculk"),
+        r#"
+options:
+    bot-name: "스컬크"
+    prefixes: "스컬크야 "
+멤버가 입장했을 때:
+    "%name of event-member%님, 환영합니다!"라고 답장
+on member rejoin:
+    reply "다시 오셨군요!"
+on member leave:
+    reply "%name of event-member%님이 퇴장하셨습니다."
+on bot ready:
+    reply "{@bot-name} 준비 완료"
+on bot join:
+    reply "{@bot-name} 입장"
+command 정보 <target: member = sender>:
+    trigger:
+        if name of arg-1 is available:
+            reply "%name of arg-1%:%id of current-room%:%message count of sender%"
+command 멘션 <target: member = sender>:
+    trigger:
+        set {_draft} to message builder
+        append mention of arg-1 to {_draft}
+        append "님 😀" to {_draft}
+        send {_draft} to event-room
+command 인용:
+    trigger:
+        set {_target} to event-message
+        reply to {_target} with "확인"
+"#,
+    )
+    .unwrap();
+    let output = run(
+        root,
+        concat!(
+            ":ready\n:member-add 2 둘 😀\n:member-leave 2\n:member-add 2 둘 😀\n",
+            ":member-add 1 한 사람\n스컬크야 정보\n스컬크야 멘션\n스컬크야 인용\n:quit\n"
+        )
+        .as_bytes(),
+    );
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    for expected in [
+        "스컬크 준비 완료",
+        "둘 😀님, 환영합니다!",
+        "둘 😀님이 퇴장하셨습니다.",
+        "다시 오셨군요!",
+        "한 사람:9007199254740993:1",
+        "Bot (mock structured): @한 사람님 😀",
+        "Bot (mock quote): 확인",
+    ] {
+        assert!(
+            stdout.contains(expected),
+            "missing {expected:?} in {stdout:?}"
+        );
+    }
+    assert!(!stdout.contains("스컬크 입장"), "{stdout}");
+}
+
+#[test]
+fn syntax_catalog_is_machine_readable_and_searches_aliases() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let output = command(root)
+        .args(["syntax", "export", "--format", "json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let catalog: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(catalog["schema_version"], 1);
+    assert!(catalog["counts"]["events"].as_u64().unwrap() > 10);
+    let entries = catalog["entries"].as_array().unwrap();
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|entry| entry["category"] == "effects" && entry["name"] == "reply")
+            .count(),
+        1
+    );
+    let output = command(root)
+        .args(["syntax", "search", "멤버가 입장했을 때"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(String::from_utf8(output.stdout)
+        .unwrap()
+        .contains("member join"));
+}
+
+#[test]
+fn documented_advanced_example_compiles_and_runs() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    assert!(command(root).arg("init").status().unwrap().success());
+    fs::write(root.join("sculk.toml"), "[statistics]\nenabled = true\n").unwrap();
+    fs::write(
+        root.join("scripts/chat.sculk"),
+        include_str!("../../../examples/openchat-bot/advanced.sculk"),
+    )
+    .unwrap();
+    let commands = command(root).args(["script", "commands"]).output().unwrap();
+    assert!(commands.status.success(), "{commands:?}");
+    let commands = String::from_utf8(commands.stdout).unwrap();
+    assert!(
+        commands.contains("/정보 [닉네임 또는 방 멤버 ID]"),
+        "{commands}"
+    );
+    let output = run(
+        root,
+        ":ready\n:member-add 2 홍 길동\n안녕\n/정보\n!채팅수\n스컬크야 멘션\n".as_bytes(),
+    );
+    assert!(output.status.success(), "{output:?}");
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.is_empty(), "{stderr}");
+    let output = String::from_utf8(output.stdout).unwrap();
+    for fragment in [
+        "스컬크 봇이 준비되었습니다.",
+        "홍 길동님, 환영합니다!",
+        "Bot (mock quote): 안녕하세요!",
+        "홍 길동 · ID 2",
+        "이 실행에서 관찰한 메시지: 3",
+        "Bot (mock structured): @홍 길동님, 안녕하세요! 😀",
+    ] {
+        assert!(
+            output.contains(fragment),
+            "missing {fragment:?} in {output:?}"
+        );
+    }
+}

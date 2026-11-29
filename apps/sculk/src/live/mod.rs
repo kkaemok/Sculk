@@ -149,7 +149,23 @@ fn execute(
         State::open(room, &directory, writes, storage_path.as_deref())?
     };
     progress.stage.set(Stage::Configuration);
-    let (bot, _) = host.compile(state.counters.clone())?;
+    let (mut bot, _) = host.compile(state.counters.clone())?;
+    let activity = host.config.statistics.open(&[room])?;
+    if let Some(activity) = &activity {
+        bot.activity(activity.clone());
+    }
+    let directory = if live.member_directory {
+        Some(Arc::new(sculk_bot::Directory::new(
+            &[room],
+            1024,
+            Duration::from_secs(360),
+        )?))
+    } else {
+        None
+    };
+    if let Some(directory) = &directory {
+        bot.directory(directory.clone());
+    }
     let approval = if service {
         permit_service(&prepared, writes, progress)?
     } else {
@@ -184,6 +200,8 @@ fn execute(
                 writes.then(|| Duration::from_secs(live.write_interval_seconds)),
             );
             runner.reload = reload;
+            runner.activity = activity;
+            runner.directory = directory;
             runner
                 .run(|| authorized.connect(progress, cancel.clone()))
                 .await
@@ -272,6 +290,9 @@ struct Runner<'a> {
     echoes: VecDeque<MessageId>,
     health: Health,
     reload: Option<Reload>,
+    activity: Option<Arc<sculk_bot::Activity>>,
+    directory: Option<Arc<sculk_bot::Directory>>,
+    directory_refresh: Option<Instant>,
 }
 
 struct Reload {
@@ -310,6 +331,9 @@ impl<'a> Runner<'a> {
             echoes: VecDeque::new(),
             health: Health::default(),
             reload: None,
+            activity: None,
+            directory: None,
+            directory_refresh: None,
         }
     }
 
@@ -439,6 +463,11 @@ impl<'a> Runner<'a> {
             } else {
                 None
             };
+            self.directory_refresh = None;
+            self.refresh_directory().await;
+            if self.stopping() {
+                return Ok(());
+            }
             self.health("ready");
             self.notify(Event::Connection(Connection::State {
                 generation: self.room.generation(),
@@ -550,6 +579,35 @@ impl<'a> Runner<'a> {
         }
     }
 
+    async fn refresh_directory(&mut self) {
+        let Some(directory) = &self.directory else {
+            return;
+        };
+        let now = Instant::now();
+        if self.directory_refresh.is_some_and(|due| now < due) {
+            return;
+        }
+        self.directory_refresh = Some(now + Duration::from_secs(300));
+        let room = self.room.room_id();
+        let Ok(Ok((details, members))) = tokio::time::timeout(
+            Duration::from_secs(8),
+            self.room.read_directory(self.cancel.clone()),
+        )
+        .await
+        else {
+            directory.invalidate(room);
+            self.health("directory-unavailable");
+            return;
+        };
+        let now = std::time::Instant::now();
+        if directory.update_room(details.into(), now).is_err()
+            || directory.update_members(members, now).is_err()
+        {
+            directory.invalidate(room);
+            self.health("directory-unavailable");
+        }
+    }
+
     async fn next(&mut self, heartbeat: &mut Instant, deadline: Option<Instant>) -> Result<Next> {
         loop {
             self.progress.stage.set(Stage::MessageReception);
@@ -567,6 +625,7 @@ impl<'a> Runner<'a> {
                     match self.room.heartbeat(self.cancel.clone()).await {
                         Ok(()) => {
                             *heartbeat = Instant::now() + HEARTBEAT;
+                            self.refresh_directory().await;
                             self.health("healthy");
                             continue;
                         }
@@ -586,12 +645,27 @@ impl<'a> Runner<'a> {
                     }
                     continue;
                 }
-                Ok(_) => continue,
+                Ok(event) => {
+                    if let Some(directory) = &self.directory {
+                        if event
+                            .membership()
+                            .ok()
+                            .flatten()
+                            .is_some_and(|change| change.room == self.room.room_id())
+                        {
+                            directory.invalidate_members(self.room.room_id());
+                        }
+                    }
+                    continue;
+                }
                 Err(managed::Error::Receive(ReceiveError::Cancelled)) => return Ok(Next::Stop),
                 Err(managed::Error::Receive(ReceiveError::Expired)) => {
                     return Err(RuntimeError::Intervention.into())
                 }
                 Err(managed::Error::Receive(ReceiveError::Lagged(count))) => {
+                    if let Some(directory) = &self.directory {
+                        directory.invalidate_members(self.room.room_id());
+                    }
                     self.health("lagged");
                     self.notify(Event::Lagged(count)).await?;
                     if let Some(step) = self.reconcile().await? {
@@ -637,7 +711,13 @@ impl<'a> Runner<'a> {
             .map(|(bot, _)| bot)
         })
         .await;
-        if let Ok(Ok(bot)) = replacement {
+        if let Ok(Ok(mut bot)) = replacement {
+            if let Some(activity) = &self.activity {
+                bot.activity(activity.clone());
+            }
+            if let Some(directory) = &self.directory {
+                bot.directory(directory.clone());
+            }
             self.bot = bot;
             self.health("scripts-reloaded");
         } else {

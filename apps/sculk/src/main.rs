@@ -1,4 +1,5 @@
 mod config;
+mod fixtures;
 #[cfg(all(unix, feature = "live-validation"))]
 mod live;
 mod storage;
@@ -24,6 +25,9 @@ const HELP: &str = "\
 sculk [--config PATH] init
 sculk [--config PATH] doctor | status
 sculk [--config PATH] script check [--json] | list | commands
+sculk syntax list [--category CATEGORY]
+sculk syntax search QUERY | info NAME
+sculk syntax export --format json
 sculk [--config PATH] run --offline
 sculk [--config PATH] run --live PRIVATE_JSON [--refresh] [--report NEW_PATH]
 sculk [--config PATH] run --live PRIVATE_JSON --validate-command PRIVATE_TRIGGER_FILE
@@ -34,6 +38,7 @@ sculk auth status
 sculk protocol status | monitor | stats PRIVATE_JSON [owner validation options]
 sculk rooms list | info PRIVATE_JSON
 The offline console supports :reload, :list, :room ID, :status and :quit.
+Synthetic events: :member-add ID NAME, :member-leave ID, :bot-join ID NAME, :ready.
 Build with --features live-validation to use the interactive owner probe.";
 
 const STARTER_CONFIG: &str = "\
@@ -99,18 +104,30 @@ fn cli(args: Vec<String>) -> Result<ExitCode> {
             );
         }
         ["script", "check", "--json"] => return script_diagnostics(path),
-        ["script", "commands"] => {
+        ["script", "commands", rest @ ..] if rest.is_empty() || rest == ["--all"] => {
             let host = Host::load(path)?;
             let (_, program) = host.compile(Arc::default())?;
-            for command in program.commands() {
+            for command in program
+                .commands()
+                .filter(|command| !command.hidden || !rest.is_empty())
+            {
                 println!(
                     "{} prefixes={:?} aliases={:?} cooldown-ms={:?}",
                     command.name, command.prefixes, command.aliases, command.cooldown_ms
                 );
+                if let Some(description) = command.description {
+                    println!("  {}", description.escape_debug());
+                }
+                if let Some(usage) = command.usage {
+                    println!("  Usage {}", usage.escape_debug());
+                }
                 for arg in command.arguments {
                     println!("  {} {:?} optional={}", arg.name, arg.kind, arg.optional());
                 }
             }
+        }
+        ["syntax", action @ ("list" | "search" | "info" | "export"), options @ ..] => {
+            syntax(action, options)?;
         }
         ["script", "list"] => list(&Host::load(path)?.script_paths()?),
         ["run", "--offline"] => Host::load(path)?.run_offline()?,
@@ -161,6 +178,83 @@ fn cli(args: Vec<String>) -> Result<ExitCode> {
         _ => return Err("unknown options. Run sculk --help".into()),
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn syntax(action: &str, options: &[&str]) -> Result<()> {
+    use sculk_script::{syntax_catalog, SyntaxCategory};
+    let catalog = syntax_catalog();
+    if let ("export", ["--format", "json"]) = (action, options) {
+        let mut counts = std::collections::BTreeMap::new();
+        for entry in &catalog {
+            *counts.entry(entry.category.name()).or_insert(0usize) += 1;
+        }
+        counts.insert(
+            "domain_types",
+            catalog
+                .iter()
+                .filter(|entry| entry.category == SyntaxCategory::Type && entry.group == "domain")
+                .count(),
+        );
+        counts.insert(
+            "aliases",
+            catalog.iter().map(|entry| entry.aliases.len()).sum(),
+        );
+        let entries: Vec<_> = catalog.iter().map(|entry| serde_json::json!({
+            "name": entry.name, "category": entry.category.name(), "group": entry.group,
+            "signature": entry.signature, "context": entry.context,
+            "capability": entry.capability, "availability": entry.availability,
+            "runtime_cost": entry.cost, "description": entry.description, "aliases": entry.aliases,
+        })).collect();
+        println!(
+            "{}",
+            serde_json::json!({"schema_version": 1, "counts": counts, "entries": entries})
+        );
+        return Ok(());
+    }
+    let (mode, filter) = match (action, options) {
+        ("list", []) => ("all", ""),
+        ("list", ["--category", group]) => ("category", *group),
+        ("search" | "info", [term]) if !term.trim().is_empty() => (action, *term),
+        _ => return Err("invalid syntax options. Run sculk --help".into()),
+    };
+    let lower = filter.to_lowercase();
+    let mut found = false;
+    for entry in catalog {
+        let matches = match mode {
+            "all" => true,
+            "category" => entry.category.name() == filter || entry.group == filter,
+            "search" => [entry.name, entry.description, entry.signature]
+                .into_iter()
+                .chain(entry.aliases.iter().copied())
+                .any(|text| text.to_lowercase().contains(&lower)),
+            _ => entry.name == filter || entry.aliases.contains(&filter),
+        };
+        if !matches {
+            continue;
+        }
+        found = true;
+        println!(
+            "{} / {} / {}",
+            entry.category.name(),
+            entry.group,
+            entry.name
+        );
+        if action == "info" {
+            println!("  {}", entry.signature);
+            println!("  {}", entry.description);
+            println!(
+                "  Context {} | Capability {} | Status {} | Base cost {}",
+                entry.context, entry.capability, entry.availability, entry.cost
+            );
+            if !entry.aliases.is_empty() {
+                println!("  Aliases {}", entry.aliases.join(", "));
+            }
+        }
+    }
+    if !found {
+        return Err("no matching implemented syntax".into());
+    }
+    Ok(())
 }
 
 fn script_diagnostics(path: &Path) -> Result<ExitCode> {
@@ -351,6 +445,23 @@ impl<'a> Host<'a> {
         };
         let (mut bot, _) = self.compile(counters.clone())?;
         bot.outbound(Arc::new(ConsoleMock));
+        let rooms = if self.config.rooms.is_empty() {
+            vec![RoomId::new(self.config.bot.offline_room)?]
+        } else {
+            self.config
+                .rooms
+                .iter()
+                .map(|room| RoomId::new(room.id))
+                .collect::<std::result::Result<Vec<_>, _>>()?
+        };
+        let activity = self.config.statistics.open(&rooms)?;
+        let mut fixtures = fixtures::Fixtures::new(&rooms)?;
+        if let Some(directory) = &fixtures.directory {
+            bot.directory(directory.clone());
+        }
+        if let Some(activity) = &activity {
+            bot.activity(activity.clone());
+        }
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
@@ -390,6 +501,12 @@ impl<'a> Host<'a> {
                         Ok((updated, _)) => {
                             bot = updated;
                             bot.outbound(Arc::new(ConsoleMock));
+                            if let Some(directory) = &fixtures.directory {
+                                bot.directory(directory.clone());
+                            }
+                            if let Some(activity) = &activity {
+                                bot.activity(activity.clone());
+                            }
                             println!("Scripts reloaded.");
                         }
                         Err(error) => eprintln!(
@@ -418,20 +535,39 @@ impl<'a> Host<'a> {
                 }
                 _ => {}
             }
-            id = id
-                .checked_add(1)
-                .ok_or("offline message sequence exhausted")?;
-            let packet = Packet::from_document(
-                0,
-                Command::new("MSG")?,
-                &bson::doc! { "chatId":room, "chatLog": {
-                    "logId":id, "authorId":self.config.bot.offline_sender, "type":1,
-                    "sendAt":i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())?,
-                    "message":text,
-                } },
-            )?;
+            let room_id = RoomId::new(room)?;
+            let event = match fixtures.parse(text, room_id, self.config.bot.offline_sender) {
+                Ok(Some(event)) => event,
+                Err(error) => {
+                    eprintln!("Fixture: {error}");
+                    continue;
+                }
+                Ok(None) => {
+                    id = id
+                        .checked_add(1)
+                        .ok_or("offline message sequence exhausted")?;
+                    let mut body = bson::doc! { "chatId":room, "chatLog": {
+                        "logId":id, "authorId":self.config.bot.offline_sender, "type":1,
+                        "sendAt":i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())?,
+                        "message":text,
+                    } };
+                    let member = sculk_bot::RoomMemberId::new(self.config.bot.offline_sender)?;
+                    if let Some(name) = fixtures
+                        .directory
+                        .as_ref()
+                        .and_then(|directory| {
+                            directory.member(room_id, member, std::time::Instant::now())
+                        })
+                        .and_then(|member| member.name)
+                    {
+                        body.insert("authorNickname", &*name);
+                    }
+                    let packet = Packet::from_document(0, Command::new("MSG")?, &body)?;
+                    Event::Message(Message::from_packet(packet)?)
+                }
+            };
             let (sender, source) = sculk_bot::channel(1)?;
-            sender.try_send(Event::Message(Message::from_packet(packet)?))?;
+            sender.try_send(event)?;
             drop(sender);
             let report = runtime.block_on(bot.run_source(source, cancel.clone()));
             completed = completed.saturating_add(report.completed);
@@ -497,7 +633,12 @@ impl Outbound for ConsoleMock {
         _: watch::Receiver<bool>,
     ) -> BoxFuture<'a, std::result::Result<OutboundReceipt, OutboundError>> {
         Box::pin(async move {
-            println!("Bot (mock quote): {}", message.text().escape_debug());
+            let kind = if message.kind() == sculk_bot::MessageType::Reply {
+                "quote"
+            } else {
+                "structured"
+            };
+            println!("Bot (mock {kind}): {}", message.text().escape_debug());
             Ok(OutboundReceipt::MockAccepted)
         })
     }

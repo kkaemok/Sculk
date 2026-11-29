@@ -1,0 +1,56 @@
+# Offline fixtures use :ready and :member-add. Live membership events require
+# independent source verification before the host admits them.
+options:
+    bot-name: "스컬크"
+    welcome: "환영합니다!"
+    prefixes: "/", "!", "스컬크야 "
+
+on bot ready:
+    reply "{@bot-name} 봇이 준비되었습니다."
+
+멤버가 입장했을 때:
+    if name of event-member is available:
+        "%name of event-member%님, {@welcome}"라고 답장
+
+on member rejoin:
+    reply "다시 오셨군요!"
+
+on member leave:
+    if name of event-member is available:
+        reply "%name of event-member%님이 퇴장하셨습니다."
+
+on text message:
+    add 1 to {user::%sender-id%::messages}
+    if message is "안녕":
+        reply to event-message with "안녕하세요!"
+
+command 정보 <target: member = sender>:
+    aliases: info
+    description: "선택한 채팅방에서 확인할 수 있는 멤버 정보를 표시합니다."
+    usage: "/정보 [닉네임 또는 방 멤버 ID]"
+    trigger:
+        set {_name} to value-or(name of arg-1, "이름 정보 없음")
+        reply "%{_name}% · ID %id of arg-1%"
+
+command 채팅수:
+    trigger:
+        if message count of sender is available:
+            reply "이 실행에서 관찰한 메시지: %message count of sender%"
+        else:
+            reply "방별 활동 통계가 꺼져 있거나 해당 기록이 없습니다."
+
+command 멘션 <target: member = sender>:
+    trigger:
+        set {_draft} to message builder
+        append mention of arg-1 to {_draft}
+        append "님, 안녕하세요! 😀" to {_draft}
+        send {_draft} to event-room
+
+command 주사위:
+    cooldown: 3 seconds
+    trigger:
+        reply "결과: %random integer between 1 and 6%"
+
+command 시간:
+    trigger:
+        reply format(now, "yyyy년 MM월 dd일 HH:mm:ss", "Asia/Seoul")

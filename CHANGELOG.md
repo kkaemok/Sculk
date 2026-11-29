@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Add typed room, member, message and identifier values while preserving the
+  legacy script expressions. Validate availability and event context during compilation.
+- Add the built-in syntax catalog and JSON export, typed file options, collection
+  loops, bounded text/math/time functions, static logs and command help metadata.
+- Expose same-room structured mentions and quotes through the existing adapter.
+  Add explicit offline membership, rejoin, bot-ready and bot-join fixtures.
+- Add opt-in read-only member directory and in-memory room activity aggregates.
+  Live membership handlers still need owner-authorized protocol validation.
+
 - Add explicit legacy GCM and tablet TLS Android contracts and bounded
   transport diagnostics.
 - Compose room-bound mentions and actual quotes, inspect typed message
