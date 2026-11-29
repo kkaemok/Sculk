@@ -41,6 +41,28 @@ pub(crate) fn valid_name(name: &str) -> bool {
         })
 }
 
+fn valid_counter(name: &str, value: i64) -> bool {
+    if valid_name(name) {
+        return true;
+    }
+    let mut parts = name.splitn(4, "::");
+    let namespace = parts.next();
+    let exact_positive = |part: Option<&str>| {
+        part.is_some_and(|part| {
+            part.parse::<i64>()
+                .is_ok_and(|id| id > 0 && id.to_string() == part)
+        })
+    };
+    if !exact_positive(parts.next()) || !exact_positive(parts.next()) {
+        return false;
+    }
+    match (namespace, parts.next()) {
+        (Some("!member"), Some(key)) => name.len() <= 128 && valid_script_name(key),
+        (Some("!warning"), None) => (1..=10_000).contains(&value),
+        _ => false,
+    }
+}
+
 pub(crate) fn valid_script_name(name: &str) -> bool {
     // Leave room for the exact scoped Int64 and separators in the durable key.
     name.len() <= 104 && valid_name(name)
@@ -51,6 +73,7 @@ pub(crate) fn value_size(value: &Value) -> Option<usize> {
         Value::String(text) => (text.len() <= 4096).then_some(text.len() + 32),
         Value::Integer(_) | Value::Boolean(_) => Some(32),
         Value::Collection(items) => items.storage_size(),
+        Value::Domain(_) => None,
     }
 }
 
@@ -78,7 +101,7 @@ impl GlobalCounters {
         }
         let mut values = State::default();
         for (name, value) in snapshot.counters {
-            if !valid_name(&name) || values.counters.insert(name, value).is_some() {
+            if !valid_counter(&name, value) || values.counters.insert(name, value).is_some() {
                 return Err(CounterError);
             }
         }

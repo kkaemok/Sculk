@@ -179,3 +179,91 @@ The optional offline storage setting commit_every defaults to 1. Setting it to
 boundary and on clean EOF or :quit. A crash can lose the uncommitted group.
 The live host always saves changed counters before recording the associated
 processed checkpoint. [Storage measurements](performance.md).
+
+
+## Advanced offline fixture and read-only directory
+
+Build the executable, then run this example in a fresh directory.
+
+```sh
+cargo build -p sculk --locked
+SCULK="$(pwd)/target/debug/sculk"
+ADVANCED="$(pwd)/examples/openchat-bot/advanced.sculk"
+work="$(mktemp -d)"
+cd "$work"
+"$SCULK" init
+cp "$ADVANCED" scripts/chat.sculk
+printf '\n[statistics]\nenabled = true\ntimezone_offset_minutes = 540\n' >> sculk.toml
+"$SCULK" script check
+printf ':ready\n:member-add 2 홍 길동\n안녕\n/정보\n!채팅수\n스컬크야 멘션\n:quit\n' |
+    "$SCULK" run --offline
+```
+
+The offline console also accepts `:member-leave ID` and `:bot-join ID NAME`.
+Use the configured `offline_sender` as the synthetic target of `:bot-join`.
+The fixture events exist only in the local console.
+
+For an existing owner-authorized live installation, `[live] member_directory = true`
+allows additional read-only CHATINFO and GETMEM snapshots in the selected room.
+It is off by default. The runner starts one time-bounded refresh after
+synchronization and refreshes at most once per five minutes within a connection
+generation. A candidate membership change or a gap invalidates member data.
+Lookups and structured mentions fail locally until a complete, unexpired
+snapshot is available. Room queries never enter a room or mark it read. The
+application keeps the same directory and activity state across script reload.
+[Authentication](authentication.md) · [Script availability](scripting.md).
+
+
+## Opt-in multi-effect delivery
+
+`[live] max_writes_per_event` defaults to 1. A continuous runtime with
+`enable_write = true` can set it to 2–4. Set `handler_ms` above
+`(max_writes_per_event - 1) × write_interval_seconds × 1000` with room for
+the peer and filesystem latency. Later effects wait the configured interval
+after the preceding acknowledgment and share the handler's deadline. No extra
+background queue or retries are created. The interactive command probe always
+allows exactly one attempted write.
+
+Before the first handler runs, the existing event fence is durable. For a
+multi-write event, each potential submission first persists its exact event
+cursor in a private `write-attempts/effect-N` checkpoint. A storage failure
+prevents submission. Completions record correlated outcomes in the active
+runner. If a later write is rejected or uncertain, the health record still
+shows earlier acknowledgments. After an interruption the regular history
+reconciliation starts at the event boundary and skips its scripts. Recovery
+does not replay either acknowledged or ambiguous effects.
+
+The checkpoint is a bounded record of the latest admitted event per ordinal.
+It contains no message body or receipt. Back up and restore the entire private
+checkpoint directory together, including `write-attempts` and all effect
+subdirectories. [Recovery](recovery.md) · [Ubuntu](ubuntu.md).
+
+## Offline timers
+
+Use the same compiled event dispatcher with the mock adapter. Timers can
+target any explicit offline room. Each tick uses the standard handler limits.
+A monotonic interval starts from the most recent tick and does not replay
+missed events. The run stops after all one-shot timers fire, 256 admitted
+ticks, the configured duration, or Ctrl-C. There is no worker per timer.
+
+```toml
+[[rooms]]
+id = 1
+
+[offline_schedule]
+run_for_ms = 200
+
+[[offline_schedule.timers]]
+room = 1
+after_ms = 10
+# Set every_ms to repeat. Omit it to fire once.
+```
+
+```vb
+on scheduled:
+    reply "Timer %event-timer% in room %room-id%"
+```
+
+Run `sculk run --offline --schedule`. The regular interactive console and
+owner-authorized live mode do not start these timers. Live scheduled mutations
+need a separately authorized durable event admission scheme.

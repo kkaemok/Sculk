@@ -36,18 +36,24 @@ pub(crate) enum Expression {
     Not(Box<Expression>),
     Call(usize, Vec<Expression>),
     Builtin(Builtin, Vec<Expression>),
+    Standard(&'static crate::standard::Spec, Vec<Expression>),
+    ValueOr(Box<Expression>, Box<Expression>),
     And(Box<Expression>, Box<Expression>),
     Or(Box<Expression>, Box<Expression>),
     Addon(Arc<Entry>, Vec<Expression>),
 }
 pub(crate) enum Operation {
-    Reply(Expression, ast::ReplyKind),
+    Reply(Expression),
+    Quote(Expression, Expression),
+    Send(Expression, Expression),
     Set(usize, Expression),
     UpdateGlobal(Arc<str>, Expression, bool),
     DeleteGlobal(Arc<str>),
     SetState(Arc<str>, Expression),
     DeleteState(Arc<str>, Type),
     Wait(Expression),
+    Log(&'static str, Arc<str>),
+    Warning(Expression, Option<Expression>),
     FalseJump(Expression, usize),
     Jump(usize),
     Stop,
@@ -55,7 +61,15 @@ pub(crate) enum Operation {
     Call(usize, Vec<Expression>),
     Repeat(Expression, usize, usize),
     RepeatNext(usize, usize),
+    Loop(Expression, usize),
+    LoopNext(LoopSlots, usize),
+    LoopEnd(usize),
     Addon(Arc<Entry>, Vec<Expression>),
+}
+pub(crate) struct LoopSlots {
+    pub value: usize,
+    pub index: usize,
+    pub key: Option<usize>,
 }
 pub(crate) struct Instruction {
     pub operation: Operation,
@@ -68,6 +82,9 @@ pub(crate) struct CommandSpec {
     pub permissions: Vec<PermissionId>,
     pub arguments: Vec<ArgumentSpec>,
     pub cooldown_ms: Option<u64>,
+    pub description: Option<String>,
+    pub usage: Option<String>,
+    pub hidden: bool,
 }
 pub(crate) struct Handler {
     pub filename: Arc<str>,
@@ -112,6 +129,9 @@ pub struct CommandInfo<'a> {
     pub aliases: &'a [String],
     pub arguments: &'a [ArgumentSpec],
     pub cooldown_ms: Option<u64>,
+    pub description: Option<&'a str>,
+    pub usage: Option<&'a str>,
+    pub hidden: bool,
 }
 /// Immutable compiled bundle. Cloning shares instructions, never reparses source.
 #[derive(Clone)]
@@ -134,6 +154,9 @@ impl CompiledScripts {
                 aliases: &command.aliases,
                 arguments: &command.arguments,
                 cooldown_ms: command.cooldown_ms,
+                description: command.description.as_deref(),
+                usage: command.usage.as_deref(),
+                hidden: command.hidden,
             })
         })
     }
@@ -457,6 +480,7 @@ impl Compiler {
                         let mut semantic = Semantic {
                             d: &mut d,
                             bindings: HashMap::new(),
+                            constants: &script.constants,
                             locals: parameters.len(),
                             repeat_slots: 0,
                             loops: Vec::new(),
@@ -510,6 +534,9 @@ impl Compiler {
                         aliases,
                         permissions,
                         cooldown_ms,
+                        description,
+                        usage,
+                        hidden,
                         body,
                         span,
                     } => {
@@ -603,6 +630,9 @@ impl Compiler {
                                 permissions: ids,
                                 arguments,
                                 cooldown_ms,
+                                description,
+                                usage,
+                                hidden,
                             }),
                             None,
                         )
@@ -611,6 +641,7 @@ impl Compiler {
                 let mut semantic = Semantic {
                     d: &mut d,
                     bindings: HashMap::new(),
+                    constants: &script.constants,
                     locals: 0,
                     repeat_slots: 0,
                     loops: Vec::new(),
@@ -714,6 +745,7 @@ fn guarantees_return(body: &[ast::Statement]) -> bool {
 struct Semantic<'a, 'b> {
     d: &'a mut Diagnostics<'b>,
     bindings: HashMap<String, (usize, Type)>,
+    constants: &'a HashMap<String, Value>,
     locals: usize,
     repeat_slots: usize,
     loops: Vec<LoopJumps>,
@@ -733,6 +765,43 @@ struct LoopJumps {
     continues: Vec<usize>,
 }
 impl Semantic<'_, '_> {
+    fn standard(
+        &mut self,
+        spec: &'static crate::standard::Spec,
+        arguments: &[ast::Expr],
+        depth: usize,
+        span: Span,
+    ) -> Option<(Expression, Type)> {
+        if !spec.scope.permits(self.kind, self.arguments.is_some()) {
+            self.d.push(
+                span,
+                Category::Scope,
+                "standard expression is unavailable for this event",
+            );
+            return None;
+        }
+        let (mut compiled, types): (Vec<_>, Vec<_>) = arguments
+            .iter()
+            .map(|arg| self.expr(arg, depth + 1))
+            .collect::<Option<Vec<_>>>()?
+            .into_iter()
+            .unzip();
+        let Some(ty) = spec.result(&types) else {
+            self.d.push(
+                span,
+                Category::Type,
+                "arguments do not match the standard library signature",
+            );
+            return None;
+        };
+        let operation = if spec.op == crate::standard::Op::Fallback {
+            let fallback = compiled.pop()?;
+            Expression::ValueOr(Box::new(compiled.pop()?), Box::new(fallback))
+        } else {
+            Expression::Standard(spec, compiled)
+        };
+        Some((operation, ty))
+    }
     fn finish_loop(&mut self, continue_at: usize) {
         let jumps = self
             .loops
@@ -826,7 +895,8 @@ impl Semantic<'_, '_> {
             match &mut instruction.operation {
                 Operation::FalseJump(_, target)
                 | Operation::Jump(target)
-                | Operation::Repeat(_, _, target) => *target = destination,
+                | Operation::Repeat(_, _, target)
+                | Operation::LoopNext(_, target) => *target = destination,
                 _ => {}
             }
         }
@@ -866,19 +936,53 @@ impl Semantic<'_, '_> {
                 break;
             }
             match &statement.kind {
-                StatementKind::Reply(e, kind) => {
-                    let available = match kind {
-                        ast::ReplyKind::Room => {
-                            matches!(
-                                self.kind,
-                                EventKind::Message
-                                    | EventKind::Synchronization
-                                    | EventKind::Scheduled
-                            )
-                        }
-                        ast::ReplyKind::Quote => self.kind == EventKind::Message,
+                StatementKind::Quote(target, text) | StatementKind::Send(text, target) => {
+                    if !self.kind.has_room() {
+                        self.d.push(
+                            span,
+                            Category::Scope,
+                            "outbound messaging requires a room-bound handler",
+                        );
+                        continue;
+                    }
+                    let Some((value, value_type)) = self.expr(text, 1) else {
+                        continue;
                     };
-                    if !available {
+                    let Some((target, target_type)) = self.expr(target, 1) else {
+                        continue;
+                    };
+                    let operation = match &statement.kind {
+                        StatementKind::Quote(..)
+                            if value_type == Type::String
+                                && target_type == Type::Domain(crate::DomainType::Message) =>
+                        {
+                            Operation::Quote(target, value)
+                        }
+                        StatementKind::Send(..)
+                            if matches!(
+                                value_type,
+                                Type::String
+                                    | Type::Domain(
+                                        crate::DomainType::Mention
+                                            | crate::DomainType::MessageBuilder
+                                    )
+                            ) && target_type == Type::Domain(crate::DomainType::Room) =>
+                        {
+                            Operation::Send(value, target)
+                        }
+                        _ => {
+                            self.d.push(
+                                span,
+                                Category::Type,
+                                "outbound message and target types do not match",
+                            );
+                            continue;
+                        }
+                    };
+                    self.emit(span, operation);
+                }
+                StatementKind::Reply(e) => {
+                    if !self.kind.has_room() {
                         self.d.push(
                             span,
                             Category::Type,
@@ -886,7 +990,7 @@ impl Semantic<'_, '_> {
                         );
                     }
                     if let Some((e, Type::String)) = self.expr(e, 1) {
-                        self.emit(span, Operation::Reply(e, *kind));
+                        self.emit(span, Operation::Reply(e));
                     } else {
                         self.d.push(
                             span,
@@ -929,15 +1033,72 @@ impl Semantic<'_, '_> {
                 StatementKind::DeleteState(name, ty) => {
                     self.emit(span, Operation::DeleteState(name.as_str().into(), *ty))
                 }
+                StatementKind::Warning(member, amount) => {
+                    if !self.kind.has_message() || self.return_type.is_some() {
+                        self.d.push(
+                            span,
+                            Category::Scope,
+                            "local warning changes require a room message actor",
+                        );
+                        continue;
+                    }
+                    let Some((member, Type::Domain(crate::DomainType::RoomMember))) =
+                        self.expr(member, 1)
+                    else {
+                        self.d.push(
+                            span,
+                            Category::Type,
+                            "local warnings require a scoped member",
+                        );
+                        continue;
+                    };
+                    let amount = match amount.as_ref().map(|expr| self.expr(expr, 1)) {
+                        None => None,
+                        Some(Some((amount, Type::Integer))) => Some(amount),
+                        _ => {
+                            self.d.push(
+                                span,
+                                Category::Type,
+                                "warning increment must be an integer",
+                            );
+                            continue;
+                        }
+                    };
+                    self.emit(span, Operation::Warning(member, amount));
+                }
+                StatementKind::Log(level, expression) => {
+                    let literal = match &expression.kind {
+                        ExprKind::Literal(value) => Some(value),
+                        ExprKind::Constant(name) => self.constants.get(name),
+                        _ => None,
+                    };
+                    if let Some(Value::String(text)) = literal.filter(|value| {
+                        self.return_type.is_none()
+                            && value.as_string().is_some_and(|text| text.len() <= 256)
+                    }) {
+                        self.emit(span, Operation::Log(level, text.clone()));
+                    } else {
+                        self.d.push(
+                            span,
+                            Category::Type,
+                            "log requires static text of at most 256 bytes in a handler",
+                        );
+                    }
+                }
                 StatementKind::Wait(value) => {
                     if self.return_type.is_some() {
                         self.d
                             .push(span, Category::Type, "wait is only available in a handler");
                         continue;
                     }
-                    let Some((value, Type::Integer)) = self.expr(value, 1) else {
-                        self.d
-                            .push(span, Category::Type, "wait duration must be an integer");
+                    let Some((value, Type::Integer | Type::Domain(crate::DomainType::Duration))) =
+                        self.expr(value, 1)
+                    else {
+                        self.d.push(
+                            span,
+                            Category::Type,
+                            "wait requires a duration or integer milliseconds",
+                        );
                         continue;
                     };
                     self.emit(span, Operation::Wait(value));
@@ -1069,6 +1230,43 @@ impl Semantic<'_, '_> {
                     self.patch_jump(start, self.code.len());
                     self.finish_loop(continue_at);
                 }
+                StatementKind::Loop(collection, body) => {
+                    let Some((collection, ty)) = self.expr(collection, 1) else {
+                        continue;
+                    };
+                    let (Type::List(scalar) | Type::Map(scalar)) = ty else {
+                        self.d
+                            .push(span, Category::Type, "loop requires a typed list or map");
+                        continue;
+                    };
+                    let original = self.bindings.clone();
+                    let mut bind = |name: &str, ty| {
+                        let slot = self.locals;
+                        self.locals += 1;
+                        self.bindings.insert(name.into(), (slot, ty));
+                        slot
+                    };
+                    let slots = LoopSlots {
+                        value: bind("loop-value", scalar.ty()),
+                        index: bind("loop-index", Type::Integer),
+                        key: matches!(ty, Type::Map(_)).then(|| bind("loop-key", Type::String)),
+                    };
+                    if slots.key.is_none() {
+                        self.bindings.remove("loop-key");
+                    }
+                    let value_slot = slots.value;
+                    self.emit(span, Operation::Loop(collection, value_slot));
+                    let next = self.code.len();
+                    self.emit(span, Operation::LoopNext(slots, 0));
+                    self.loops.push(LoopJumps::default());
+                    self.block(body, depth + 1);
+                    self.bindings = original;
+                    self.emit(span, Operation::Jump(next));
+                    let end = self.code.len();
+                    self.patch_jump(next, end);
+                    self.finish_loop(next);
+                    self.emit(span, Operation::LoopEnd(value_slot));
+                }
                 StatementKind::While(condition, body) => {
                     let Some((condition, Type::Boolean)) = self.expr(condition, 1) else {
                         self.d
@@ -1112,6 +1310,9 @@ impl Semantic<'_, '_> {
             return None;
         }
         Some(match &expr.kind {
+            ExprKind::Standard(op, args) => {
+                return self.standard(crate::standard::by_op(*op), args, depth, span)
+            }
             ExprKind::Addon(id, args) => {
                 let entry = self.entry(*id, span)?;
                 let args = self.arguments(&entry, args, depth)?;
@@ -1135,6 +1336,50 @@ impl Semantic<'_, '_> {
                 }
                 (Expression::Literal(value.clone()), value.ty())
             }
+            ExprKind::Regex(pattern) => {
+                *self.units = self.units.saturating_add(256);
+                let value = match &pattern.kind {
+                    ExprKind::Literal(value) => value.as_string(),
+                    ExprKind::Constant(name) => self.constants.get(name).and_then(Value::as_string),
+                    _ => None,
+                };
+                let Some(value) = value.filter(|value| {
+                    value.len() <= 256 && *self.units <= self.d.limits.instructions
+                }) else {
+                    self.d.push(
+                        span,
+                        Category::Limit,
+                        "regex requires static text within the pattern and program limits",
+                    );
+                    return None;
+                };
+                let Ok(regex) = regex::RegexBuilder::new(value)
+                    .size_limit(128 * 1024)
+                    .dfa_size_limit(32 * 1024)
+                    .nest_limit(12)
+                    .build()
+                else {
+                    self.d.push(
+                        span,
+                        Category::Syntax,
+                        "invalid regular expression or compiled regex limit exceeded",
+                    );
+                    return None;
+                };
+                (
+                    Expression::Literal(crate::standard::domain(
+                        crate::DomainValue::RegularExpression(regex),
+                    )),
+                    Type::Domain(crate::DomainType::RegularExpression),
+                )
+            }
+            ExprKind::Constant(name) => {
+                let Some(value) = self.constants.get(name) else {
+                    self.d.push(span, Category::Scope, "undefined file option");
+                    return None;
+                };
+                (Expression::Literal(value.clone()), value.ty())
+            }
             ExprKind::Global(name) => (Expression::Global(name.as_str().into()), Type::Integer),
             ExprKind::State(name, ty) => (Expression::State(name.as_str().into(), *ty), *ty),
             ExprKind::Local(name) => {
@@ -1149,32 +1394,32 @@ impl Semantic<'_, '_> {
                 (Expression::Local(*slot), *ty)
             }
             ExprKind::Name(name)
-                if self.return_type.is_some() && self.bindings.contains_key(name) =>
+                if (self.return_type.is_some()
+                    || matches!(name.as_str(), "loop-value" | "loop-index" | "loop-key"))
+                    && self.bindings.contains_key(name) =>
             {
                 let (slot, ty) = self.bindings[name];
                 (Expression::Local(slot), ty)
             }
             ExprKind::Name(name) => match name.as_str() {
-                "message" if self.kind == EventKind::Message => (Expression::Message, Type::String),
-                "message-id" if self.kind == EventKind::Message => {
-                    (Expression::MessageId, Type::Integer)
-                }
-                "message-type" if self.kind == EventKind::Message => {
+                "message" if self.kind.has_message() => (Expression::Message, Type::String),
+                "message-id" if self.kind.has_message() => (Expression::MessageId, Type::Integer),
+                "message-type" if self.kind.has_message() => {
                     (Expression::MessageType, Type::Integer)
                 }
-                "sent-at" if self.kind == EventKind::Message => (Expression::SentAt, Type::Integer),
-                "sender" | "sender-id" if self.kind == EventKind::Message => {
+                "sent-at" if self.kind.has_message() => (Expression::SentAt, Type::Integer),
+                "sender" | "sender-id" if self.kind.has_message() => {
                     (Expression::Sender, Type::Integer)
                 }
-                "room" | "room-id" | "event-room"
-                    if matches!(
-                        self.kind,
-                        EventKind::Message | EventKind::Synchronization | EventKind::Scheduled
-                    ) =>
-                {
+                "room" | "room-id" | "event-room" if self.kind.has_room() => {
                     (Expression::Room, Type::Integer)
                 }
                 _ => {
+                    if let Some(spec) =
+                        crate::standard::named(name).filter(|spec| spec.result(&[]).is_some())
+                    {
+                        return self.standard(spec, &[], depth, span);
+                    }
                     if let Some(arg) = name
                         .strip_prefix("arg-")
                         .and_then(|n| n.parse::<usize>().ok())
@@ -1205,7 +1450,7 @@ impl Semantic<'_, '_> {
                 let mut compiled = Vec::new();
                 for p in parts {
                     let (value, ty) = self.expr(p, depth + 1)?;
-                    if matches!(ty, Type::List(_) | Type::Map(_)) {
+                    if !ty.interpolates() {
                         self.d
                             .push(p.span, Category::Type, "interpolation requires a scalar");
                         return None;
@@ -1287,6 +1532,11 @@ impl Semantic<'_, '_> {
                         Expression::CounterExists(counter.as_str().into()),
                         Type::Boolean,
                     ));
+                }
+                if let Some(spec) =
+                    crate::standard::named(name).filter(|_| !self.functions.contains_key(name))
+                {
+                    return self.standard(spec, arguments, depth, span);
                 }
                 if let Some(builtin) = Builtin::named(name) {
                     let mut compiled = Vec::with_capacity(arguments.len());

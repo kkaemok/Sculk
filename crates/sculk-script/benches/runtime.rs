@@ -233,4 +233,63 @@ fn main() {
             }
         }
     });
+    runtime.block_on(standard_library());
+}
+
+async fn standard_library() {
+    let cases = [
+        (
+            "typed-unicode",
+            r#"on text message:
+    set {_member} to sender-member
+    set {_msg} to event-message
+    set {_short} to substring(value-or(text of {_msg}, ""), 0, 2)
+    reply "%{_short}%:%id of {_member}%"
+"#,
+        ),
+        (
+            "collection",
+            r#"on text message:
+    set {_list} to split(message, " ")
+    set {_result} to ""
+    loop {_list}:
+        append "%loop-index%:%loop-value% " to {_result}
+    reply {_result}
+"#,
+        ),
+    ];
+    for (name, script) in cases {
+        let compiler = Compiler::default();
+        let source = [Source {
+            filename: "standard.sc",
+            text: script,
+        }];
+        let start = Instant::now();
+        for _ in 0..1000 {
+            black_box(compiler.compile(&source).unwrap());
+        }
+        let compile = start.elapsed();
+        let program = compiler.compile(&source).unwrap();
+        let mock = Arc::new(Mock {
+            calls: AtomicUsize::new(0),
+        });
+        let mut bot = Bot::new(Config::default()).unwrap();
+        bot.outbound(mock.clone());
+        let bot = program.install(bot).unwrap();
+        let input = messages("한글 😀 synthetic words");
+        let (_stop, cancel) = watch::channel(false);
+        let region = Region::new(GLOBAL);
+        let start = Instant::now();
+        let report = bot.run(input, cancel).await;
+        let elapsed = start.elapsed();
+        let allocated = region.change();
+        assert_eq!(report.completed, N as u64);
+        assert_eq!(report.failures, 0);
+        assert_eq!(mock.calls.load(Ordering::Relaxed), N);
+        println!(
+            "standard={name} us/compile={:.2} ns/event={:.1} alloc/event={:.2} requested_bytes/event={:.1}",
+            compile.as_secs_f64() * 1e3, elapsed.as_nanos() as f64 / N as f64,
+            allocated.allocations as f64 / N as f64, allocated.bytes_allocated as f64 / N as f64,
+        );
+    }
 }

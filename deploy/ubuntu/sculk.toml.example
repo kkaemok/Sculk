@@ -14,3 +14,10 @@ path = "/var/lib/sculk/counters/sculk.db"
 checkpoint_dir = "/var/lib/sculk/checkpoint"
 enable_write = false
 write_interval_seconds = 2
+max_writes_per_event = 1
+member_directory = false
+
+[statistics]
+enabled = false
+member_capacity = 1024
+timezone_offset_minutes = 540

@@ -4,8 +4,8 @@ mod state;
 mod tests;
 
 use crate::{Host, Result};
-use outbound::{OneWrite, Outcome, ReadOnly};
-use sculk_auth_client::{permit_service, signal_channel, Prepared, Progress, Stage};
+use outbound::{EventWrites, Outcome, ReadOnly};
+use sculk_auth_client::{permit_service, signal_channel, Authorized, Prepared, Progress, Stage};
 use sculk_bot::{
     Bot, Connection, Event, Failure, Gap, HandlerError, Message, MessageId, OutboundError,
     SessionOutbound, SessionState, StopReason, Synchronization,
@@ -132,24 +132,11 @@ fn execute(
             Ok(text)
         })
         .transpose()?;
-    let live = &host.config.live;
-    let writes = live.enable_write || trigger.is_some();
-    let state = if trigger.is_some() {
-        State::probe(room)
-    } else {
+    let writes = host.config.live.enable_write || trigger.is_some();
+    if trigger.is_none() {
         prepared.require_validated_profile()?;
-        let directory = host.directory.join(
-            live.checkpoint_dir
-                .as_ref()
-                .ok_or("live.checkpoint_dir is required")?,
-        );
-        let storage = &host.config.storage;
-        let storage_path = storage.enabled.then(|| host.directory.join(&storage.path));
-        progress.stage.set(Stage::Checkpoint);
-        State::open(room, &directory, writes, storage_path.as_deref())?
-    };
-    progress.stage.set(Stage::Configuration);
-    let (bot, _) = host.compile(state.counters.clone())?;
+    }
+    let setup = RunSetup::open(host, room, writes, trigger.is_none(), progress)?;
     let approval = if service {
         permit_service(&prepared, writes, progress)?
     } else {
@@ -162,7 +149,10 @@ fn execute(
         let (shutdown_signal, cancel) = signal_channel()?;
         let reload = if trigger.is_none() {
             Some(Reload {
-                signal: signal(SignalKind::hangup())?,
+                signal: Some(signal(SignalKind::hangup())?),
+                requests: None,
+                #[cfg(feature = "web")]
+                scripts: None,
                 config: host.config.clone(),
                 directory: host.directory.to_path_buf(),
             })
@@ -173,25 +163,195 @@ fn execute(
             let authorized = prepared
                 .authorize(approval, options.refresh, progress, cancel.clone())
                 .await?;
-            let manager = Room::new(room, 512, managed::Budget::default(), &state.staged)?;
-            let mut runner = Runner::new(
-                bot,
-                manager,
-                state,
-                progress,
-                cancel.clone(),
-                trigger,
-                writes.then(|| Duration::from_secs(live.write_interval_seconds)),
-            );
-            runner.reload = reload;
-            runner
-                .run(|| authorized.connect(progress, cancel.clone()))
+            setup
+                .run(
+                    authorized,
+                    None,
+                    RunControl {
+                        progress,
+                        cancel,
+                        trigger,
+                        reload,
+                        observe: None,
+                    },
+                )
                 .await
         }
         .await;
         shutdown_signal.abort();
         result
     })
+}
+
+use sculk_bot::RoomId;
+
+pub(super) struct RunSetup {
+    bot: Bot,
+    state: State,
+    room: RoomId,
+    interval: Option<Duration>,
+    activity: Option<Arc<sculk_bot::Activity>>,
+    directory: Option<Arc<sculk_bot::Directory>>,
+    handlers: usize,
+    commands: usize,
+}
+
+pub(super) struct RunPolicy {
+    pub writes: bool,
+    pub durable: bool,
+    pub allow_multiple: bool,
+}
+
+pub(super) struct RunControl<'a> {
+    pub progress: &'a Progress,
+    pub cancel: watch::Receiver<bool>,
+    pub trigger: Option<&'a str>,
+    pub reload: Option<Reload>,
+    pub observe: Option<Arc<std::sync::Mutex<RuntimeStatus>>>,
+}
+
+impl RunSetup {
+    pub fn open(
+        host: &Host<'_>,
+        room: RoomId,
+        writes: bool,
+        durable: bool,
+        progress: &Progress,
+    ) -> Result<Self> {
+        Self::prepare(
+            host,
+            room,
+            RunPolicy {
+                writes,
+                durable,
+                allow_multiple: durable,
+            },
+            progress,
+            |counters| host.compile(counters),
+        )
+    }
+
+    pub fn prepare(
+        host: &Host<'_>,
+        room: RoomId,
+        policy: RunPolicy,
+        progress: &Progress,
+        compile: impl FnOnce(
+            Arc<sculk_script::GlobalCounters>,
+        ) -> Result<(Bot, sculk_script::CompiledScripts)>,
+    ) -> Result<Self> {
+        let RunPolicy {
+            writes,
+            durable,
+            allow_multiple,
+        } = policy;
+        let live = &host.config.live;
+        let state = if durable {
+            let directory = host.directory.join(
+                live.checkpoint_dir
+                    .as_ref()
+                    .ok_or("live.checkpoint_dir is required")?,
+            );
+            let storage = &host.config.storage;
+            let storage_path = storage.enabled.then(|| host.directory.join(&storage.path));
+            progress.stage.set(Stage::Checkpoint);
+            State::open(
+                room,
+                &directory,
+                writes,
+                if writes && allow_multiple {
+                    live.max_writes_per_event
+                } else {
+                    1
+                },
+                storage_path.as_deref(),
+            )?
+        } else {
+            State::probe(room)
+        };
+        progress.stage.set(Stage::Configuration);
+        let (mut bot, program) = compile(state.counters.clone())?;
+        let activity = host.config.statistics.open(&[room])?;
+        if let Some(activity) = &activity {
+            bot.activity(activity.clone());
+        }
+        let directory = if live.member_directory {
+            Some(Arc::new(sculk_bot::Directory::new(
+                &[room],
+                1024,
+                Duration::from_secs(360),
+            )?))
+        } else {
+            None
+        };
+        if let Some(directory) = &directory {
+            bot.directory(directory.clone());
+        }
+
+        let handlers = program.handlers().len();
+        let commands = program.commands().count();
+        Ok(Self {
+            bot,
+            state,
+            room,
+            interval: writes.then(|| Duration::from_secs(live.write_interval_seconds)),
+            activity,
+            directory,
+            handlers,
+            commands,
+        })
+    }
+
+    pub async fn run(
+        self,
+        authorized: Authorized,
+        initial: Option<Session>,
+        control: RunControl<'_>,
+    ) -> Result<()> {
+        let RunControl {
+            progress,
+            cancel,
+            trigger,
+            reload,
+            observe,
+        } = control;
+        let manager = Room::new(
+            self.room,
+            512,
+            managed::Budget::default(),
+            &self.state.staged,
+        )?;
+        let mut runner = Runner::new(
+            self.bot,
+            manager,
+            self.state,
+            progress,
+            cancel.clone(),
+            trigger,
+            self.interval,
+        );
+        runner.reload = reload;
+        runner.activity = self.activity;
+        runner.directory = self.directory;
+        runner.observe = observe;
+        runner.health.handlers = self.handlers;
+        runner.health.commands = self.commands;
+        let mut initial = initial;
+        runner
+            .run(|| {
+                let session = initial.take();
+                let cancel = cancel.clone();
+                let authorized = &authorized;
+                async move {
+                    if let Some(session) = session {
+                        Ok(session)
+                    } else {
+                        authorized.connect(progress, cancel).await
+                    }
+                }
+            })
+            .await
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -259,6 +419,21 @@ struct Health {
     reconciled: u64,
     suppressed: u64,
     writes: u64,
+    handlers: usize,
+    commands: usize,
+}
+
+#[derive(Clone, Default, serde::Serialize)]
+pub(super) struct RuntimeStatus {
+    pub status: &'static str,
+    generation: u64,
+    dispatched: u64,
+    history_checked: u64,
+    suppressed: u64,
+    acknowledged_writes: u64,
+    handlers: usize,
+    commands: usize,
+    reload_result: Option<&'static str>,
 }
 
 struct Runner<'a> {
@@ -272,21 +447,39 @@ struct Runner<'a> {
     echoes: VecDeque<MessageId>,
     health: Health,
     reload: Option<Reload>,
+    activity: Option<Arc<sculk_bot::Activity>>,
+    directory: Option<Arc<sculk_bot::Directory>>,
+    directory_refresh: Option<Instant>,
+    observe: Option<Arc<std::sync::Mutex<RuntimeStatus>>>,
 }
 
-struct Reload {
-    signal: Signal,
-    config: crate::config::Configuration,
-    directory: PathBuf,
+pub(super) struct Reload {
+    pub signal: Option<Signal>,
+    pub requests: Option<watch::Receiver<u64>>,
+    #[cfg(feature = "web")]
+    pub scripts: Option<Arc<crate::web::Folder>>,
+    pub config: crate::config::Configuration,
+    pub directory: PathBuf,
 }
 
 async fn hangup(reload: &mut Option<Reload>) {
-    if let Some(reload) = reload {
-        if reload.signal.recv().await.is_some() {
-            return;
-        }
+    let Some(reload) = reload else {
+        return std::future::pending().await;
+    };
+    tokio::select! {
+        _ = async {
+            if let Some(signal) = &mut reload.signal {
+                if signal.recv().await.is_some() { return; }
+            }
+            std::future::pending().await
+        } => {},
+        _ = async {
+            if let Some(requests) = &mut reload.requests {
+                if requests.changed().await.is_ok() { return; }
+            }
+            std::future::pending().await
+        } => {},
     }
-    std::future::pending().await
 }
 
 impl<'a> Runner<'a> {
@@ -310,6 +503,10 @@ impl<'a> Runner<'a> {
             echoes: VecDeque::new(),
             health: Health::default(),
             reload: None,
+            activity: None,
+            directory: None,
+            directory_refresh: None,
+            observe: None,
         }
     }
 
@@ -317,7 +514,26 @@ impl<'a> Runner<'a> {
         *self.cancel.borrow() || self.cancel.has_changed().is_err()
     }
 
-    fn health(&self, status: &str) {
+    fn health(&self, status: &'static str) {
+        if let Some(observer) = &self.observe {
+            if let Ok(mut observer) = observer.lock() {
+                let reload_result = match status {
+                    "scripts-reloaded" | "script-reload-rejected" => Some(status),
+                    _ => observer.reload_result,
+                };
+                *observer = RuntimeStatus {
+                    status,
+                    generation: self.room.generation(),
+                    dispatched: self.health.dispatched,
+                    history_checked: self.health.reconciled,
+                    suppressed: self.health.suppressed,
+                    acknowledged_writes: self.health.writes,
+                    handlers: self.health.handlers,
+                    commands: self.health.commands,
+                    reload_result,
+                };
+            }
+        }
         println!("live/{status} generation={} dispatched={} history-checked={} suppressed={} acknowledged-writes={}",
             self.room.generation(), self.health.dispatched, self.health.reconciled, self.health.suppressed, self.health.writes);
     }
@@ -439,6 +655,11 @@ impl<'a> Runner<'a> {
             } else {
                 None
             };
+            self.directory_refresh = None;
+            self.refresh_directory().await;
+            if self.stopping() {
+                return Ok(());
+            }
             self.health("ready");
             self.notify(Event::Connection(Connection::State {
                 generation: self.room.generation(),
@@ -550,6 +771,35 @@ impl<'a> Runner<'a> {
         }
     }
 
+    async fn refresh_directory(&mut self) {
+        let Some(directory) = &self.directory else {
+            return;
+        };
+        let now = Instant::now();
+        if self.directory_refresh.is_some_and(|due| now < due) {
+            return;
+        }
+        self.directory_refresh = Some(now + Duration::from_secs(300));
+        let room = self.room.room_id();
+        let Ok(Ok((details, members))) = tokio::time::timeout(
+            Duration::from_secs(8),
+            self.room.read_directory(self.cancel.clone()),
+        )
+        .await
+        else {
+            directory.invalidate(room);
+            self.health("directory-unavailable");
+            return;
+        };
+        let now = std::time::Instant::now();
+        if directory.update_room(details.into(), now).is_err()
+            || directory.update_members(members, now).is_err()
+        {
+            directory.invalidate(room);
+            self.health("directory-unavailable");
+        }
+    }
+
     async fn next(&mut self, heartbeat: &mut Instant, deadline: Option<Instant>) -> Result<Next> {
         loop {
             self.progress.stage.set(Stage::MessageReception);
@@ -567,6 +817,7 @@ impl<'a> Runner<'a> {
                     match self.room.heartbeat(self.cancel.clone()).await {
                         Ok(()) => {
                             *heartbeat = Instant::now() + HEARTBEAT;
+                            self.refresh_directory().await;
                             self.health("healthy");
                             continue;
                         }
@@ -586,12 +837,27 @@ impl<'a> Runner<'a> {
                     }
                     continue;
                 }
-                Ok(_) => continue,
+                Ok(event) => {
+                    if let Some(directory) = &self.directory {
+                        if event
+                            .membership()
+                            .ok()
+                            .flatten()
+                            .is_some_and(|change| change.room == self.room.room_id())
+                        {
+                            directory.invalidate_members(self.room.room_id());
+                        }
+                    }
+                    continue;
+                }
                 Err(managed::Error::Receive(ReceiveError::Cancelled)) => return Ok(Next::Stop),
                 Err(managed::Error::Receive(ReceiveError::Expired)) => {
                     return Err(RuntimeError::Intervention.into())
                 }
                 Err(managed::Error::Receive(ReceiveError::Lagged(count))) => {
+                    if let Some(directory) = &self.directory {
+                        directory.invalidate_members(self.room.room_id());
+                    }
                     self.health("lagged");
                     self.notify(Event::Lagged(count)).await?;
                     if let Some(step) = self.reconcile().await? {
@@ -628,16 +894,35 @@ impl<'a> Runner<'a> {
 
     async fn reload_scripts(&mut self, config: crate::config::Configuration, directory: PathBuf) {
         let counters = self.state.counters.clone();
+        #[cfg(feature = "web")]
+        let scripts = self
+            .reload
+            .as_ref()
+            .and_then(|reload| reload.scripts.clone());
         let replacement = tokio::task::spawn_blocking(move || {
-            Host {
+            let host = Host {
                 config,
                 directory: &directory,
+            };
+            #[cfg(feature = "web")]
+            if let Some(scripts) = scripts {
+                return crate::web::installed_snapshot(&host, &scripts, counters).map(
+                    |(bot, program)| (bot, program.handlers().len(), program.commands().count()),
+                );
             }
-            .compile(counters)
-            .map(|(bot, _)| bot)
+            host.compile(counters)
+                .map(|(bot, program)| (bot, program.handlers().len(), program.commands().count()))
         })
         .await;
-        if let Ok(Ok(bot)) = replacement {
+        if let Ok(Ok((mut bot, handlers, commands))) = replacement {
+            self.health.handlers = handlers;
+            self.health.commands = commands;
+            if let Some(activity) = &self.activity {
+                bot.activity(activity.clone());
+            }
+            if let Some(directory) = &self.directory {
+                bot.directory(directory.clone());
+            }
             self.bot = bot;
             self.health("scripts-reloaded");
         } else {
@@ -656,7 +941,8 @@ impl<'a> Runner<'a> {
                 .fence(Cursor::new(message.id.get())?)
                 .await
                 .map_err(|_| RuntimeError::Storage)?;
-            let outbound = Arc::new(OneWrite::new(adapter));
+            let interval = self.interval.ok_or(RuntimeError::Dispatch)?;
+            let outbound = Arc::new(EventWrites::new(adapter, interval, self.state.admission()));
             self.bot.outbound(outbound.clone());
             Some(outbound)
         } else {
@@ -671,28 +957,42 @@ impl<'a> Runner<'a> {
         if report.commands == 1 {
             self.progress.completed(Stage::BotDispatch);
         }
-        let outcome = write
+        let outcomes = write
             .as_ref()
-            .map_or(Outcome::Unused, |outbound| outbound.outcome());
+            .map_or_else(Vec::new, |outbound| outbound.outcomes());
         self.bot.outbound(Arc::new(ReadOnly));
-        match outcome {
-            Outcome::Pending | Outcome::Unknown => {
-                self.progress.stage.set(Stage::MessageSend);
-                return Err(RuntimeError::UnknownDelivery.into());
-            }
-            Outcome::Rejected(status) => {
-                self.progress.stage.set(Stage::MessageSend);
-                return Err(RuntimeError::Rejected(status).into());
-            }
-            Outcome::Acknowledged(id) => {
-                self.progress.completed(Stage::MessageSend);
-                self.health.writes = self.health.writes.saturating_add(1);
-                if self.echoes.len() == 512 {
-                    self.echoes.pop_front();
+        let mut acknowledged = 0;
+        for outcome in &outcomes {
+            match *outcome {
+                Outcome::Pending | Outcome::Unknown => {
+                    self.progress.stage.set(Stage::MessageSend);
+                    self.health("write-unknown");
+                    return Err(RuntimeError::UnknownDelivery.into());
                 }
-                self.echoes.push_back(id);
+                Outcome::Rejected(status) => {
+                    self.progress.stage.set(Stage::MessageSend);
+                    self.health("write-rejected");
+                    return Err(RuntimeError::Rejected(status).into());
+                }
+                Outcome::Acknowledged(id) => {
+                    acknowledged += 1;
+                    self.progress.completed(Stage::MessageSend);
+                    self.health.writes = self.health.writes.saturating_add(1);
+                    if self.echoes.len() == 512 {
+                        self.echoes.pop_front();
+                    }
+                    self.echoes.push_back(id);
+                }
+                Outcome::StorageFailed => {
+                    self.progress.stage.set(Stage::Checkpoint);
+                    self.health("write-fence-failed");
+                    return Err(RuntimeError::Storage.into());
+                }
+                Outcome::NotSubmitted => {}
             }
-            Outcome::Unused | Outcome::NotSubmitted => {}
+        }
+        if acknowledged != 0 && report.failures != 0 {
+            self.health("write-partial");
         }
         if report.stop == StopReason::Cancelled && self.stopping() {
             return Ok(true);
@@ -718,14 +1018,19 @@ impl<'a> Runner<'a> {
             return Err(RuntimeError::Dispatch.into());
         }
         if self.trigger.is_some()
-            && (report.commands != 1
-                || !matches!(outcome, Outcome::Acknowledged(_))
-                || report.failures != 0)
+            && (report.commands != 1 || acknowledged != 1 || report.failures != 0)
         {
             return Err(RuntimeError::ValidationCommand.into());
         }
         self.acknowledge(message, true).await?;
         self.health.dispatched = self.health.dispatched.saturating_add(1);
+        if let Some(observer) = &self.observe {
+            if let Ok(mut observer) = observer.lock() {
+                observer.dispatched = self.health.dispatched;
+                observer.suppressed = self.health.suppressed;
+                observer.acknowledged_writes = self.health.writes;
+            }
+        }
         Ok(self.trigger.is_some())
     }
 
@@ -789,7 +1094,7 @@ async fn until(deadline: Option<Instant>) {
     }
 }
 
-async fn wait_cancel(cancel: &mut watch::Receiver<bool>) {
+pub(super) async fn wait_cancel(cancel: &mut watch::Receiver<bool>) {
     while !*cancel.borrow_and_update() {
         if cancel.changed().await.is_err() {
             break;

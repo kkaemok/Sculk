@@ -62,10 +62,10 @@ Supported headers map directly to existing bot events:
 | `on unknown:` | Preserved unknown or malformed client packet |
 | `on lag:` | Explicit lost-packet count notification |
 
-Connection/synchronization notifications are local observations, not newly
-discovered server schemas. The source must provide them. No join, leave, kick,
-administrator or moderation event is inferred. Unknown packets remain intact in
-the bot context; this language exposes no raw packet/secret reflection.
+Connection and synchronization notifications come from the host. The script context
+exposes only fields valid for the event. Unknown packets remain intact in the bot
+context, with no script access to raw packet bodies. See the event inventory below
+for membership observations, content filters and fixture availability.
 
 General event handlers execute in registration order before a matching command,
 following the bot's FIFO policy. `on message` also sees command text. A `stop`
@@ -446,3 +446,179 @@ schedule outbound writes outside an admitted message trigger.
 
 These message, comparison and reply forms use the same compiler, type
 checker and runtime as their English equivalents in both script extensions.
+
+
+## Typed standard library and syntax catalog
+
+Run these commands locally. The JSON format is versioned and uses the same
+metadata as the compiler's built-in expression registry.
+
+```sh
+sculk syntax list
+sculk syntax list --category members
+sculk syntax search "message"
+sculk syntax info quoted-reply
+sculk syntax export --format json
+sculk script check --json
+sculk script commands
+sculk script commands --all
+```
+
+The catalog groups canonical syntax by category and lists alternate spellings on
+the same row. It records parameters and returned types, event context, capabilities,
+availability and base cost. Existing Rust addon registrations also expose typed
+descriptors through `Registry::descriptor`. The shipped CLI lists its built-ins.
+Compiler diagnostics carry UTF-8 byte ranges and one-based Unicode scalar line and
+column positions. Editor completion can use the catalog and those diagnostics.
+
+| Area | Runnable syntax | Source and bounds |
+| --- | --- | --- |
+| Event objects | `event-message`, `sender-member`, `event-member`, `current-room` | Typed, room-bound when applicable. Invalid event contexts fail compilation. |
+| Identifiers | `id of current-room`, `id of sender`, `id of event-message`, `openlink-of(current-room)` | Exact integer-backed types. A room-scoped member ID includes its room in equality. Account, member, room, message and OpenLink IDs have distinct types. |
+| Message metadata | `text of event-message`, `type-of(event-message)`, `timestamp-of(event-message)`, `message-reference(event-message)`, `quoted-message(event-message)`, `previous-message-id(event-message)`, `thread-id(event-message)` | SDK fields, including explicit optional values. Thread metadata does not grant routing privileges. |
+| Attachment metadata | `attachment-count(event-message)`, `first-attachment(event-message)`, `file-name({_attachment})`, `file-size({_attachment})`, `media-width({_attachment})` | Metadata inspection only. Use `value-or` with a same-typed fallback to unwrap an optional value. |
+| Room metadata | `name of current-room`, `member count of event-room`, `member snapshot of event-room` | Read from an admitted, unexpired observation. `snapshot-status` reports completeness and freshness. |
+| Members | `name of sender`, `member named "홍길동" in event-room`, `member with id 2 in event-room` | The sender's packet or selected room snapshot can supply a name. Exact nickname lookup rejects ambiguity. |
+| Availability | `if name of sender is available:`, `if member snapshot of event-room is complete:`, `value-or(name of sender, "이름 정보 없음")` | The fallback must have the optional value's inner type. An absent value cannot be interpolated. |
+| Commands | `command name`, `command prefix`, `argument count`, `arg-1` | Available inside a command. `description:`, `usage:` and `hidden:` control CLI help. |
+| Collections | `loop {_list}:`, `loop {_map}:`, `loop-index`, `loop-value`, `loop-key` | Up to 128 entries, stable snapshot order and a shared instruction budget. Map keys are sorted and loop indexes are one-based. |
+| Strings | `uppercase(message)`, `substring(message, 0, 2)`, `join(split(message, " "), ", ")` | String length and indexing count Unicode scalar values. A combined grapheme may occupy several positions. |
+| Numbers | `abs(-10)`, `sum(integer-list(1, 2))`, `random integer between 1 and 6` | Checked signed integers and inclusive non-cryptographic random ranges. |
+| Time | `now`, `today`, `yesterday`, `wait 2 seconds`, `format(now, "yyyy년 MM월 dd일 HH:mm:ss", "Asia/Seoul")` | Unix-millisecond timestamps, durations in milliseconds, UTC day anchors and explicit fixed offsets. Asia/Seoul formatting uses UTC+09:00. |
+| Logging | `log warning "일부 정보가 없습니다."` | At most 256 bytes of literal or static option text, escaped with script name and line. Debug statements are suppressed. Dynamic message and identity interpolation is rejected. |
+
+`sender`, `sender-id`, `message`, `room`, `room-id` and `event-room` keep
+their legacy types. Their typed counterparts are `sender-member`,
+`event-message` and `current-room`. For natural forms like `name of sender` or
+`send … to event-room`, the compiler chooses the typed value for that operand.
+Addons and old arithmetic continue to see the existing integer expressions.
+Typed identity literals cannot be silently substituted for integers. Script
+values that contain domain objects live within an invocation and cannot be
+stored as SQLite state. Typed scalar identifiers render as exact decimal digits.
+Room, member and message equality uses their identifiers and scope rather than
+mutable nicknames, text or metadata. Composite values need explicit accessors
+and generally cannot be interpolated.
+
+The existing `member`, `room`, `message` and `duration` argument declarations
+still return integers. Use `room-member`, `room-id`, `message-id`, `timestamp`,
+`user-id` and `duration-value` to opt into the new types. The declaration
+`<target: member = sender>` opts into the room-member value with the current
+sender as its default. Named member arguments must resolve within the current
+room. A typed room or message argument must match the currently admitted object.
+These arguments do not authorize discovery in other rooms.
+
+File options support static text, Boolean and integer constants. Reference
+`{@name}` in an expression or in a quoted template. Options reject duplicate,
+undefined and recursively interpolated declarations. Escape `\{` to include a
+literal opening brace as part of a reference-like string. String contents are
+never parsed as script source.
+
+## Host-admitted events and messaging
+
+The message filters include text, image, video, audio, file, emoticon, sticker and
+quoted reply. `on connect`, `on disconnect`, `on reconnect`, `on synchronization`
+and `on history gap` describe observed runtime transitions. Content metadata
+depends on the packet. `on scheduled` consumes an event from the existing Rust
+scheduler when the host supplies one. The standalone offline timer run
+exposes the scoped `event-timer` value. [Timer configuration](runtime.md).
+
+`on member join`, `on member leave`, `on member rejoin`, `on bot join` and
+`on bot ready` accept explicit host-admitted events. The equivalent Korean join
+forms use those same handlers. A departure has unknown cause. An own-room join
+needs a verified membership addition for the bot's independently known scoped
+member ID. An explicit `Ready` event names an approved room and does not imply a
+join. The production runner does not synthesize these events from login, reload
+or reconnect. NEWMEM and DELMEM can invalidate a cached snapshot. The current
+Android evidence is insufficient to activate script join, leave or bot-introduction
+effects from those packets. Session KICKOUT remains a connection-level signal.
+
+`reply "…"` sends ordinary text. `reply to event-message with "…"` or
+`reply to {_target} with "…"` constructs a quote from the typed original message.
+A structured builder preserves SDK mention metadata. Use these forms to compose a
+mention, or send one directly with `send mention of sender to event-room`.
+
+```vb
+command 멘션 <target: member = sender>:
+    trigger:
+        set {_draft} to message builder
+        append mention of arg-1 to {_draft}
+        append "님, 안녕하세요! 😀" to {_draft}
+        send {_draft} to event-room
+```
+
+Mentions require current, complete membership evidence for the exact room and
+member. Korean BMP nicknames and names containing spaces work. The contract
+supports emoji in surrounding text and rejects non-BMP characters in mention
+display names until wire units are verified. Text interpolation does not turn a
+nickname or tag into a protocol mention. The production executable defaults to one attempt per live message. The
+owner can configure a bounded sequence in the selected room. A server ACK
+confirms the request, with no recipient-delivery guarantee. Possibly submitted
+writes are never replayed. [Durable effect boundaries](runtime.md).
+
+## Room-scoped counters and optional activity
+
+`{user::%sender-id%::messages}` is a counter scoped by both the active room
+and the event sender. `{room::%room-id%::counter}` uses the existing room
+namespace. Legacy global counters and typed `{state::text::room::greeting}`
+still use the existing persistence and durability settings.
+
+`[statistics]` is disabled by default. With it enabled, each process retains only
+bounded room and member counters, observation timestamps and a recent duplicate
+window in memory. It counts admitted live messages, excluding recovered history.
+Commands are counted when admitted by the command dispatcher, after prefix, permission and cooldown checks. A handler can still fail. The collection start is
+available through `activity-start(current-room)`. The configured UTC offset
+controls day, Monday-to-Sunday week and month boundaries. Restart clears counts.
+At capacity, ranking and active-member totals are unavailable. The Rust host can
+clear a room through `Activity::clear_room`. There is no nickname history or raw
+message archive.
+
+```toml
+[statistics]
+enabled = true
+member_capacity = 1024
+timezone_offset_minutes = 540
+```
+
+Use `message count of sender`, `message count of sender today`,
+`messages-this-week(sender-member)`, `messages-this-month(sender-member)`,
+`image-count(sender-member)`, `command-count(sender-member)` and
+`activity-rank(sender-member)`. Membership timestamps and counts mean observed
+events only. Initial member snapshots do not establish when anyone joined. A
+last message establishes observed activity, with no global online-state inference.
+
+[Runnable Korean example](../examples/openchat-bot/advanced.sculk) ·
+[Runtime setup](runtime.md) · [Protocol capability matrix](advanced-compatibility.md).
+
+
+Local warning counters are separate from KakaoTalk moderation. The sender can
+read their own count with `warnings of sender`. Viewing another member's count,
+`warn <member>`, `add 2 to warnings of <member>` and
+`clear warnings of <member>` require the room's application permission
+`moderation.warn`. The target must be scoped to the current room.
+The counters share the existing bounded state store and persist only when
+SQLite is enabled. No warning reason, nickname, message or server mutation
+is stored as part of a warning. This permission does not grant native roles.
+
+
+## Regular expressions and JSON
+
+Compile a pattern once from a literal or static file option. A script can use
+`regex "[0-9]+"` inline or bind the compiled value to a local. Patterns have
+size and nesting limits and consume the shared compilation budget.
+`message matches regex "[0-9]+"` searches the text. Add anchors for an entire
+line. In a Sculk literal, write `\\` to pass one backslash to the regex
+engine. Unicode character classes such as Hangul are supported.
+
+```vb
+on message:
+    if message matches regex "^[0-9]+$":
+        reply "숫자만 포함되어 있습니다."
+```
+
+`json(text)` parses local input within 16 KiB, 12 levels and 256 nodes.
+`json-text`, `json-integer` and `json-boolean` return typed optional fields.
+`json-value` and `json-item` inspect nested values and arrays.
+`json-has` makes an explicit null distinguishable from a missing key.
+`json-string` returns bounded serialized text. Exact signed integer access
+rejects decimal JSON numbers and values outside the signed 64-bit range.
+These facilities have no HTTP, secret, filesystem or cross-room access.

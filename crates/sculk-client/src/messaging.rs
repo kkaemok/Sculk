@@ -301,6 +301,16 @@ impl Message {
     pub fn text(&self) -> Option<&str> {
         string(self.log(), "message").expect("validated MSG")
     }
+    /// Room-scoped display name when explicitly present in a live MSG envelope.
+    pub fn author_nickname(&self) -> Option<&str> {
+        if self.packet.command.as_str() != "MSG" {
+            return None;
+        }
+        string(body(&self.packet).ok()?, "authorNickname")
+            .ok()
+            .flatten()
+            .filter(|name| !name.is_empty() && name.len() <= 1024)
+    }
     /// Raw attachment string. JSON interpretation is intentionally left to callers;
     /// unknown/invalid attachment JSON is preserved, never silently discarded.
     pub fn attachment(&self) -> Option<&str> {

@@ -1,5 +1,77 @@
 # Verification record
 
+## Web management and hosting-panel deployment — 2026-11-29
+
+Baseline `0b00222fa5eeb2412a3175211a5e8bd903da2e44`. Local measurements use
+x86-64 Linux with Rust 1.100.0.
+
+| Check | Result |
+| --- | --- |
+| Formatting, strict all-target/all-feature Clippy, release build, rustdoc, fuzz-manifest check | Passed |
+| Locked default and all-feature workspace tests | 165 and 252 passed |
+| Web authorization tests | Real loopback HTTP with no peer credential, single-use and expiring bootstrap, login rotation, logout, same-origin policy, session CSRF, filesystem isolation, exact profile IDs and authorized room scope |
+| Local encrypted tests | Existing Android provider tests, browser registration approval and private challenge cancellation, one-use send review, TLS WRITE ACK and ambiguous delivery, device ownership, durable recovery and reload |
+| Chromium | Administrator setup, Korean localization, source editing and compiling, private export, mobile layout, logout and SIGTERM |
+| Local HTTPS reverse proxy | Trust verified against the fixture certificate. Secure cookie and authenticated dashboard passed. Plain traffic with the same Host header was denied. |
+| Deployment | The Egg matches the installation script and the importer schema. The x86-64 standalone container and non-root panel-layout runtime both started and shut down cleanly. Static systemd validation passed. |
+| Dependency audit | Both lockfiles passed with no advisories or warnings in RustSec revision `3eebb903ba6c43f60c57dc0e15fa61eef06231d1`. |
+
+The Rust installer, standalone Debian base and Pelican Debian yolk published
+Linux amd64 and arm64 manifests. The yolk used in the x86-64 panel-layout smoke
+test reported glibc 2.41. A panel administrator must configure a non-root runtime
+UID/GID. In the native architecture workflow the runner builds `sculk` with
+`web` on both architectures. No actual Hydrodactyl installation, AArch64
+container start or KakaoTalk account authentication was performed.
+[Deployment guide](../deploy/hydrodactyl/README.md)
+
+```sh
+cargo test -p sculk --features web --locked web::
+cargo build -p sculk --release --locked --no-default-features
+cargo build -p sculk --release --locked --features web
+NODE_PATH=/path/to/test/node_modules CHROMIUM_PATH=/usr/bin/chromium \
+  node scripts/web-smoke.cjs target/release/sculk
+docker build -f deploy/container/Dockerfile -t sculk-web .
+```
+
+The Chromium test uses Node and Playwright as development tools. Sculk's
+production executable serves its own assets. [Web verification and trust](web.md)
+
+## Scripting standard library — 2026-11-29
+
+Baseline `1aa9353ceb4bc72602dd14a80329f401b4c27306`. Local verification ran
+on x86-64 GNU/Linux with Rust 1.100.0.
+
+| Check | Result |
+| --- | --- |
+| Locked default and all-feature workspace tests | 165 and 244 passed, including doc tests |
+| Formatting, all-target all-feature Clippy with warnings denied, Git whitespace | Passed |
+| Locked all-feature release, rustdoc with warnings denied, locked fuzz workspace | Passed |
+| Offline executable | Both extensions, Korean fixtures and commands, exact IDs, synthetic join versus ready, SQLite restart, warning permission and room scope, manual reload rollback and scoped offline timers |
+| Local encrypted peer | Bounded read-only directory, structured Korean mention metadata and correlated ACK. Independent durable boundaries for two writes. Disconnect during the second write preserves the first ACK and neither write is replayed after history reconciliation. Existing expiry, reconnection and single-attempt tests pass. |
+| Sanitizer campaigns | Decoder, script and addon targets, 5,000 runs each without crashes |
+| RustSec and licenses | Both lockfiles checked against `3eebb903ba6c43f60c57dc0e15fa61eef06231d1` with zero advisories or warnings. The added regex packages use MIT/Apache-2.0 or Unlicense/MIT. |
+| Unix and performance | Static systemd verification against the local release binary. Workspace, equivalent scripting, process and SQLite benchmarks ran on x86-64. |
+
+Run the verification commands in the next section. The additional console
+examples and exact syntax inventory can be reproduced with these commands.
+
+```sh
+cargo run -p sculk --locked -- syntax export --format json
+cargo test -p sculk --all-features --locked live_directory
+cargo test -p sculk --all-features --locked multiple_writes
+cargo test -p sculk --locked --test console
+cargo bench -p sculk-script --bench runtime --locked
+scripts/benchmark-storage.sh target/release/sculk --trace
+```
+
+The catalog reports 23 canonical events, 20 expressions, 14 conditions,
+17 effects, 102 functions, 8 sections and 20 domain types, with 72 aliases.
+These are catalog counts. Membership events and locally admitted timer events
+have their own availability labels. Android membership event semantics and
+server privileges, real-service operation and Oracle deployment still await
+separate owner-authorized validation. [Performance](performance.md) ·
+[Protocol capability matrix](advanced-compatibility.md).
+
 ## Advanced SDK and runtime — 2026-11-28
 
 Verified locally on x86-64 GNU/Linux with Rust 1.100.0. The baseline for this

@@ -18,8 +18,86 @@ pub struct Configuration {
     pub limits: LimitsSettings,
     pub storage: StorageSettings,
     pub live: LiveSettings,
+    pub statistics: StatisticsSettings,
+    pub web: WebSettings,
+    pub offline_schedule: OfflineSchedule,
     pub permissions: Vec<Permission>,
     pub rooms: Vec<RoomSettings>,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WebSettings {
+    pub enabled: bool,
+    pub bind: std::net::IpAddr,
+    pub port: u16,
+    pub public_origin: Option<String>,
+    pub trusted_proxy: Option<std::net::IpAddr>,
+    pub session_timeout_minutes: u64,
+}
+impl Default for WebSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            bind: std::net::Ipv4Addr::LOCALHOST.into(),
+            port: 8080,
+            public_origin: None,
+            trusted_proxy: None,
+            session_timeout_minutes: 30,
+        }
+    }
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct OfflineSchedule {
+    pub run_for_ms: u64,
+    pub timers: Vec<OfflineTimer>,
+}
+impl Default for OfflineSchedule {
+    fn default() -> Self {
+        Self {
+            run_for_ms: 10_000,
+            timers: Vec::new(),
+        }
+    }
+}
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OfflineTimer {
+    pub room: i64,
+    pub after_ms: u64,
+    pub every_ms: Option<u64>,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct StatisticsSettings {
+    pub enabled: bool,
+    pub member_capacity: usize,
+    pub timezone_offset_minutes: i16,
+}
+impl Default for StatisticsSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            member_capacity: 1024,
+            timezone_offset_minutes: 0,
+        }
+    }
+}
+impl StatisticsSettings {
+    pub fn open(&self, rooms: &[RoomId]) -> crate::Result<Option<Arc<sculk_bot::Activity>>> {
+        if self.enabled {
+            Ok(Some(Arc::new(sculk_bot::Activity::new(
+                rooms,
+                self.member_capacity,
+                self.timezone_offset_minutes,
+            )?)))
+        } else {
+            Ok(None)
+        }
+    }
 }
 
 #[derive(Clone, Deserialize)]
@@ -83,7 +161,10 @@ pub struct LiveSettings {
     pub checkpoint_dir: Option<PathBuf>,
     #[cfg_attr(not(all(unix, feature = "live-validation")), allow(dead_code))]
     pub enable_write: bool,
+    #[cfg_attr(not(all(unix, feature = "live-validation")), allow(dead_code))]
+    pub member_directory: bool,
     pub write_interval_seconds: u64,
+    pub max_writes_per_event: u8,
 }
 
 impl Default for LiveSettings {
@@ -91,7 +172,9 @@ impl Default for LiveSettings {
         Self {
             checkpoint_dir: None,
             enable_write: false,
+            member_directory: false,
             write_interval_seconds: 2,
+            max_writes_per_event: 1,
         }
     }
 }
@@ -134,6 +217,19 @@ impl Configuration {
         }
         let text = std::str::from_utf8(&bytes)?;
         let config: Self = toml::from_str(text).map_err(|_| "invalid Sculk TOML configuration")?;
+        if config.web.port == 0
+            || !(5..=120).contains(&config.web.session_timeout_minutes)
+            || config
+                .web
+                .public_origin
+                .as_ref()
+                .is_some_and(|origin| origin.len() > 256)
+            || (config.web.enabled
+                && !config.web.bind.is_loopback()
+                && config.web.trusted_proxy.is_none())
+        {
+            return Err("invalid web port, origin, proxy or session timeout".into());
+        }
         if !(1..=128).contains(&config.limits.event_capacity)
             || !(1..=30_000).contains(&config.limits.handler_ms)
             || config.permissions.len() > 128
@@ -146,6 +242,36 @@ impl Configuration {
         }
         if !(1..=60).contains(&config.live.write_interval_seconds) {
             return Err("write_interval_seconds must be within 1..60".into());
+        }
+        if !(1..=4).contains(&config.live.max_writes_per_event)
+            || (config.live.max_writes_per_event > 1
+                && (!config.live.enable_write
+                    || config.limits.handler_ms
+                        <= u64::from(config.live.max_writes_per_event - 1)
+                            * config.live.write_interval_seconds
+                            * 1000))
+        {
+            return Err("multi-write requires enabled live writes and a handler deadline above the minimum pacing time".into());
+        }
+        let valid_delay = |ms| (10..=604_800_000).contains(&ms);
+        if !(10..=300_000).contains(&config.offline_schedule.run_for_ms)
+            || config.offline_schedule.timers.len() > 128
+            || config.offline_schedule.timers.iter().any(|timer| {
+                !valid_delay(timer.after_ms)
+                    || timer.every_ms.is_some_and(|ms| !valid_delay(ms))
+                    || if config.rooms.is_empty() {
+                        timer.room != config.bot.offline_room
+                    } else {
+                        !config.rooms.iter().any(|room| room.id == timer.room)
+                    }
+            })
+        {
+            return Err("invalid offline schedule, delay or room scope".into());
+        }
+        if !(1..=4096).contains(&config.statistics.member_capacity)
+            || !(-840..=840).contains(&config.statistics.timezone_offset_minutes)
+        {
+            return Err("invalid bounded statistics configuration".into());
         }
         let default_room = RoomId::new(config.bot.offline_room)?;
         SenderId::new(config.bot.offline_sender)?;

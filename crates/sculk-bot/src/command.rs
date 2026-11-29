@@ -88,6 +88,9 @@ impl std::fmt::Debug for Invocation {
     }
 }
 impl Invocation {
+    pub(crate) fn prefix<'a>(&self, text: &'a str) -> &'a str {
+        &text[..self.name.start]
+    }
     /// Name as entered, without the prefix.
     pub fn name<'a>(&self, text: &'a str) -> &'a str {
         &text[self.name.clone()]

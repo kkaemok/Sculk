@@ -1,0 +1,144 @@
+# Optional web management
+
+Sculk embeds a small HTML, CSS and JavaScript application. The `web` feature
+uses Axum and includes `live-validation`. CLI-only builds retain the terminal
+flow without linking the web listener. The web frontend passes owner decisions
+to the same Android provider, device lock, LOCO connector, script compiler and
+durable runtime as the CLI.
+
+```sh
+cargo build -p sculk --release --locked --features web
+target/release/sculk --config /path/to/sculk.toml init
+target/release/sculk --config /path/to/sculk.toml web
+```
+
+Create the configuration directory before running init. Add this local-only
+listener to the generated configuration.
+
+```toml
+[web]
+enabled = true
+bind = "127.0.0.1"
+port = 8080
+session_timeout_minutes = 30
+
+[live]
+checkpoint_dir = "private/checkpoint"
+```
+
+Open `http://127.0.0.1:8080` on that machine. Bind loopback only for HTTP. Remote
+management requires a dedicated HTTPS origin and an explicitly trusted reverse
+proxy. The socket peer must be that exact IP and the proxy must overwrite
+`X-Forwarded-Proto` with the single value `https`. Set the `Host` upstream to
+the canonical public authority. The Sculk-to-proxy hop is plaintext, so keep it
+on a trusted, isolated host or container network. Firewall the app port to that
+proxy. Direct app TLS and automatic certificate issuance are unavailable.
+[Hydrodactyl setup and HTTPS example](../deploy/hydrodactyl/README.md)
+
+```toml
+[web]
+enabled = true
+bind = "0.0.0.0"
+port = 8080
+public_origin = "https://sculk.example.com"
+trusted_proxy = "10.1.0.2"
+session_timeout_minutes = 30
+```
+
+The first run prints one single-use setup token to the private host console.
+Its ten-minute lifetime is process local. An unused token stops working on
+restart. Use an administrator password of at least 14 bytes. The verifier is
+salted PBKDF2-HMAC-SHA256 with 600,000 iterations in `private/web-admin.json`.
+The administrator password is separate from KakaoTalk credentials. Back up
+the verifier with owner-only permissions. To recover it, stop the server,
+move only that verifier to a private backup through the hosting file manager,
+then start the server from a trusted private console. This generates new setup
+credentials and revokes management sessions.
+
+The browser uses an expiring SameSite=Strict, HttpOnly cookie. HTTPS uses the
+`__Host-sculk` name and Secure flag. A new login rotates the cookie and revokes
+the old administrator session. Every state change is same-origin and mutations
+after login require the session CSRF header. The listener limits concurrent
+connections, headers, request bodies, connection time and password attempts.
+Strict response policies block framing, cache storage and remote assets.
+Browser fields and private approval data remain in transient page memory.
+
+## Account and script operation
+
+The web profile is the ordinary private auth JSON at `private/auth.json`. CLI
+owner probes can use this same file, with the same device and lock. Only the
+registered device name and identity availability are returned to the browser.
+The managed key path, device path and profile attestation are controlled by
+Sculk. An administrator must supply independent key provenance and the approved
+route list. An existing device configuration cannot be reassigned to a
+different account or profile through the browser. When editing an existing
+operator-owned CLI profile placed at the managed location, Sculk retains the
+configured device path and the existing key path for the same fingerprint. The first-use registration
+sequence requires approval before challenge creation and uses the existing
+bounded confirmation and login operations. Its code appears only to the
+authorizing administrator session.
+
+The single handoff connects the probe session to the production runner on
+activation. GETCONF, CHECKIN, LOGINLIST identity, selected-room verification,
+receive, send and command dispatch have independent results. The room metadata
+check validates the selected room ID and read response. The protocol evidence
+does not establish server management roles. The browser can retrieve a bounded
+account room listing and a partial or complete member snapshot for the selected
+room. The selected test room is fixed per authorized run. Choose a different
+room in the profile after disconnecting. Other rooms are never activated
+implicitly.
+
+One-shot send review freezes the exact destination and text behind an expiring
+one-use ticket. The write ledger stores only its room and outcome and is
+committed before transmission. Ambiguity blocks another web test write and the
+write-enabled bot until the operator reviews the result after disconnecting.
+The separate controlled-command flow invokes the existing executable command
+fence. Before authorizing a command test, review the loaded script and the
+expected effect. Sticky write policy still requires consent for each run.
+Owner attestation is available only after successful identity, room, fresh
+message and correlated send checks on the same configuration.
+
+Script operations use descriptor-relative access, bounded filenames and sizes,
+regular-file checks and symlink and hardlink rejection. Save and rename detect
+a changed version and require reopening. Reload validates and compiles a
+replacement through the same compiler at the existing event boundary. A
+failure keeps the previous program. File-manager edits can be validated and
+reloaded in the browser. The highlighted editor, compiler diagnostics,
+line navigation and search are bundled in the binary. Browser autocomplete
+is still limited. The `sculk syntax` CLI remains available for discovery.
+
+Diagnostics retain a bounded protocol metadata ring with command, sizes,
+latencies and correlation outcomes, omitting raw packets, credentials, codes,
+message bodies and room or member identifiers. The status page uses bounded
+polling, which pauses to a slower interval in background tabs. Its displayed
+counts come from the runtime or OS. Approval codes and test previews are
+separate owner-only responses and are excluded from reports. Sign out before
+sharing access to an open browser. A party who controls the hosting
+environment, reverse proxy or browser can observe or replace the local process
+or page and belongs to the trust boundary.
+
+## Container without a hosting panel
+
+From a clean checkout, run the optional Docker build. Mount an owner-private
+state directory writable by UID 1000. Configure the HTTPS proxy as described
+above. Use the same volume for initialization and start.
+
+```sh
+docker build -f deploy/container/Dockerfile -t sculk-web .
+docker run --rm -v /path/to/private/sculk:/var/lib/sculk sculk-web init
+# Edit sculk.toml in the mounted directory and configure a trusted reverse proxy.
+docker run --name sculk -p 127.0.0.1:8080:8080 \
+  -v /path/to/private/sculk:/var/lib/sculk sculk-web web
+docker stop sculk
+```
+
+In a managed network that requires a private registry CA, supply the independently
+trusted build CA with `docker build --secret id=cargo-root-ca,src=/path/to/ca.pem`.
+The build CA is used only for Cargo dependency downloads and stays out of the
+final image.
+
+A stable app port mapping does not configure the certificate or reverse-proxy
+trust. Entrypoint execution forwards SIGTERM directly to the native binary.
+Native Linux CI builds the web feature on x86-64 and AArch64. Panel deployment,
+actual KakaoTalk compatibility and an Oracle soak require their own tests.
+[Ubuntu and SSH](ubuntu.md) · [Hydrodactyl/Pterodactyl Egg](../deploy/hydrodactyl/README.md)

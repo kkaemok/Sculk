@@ -1,0 +1,92 @@
+{
+  "_comment": "Sculk native OpenChat script bot. Export format PTDL_v2.",
+  "meta": {
+    "version": "PTDL_v2",
+    "update_url": null
+  },
+  "exported_at": "2026-11-29T00:00:00+00:00",
+  "name": "Sculk",
+  "author": "sculk@users.noreply.github.com",
+  "description": "Native Rust script bot with optional HTTPS-proxied management. Use a trusted HTTPS reverse proxy and private panel console.",
+  "features": [],
+  "docker_images": {
+    "Debian (Pelican yolks)": "ghcr.io/pelican-eggs/yolks:debian"
+  },
+  "file_denylist": [],
+  "startup": "exec ./.sculk/current/start",
+  "config": {
+    "files": "{}",
+    "startup": "{\"done\": [\"Sculk Web listening\", \"Sculk scripts loaded in offline mode\"]}",
+    "logs": "{}",
+    "stop": "^C"
+  },
+  "scripts": {
+    "installation": {
+      "script": "#!/bin/bash\nset -euo pipefail\numask 022\ncase \"$(uname -m)\" in\n    x86_64|aarch64) ;;\n    *) echo \"Sculk requires native x86-64 or AArch64 Linux.\" >&2; exit 1 ;;\nesac\nroot=/mnt/server\nrepository=${SCULK_REPOSITORY:-https://github.com/kkaemok/Sculk}\nbranch=${SCULK_BRANCH:-work}\npin=${SCULK_COMMIT:-}\nif [[ ! \"$repository\" =~ ^https://github\\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then\n    echo \"Configure a public HTTPS GitHub repository.\" >&2\n    exit 1\nfi\nif [[ ! \"$branch\" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ ]] || ! git check-ref-format \"refs/heads/$branch\"; then\n    echo \"Invalid Sculk branch.\" >&2\n    exit 1\nfi\nif [[ -n \"$pin\" && ! \"$pin\" =~ ^[a-f0-9]{40}$ ]]; then\n    echo \"SCULK_COMMIT must be a full lowercase Git commit SHA.\" >&2\n    exit 1\nfi\nwork=\"$(mktemp -d /tmp/sculk-install.XXXXXX)\"\ntrap 'rm -rf -- \"$work\"' EXIT\ngit init --quiet \"$work/src\"\ngit -C \"$work/src\" remote add origin \"$repository\"\ntarget=\"refs/heads/$branch\"\nif [[ -n \"$pin\" ]]; then\n    target=\"$pin\"\nfi\ngit -C \"$work/src\" -c protocol.file.allow=never fetch --no-tags --depth=1 origin \"$target\"\ngit -C \"$work/src\" checkout --quiet --detach FETCH_HEAD\nrevision=\"$(git -C \"$work/src\" rev-parse HEAD)\"\nif [[ -n \"$pin\" && \"$revision\" != \"$pin\" ]]; then\n    echo \"Fetched commit does not match the configured pin.\" >&2\n    exit 1\nfi\nexport CARGO_TARGET_DIR=\"$work/build\"\n(\n    cd \"$work/src\"\n    cargo +1.100.0 build -p sculk --features web --release --locked -j 2\n)\ninstall_dir=\"$root/.sculk\"\nif [[ -L \"$install_dir\" || -L \"$install_dir/releases\" ]]; then\n    echo \"Unsafe Sculk release directory.\" >&2\n    exit 1\nfi\nmkdir -p \"$install_dir/releases\"\nrelease=\"$install_dir/releases/$revision\"\nif [[ ! -e \"$release\" && ! -L \"$release\" ]]; then\n    staged=\"$(mktemp -d \"$install_dir/releases/.staged.XXXXXX\")\"\n    chmod 0755 \"$staged\"\n    install -m 0755 \"$work/build/release/sculk\" \"$staged/sculk\"\n    install -m 0755 \"$work/src/deploy/hydrodactyl/start.sh\" \"$staged/start\"\n    mv -T -- \"$staged\" \"$release\"\nfi\nif [[ -L \"$release\" || ! -x \"$release/sculk\" || ! -x \"$release/start\" ]]; then\n    echo \"Installed release is incomplete or unsafe.\" >&2\n    exit 1\nfi\nif [[ -L \"$install_dir/current\" ]]; then\n    previous=\"$(readlink -- \"$install_dir/current\")\"\n    if [[ \"$previous\" =~ ^releases/[a-f0-9]{40}$ && \"$previous\" != \"releases/$revision\" ]]; then\n        ln -s -- \"$previous\" \"$install_dir/.previous-$$\"\n        mv -Tf -- \"$install_dir/.previous-$$\" \"$install_dir/previous\"\n    fi\nfi\nln -s -- \"releases/$revision\" \"$install_dir/.current-$$\"\nmv -Tf -- \"$install_dir/.current-$$\" \"$install_dir/current\"\nprintf 'Installed Sculk %s for %s. Existing configuration and bot data were preserved.\\n' \"$revision\" \"$(uname -m)\"\n",
+      "container": "rust:1.100.0-bookworm",
+      "entrypoint": "bash"
+    }
+  },
+  "variables": [
+    {
+      "name": "GitHub repository",
+      "description": "Public repository approved by the panel administrator.",
+      "env_variable": "SCULK_REPOSITORY",
+      "default_value": "https://github.com/kkaemok/Sculk",
+      "user_viewable": true,
+      "user_editable": false,
+      "rules": "required|string|max:150",
+      "field_type": "text"
+    },
+    {
+      "name": "Branch",
+      "description": "Branch to fetch when an immutable commit is not supplied.",
+      "env_variable": "SCULK_BRANCH",
+      "default_value": "work",
+      "user_viewable": true,
+      "user_editable": false,
+      "rules": "required|string|max:120",
+      "field_type": "text"
+    },
+    {
+      "name": "Immutable commit",
+      "description": "Optional full lowercase Git SHA. Reinstall to select this revision.",
+      "env_variable": "SCULK_COMMIT",
+      "default_value": "",
+      "user_viewable": true,
+      "user_editable": false,
+      "rules": "nullable|string|size:40",
+      "field_type": "text"
+    },
+    {
+      "name": "Startup mode",
+      "description": "Use web or offline. Restart after changing this value.",
+      "env_variable": "SCULK_MODE",
+      "default_value": "web",
+      "user_viewable": true,
+      "user_editable": false,
+      "rules": "required|string|in:web,offline",
+      "field_type": "text"
+    },
+    {
+      "name": "HTTPS origin",
+      "description": "Canonical dedicated HTTPS origin without a path. Applies when first creating sculk.toml.",
+      "env_variable": "SCULK_PUBLIC_ORIGIN",
+      "default_value": "",
+      "user_viewable": true,
+      "user_editable": false,
+      "rules": "nullable|string|max:256",
+      "field_type": "text"
+    },
+    {
+      "name": "Trusted proxy address",
+      "description": "Exact IP seen by the container for HTTPS reverse-proxy TCP connections. Applies on initial configuration.",
+      "env_variable": "SCULK_TRUSTED_PROXY",
+      "default_value": "",
+      "user_viewable": true,
+      "user_editable": false,
+      "rules": "nullable|string|max:64",
+      "field_type": "text"
+    }
+  ]
+}

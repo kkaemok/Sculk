@@ -1,53 +1,77 @@
+use super::state::Admission;
 use sculk_bot::{
     BoxFuture, MessageId, Outbound, OutboundError, OutboundReceipt, OutgoingMessage, RoomId,
     SessionOutbound,
 };
-use std::sync::{Arc, Mutex};
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 use tokio::sync::watch;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Outcome {
-    Unused,
     Pending,
     Acknowledged(MessageId),
     Rejected(i64),
     NotSubmitted,
     Unknown,
+    StorageFailed,
 }
 
-/// One authorized attempt for the active message. If a script deadline or
-/// cancellation drops this future after admission, Pending remains ambiguous.
-pub(super) struct OneWrite {
+/// Bounded sequential admission for the active event. A dropped submitted
+/// future leaves its last outcome pending so recovery never replays it.
+pub(super) struct EventWrites {
     adapter: Arc<SessionOutbound>,
-    outcome: Mutex<Outcome>,
+    interval: Duration,
+    admission: Admission,
+    outcomes: Mutex<Vec<Outcome>>,
 }
 
-impl OneWrite {
-    pub fn new(adapter: Arc<SessionOutbound>) -> Self {
+impl EventWrites {
+    pub fn new(adapter: Arc<SessionOutbound>, interval: Duration, admission: Admission) -> Self {
         Self {
             adapter,
-            outcome: Mutex::new(Outcome::Unused),
+            interval,
+            admission,
+            outcomes: Mutex::new(Vec::new()),
         }
     }
 
-    pub fn outcome(&self) -> Outcome {
-        self.outcome
+    pub fn outcomes(&self) -> Vec<Outcome> {
+        self.outcomes
             .lock()
-            .map(|outcome| *outcome)
-            .unwrap_or(Outcome::Unknown)
+            .map(|outcomes| outcomes.clone())
+            .unwrap_or_else(|_| vec![Outcome::Unknown])
     }
 
     async fn attempt(
         &self,
         request: BoxFuture<'_, Result<OutboundReceipt, OutboundError>>,
     ) -> Result<OutboundReceipt, OutboundError> {
-        {
-            let mut outcome = self.outcome.lock().map_err(|_| OutboundError::NotSent)?;
-            if *outcome != Outcome::Unused {
+        let index = {
+            let mut outcomes = self.outcomes.lock().map_err(|_| OutboundError::NotSent)?;
+            if outcomes.len() >= self.admission.limit()
+                || outcomes
+                    .last()
+                    .is_some_and(|value| !matches!(value, Outcome::Acknowledged(_)))
+            {
                 return Err(OutboundError::NotSent);
             }
-            *outcome = Outcome::Pending;
+            let index = outcomes.len();
+            // The reservation prevents concurrent writes. It is still local.
+            outcomes.push(Outcome::NotSubmitted);
+            index
+        };
+        if index != 0 {
+            tokio::time::sleep(self.interval).await;
         }
+        if self.admission.record(index).await.is_err() {
+            self.outcomes.lock().map_err(|_| OutboundError::NotSent)?[index] =
+                Outcome::StorageFailed;
+            return Err(OutboundError::NotSent);
+        }
+        self.outcomes.lock().map_err(|_| OutboundError::NotSent)?[index] = Outcome::Pending;
         let result = request.await;
         let observed = match &result {
             Ok(OutboundReceipt::ServerAcknowledged(receipt)) => Outcome::Acknowledged(receipt.id),
@@ -57,15 +81,14 @@ impl OneWrite {
             }
             _ => Outcome::Unknown,
         };
-        *self
-            .outcome
+        self.outcomes
             .lock()
-            .map_err(|_| OutboundError::DeliveryUnknown)? = observed;
+            .map_err(|_| OutboundError::DeliveryUnknown)?[index] = observed;
         result
     }
 }
 
-impl Outbound for OneWrite {
+impl Outbound for EventWrites {
     fn send<'a>(
         &'a self,
         room: RoomId,

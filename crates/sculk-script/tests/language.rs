@@ -959,3 +959,136 @@ fn functions_reject_mismatched_returns_unknown_calls_and_collection_types() {
             .is_err());
     }
 }
+
+#[tokio::test]
+async fn standard_library_validates_context_identity_constants_and_unicode() {
+    let p = compile(
+        r#"
+options:
+    title: "한글 😀"
+    count: 2
+command report:
+    cooldown: 3 seconds
+    trigger:
+        if text of event-message is available:
+            set {_short} to substring("{@title}", 0, {@count})
+            reply "%{_short}%:%id of current-room%:%command prefix%"
+"#,
+    );
+    let (sent, _, errors) = run(&p, &["!report"]).await;
+    assert_eq!(sent, ["한글:9223372036854775807:!"]);
+    assert!(errors.is_empty(), "{errors:?}");
+
+    for text in [
+        "on message:\n    reply name of event-member\n",
+        "on bot ready:\n    reply text of event-message\n",
+        "on message:\n    if id of current-room is id of event-message:\n        reply \"invalid\"\n",
+        "on message:\n    reply \"{@undefined}\"\n",
+        "options:\n    x: \"{@x}\"\non message:\n    reply \"{@x}\"\n",
+        "on message:\n    set {state::integer::room::ref} to id of current-room\n",
+    ] {
+        assert!(
+            Compiler::default().compile(&[Source { filename: "bad.sc", text }]).is_err(),
+            "{text}",
+        );
+    }
+}
+
+#[tokio::test]
+async fn collection_iteration_keeps_typed_scope_snapshot_and_control_flow() {
+    let p = compile(
+        r#"
+command iterate:
+    trigger:
+        set {_list} to text-list("첫째", "둘째", "셋째")
+        set {_map} to put(put(text-map(), "z", "나중"), "a", "처음")
+        loop {_map}:
+            reply "%loop-key%:%loop-index%:%loop-value%"
+            loop {_list}:
+                if loop-index is 1:
+                    continue
+                reply "%loop-index%:%loop-value%"
+                break
+            reply "%loop-key%:%loop-value%"
+            break
+        loop text-list():
+            reply "unreachable"
+"#,
+    );
+    let (sent, _, errors) = run(&p, &["!iterate"]).await;
+    assert_eq!(sent, ["a:1:처음", "2:둘째", "a:처음"]);
+    assert!(errors.is_empty(), "{errors:?}");
+    assert!(Compiler::default()
+        .compile(&[Source {
+            filename: "bad.sc",
+            text: "on message:\n    loop text-list():\n        reply loop-key\n",
+        }])
+        .is_err());
+}
+
+#[tokio::test]
+async fn regex_and_json_are_bounded_and_keep_exact_integer_access() {
+    let p = compile(
+        r#"
+options:
+    hangul: "^\\p{Hangul}+[ ]😀$"
+on message:
+    set {_pattern} to regex {@hangul}
+    if message matches {_pattern}:
+        set {_json} to json("{\"id\":9223372036854775807,\"noninteger\":9223372036854775807.0,\"ok\":true,\"missing\":null,\"message\":\"한글 😀\"}")
+        if json-has({_json}, "missing") and value-or(json-boolean({_json}, "ok"), false):
+            if json-integer({_json}, "noninteger") is not available:
+                reply "%json-text({_json}, "message")%:%json-integer({_json}, "id")%"
+"#,
+    );
+    let (sent, _, errors) = run(&p, &["한글 😀", "Latin 😀", "가 나 😀"]).await;
+    assert_eq!(sent, ["한글 😀:9223372036854775807"]);
+    assert!(errors.is_empty(), "{errors:?}");
+
+    for text in [
+        "on message:\n    if message matches regex message:\n        stop\n",
+        "on message:\n    if message matches regex \"[\":\n        stop\n",
+    ] {
+        assert!(Compiler::default()
+            .compile(&[Source {
+                filename: "regex.sc",
+                text
+            }])
+            .is_err());
+    }
+    assert!(
+        sculk_script::JsonValue::parse(&format!("{}0{}", "[".repeat(16), "]".repeat(16))).is_err()
+    );
+    assert!(sculk_script::JsonValue::parse(&format!("[{}0]", "0,".repeat(256))).is_err());
+}
+
+#[test]
+fn command_help_and_static_logs_are_compiled_without_dynamic_log_content() {
+    let program = compile(
+        r#"
+command inspect:
+    description: "확인"
+    usage: "!inspect"
+    hidden: true
+    trigger:
+        log warning "검증 완료"
+"#,
+    );
+    let command = program.commands().next().unwrap();
+    assert_eq!(command.description, Some("확인"));
+    assert_eq!(command.usage, Some("!inspect"));
+    assert!(command.hidden);
+
+    for text in [
+        "on message:\n    log message\n",
+        "on message:\n    log warning \"%sender-id%\"\n",
+        "command bad:\n    hidden: true\n    hidden: false\n    trigger:\n        stop\n",
+    ] {
+        assert!(Compiler::default()
+            .compile(&[Source {
+                filename: "log.sc",
+                text
+            }])
+            .is_err());
+    }
+}

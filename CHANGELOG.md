@@ -2,6 +2,31 @@
 
 ## Unreleased
 
+- Add optional native web management with administrator bootstrap, signed-out
+  startup, browser account and device approval, staged room and message tests,
+  and shared runtime activation and recovery.
+- Add an English and Korean script editor with bounded file management,
+  compiler diagnostics, atomic reload and sanitized protocol reporting.
+- Add the Hydrodactyl/Pterodactyl Egg, persistent native release installer,
+  non-root container recipe and Korean HTTPS setup guide.
+
+- Add typed room, member, message and identifier values while preserving the
+  legacy script expressions. Validate availability and event context during compilation.
+- Add the built-in syntax catalog and JSON export, typed file options, collection
+  loops, bounded text/math/time functions, static logs and command help metadata.
+- Expose same-room structured mentions and quotes through the existing adapter.
+  Add explicit offline membership, rejoin, bot-ready and bot-join fixtures.
+- Add opt-in read-only member directory and in-memory room activity aggregates.
+  Live membership handlers still need owner-authorized protocol validation.
+- Add opt-in, paced multi-effect sending with an independent durable checkpoint
+  per attempt and no replay after ambiguous delivery.
+- Run configured room-scoped one-shot and repeating timers through the offline
+  executable with the same compiled scheduled handlers.
+- Store bounded local warning counts using exact room and member scope, with
+  explicit room permission checks and no native moderation calls.
+- Add bounded compile-time Unicode regex and typed local JSON inspection with
+  exact signed integer access.
+
 - Add explicit legacy GCM and tablet TLS Android contracts and bounded
   transport diagnostics.
 - Compose room-bound mentions and actual quotes, inspect typed message

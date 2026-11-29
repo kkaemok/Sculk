@@ -1,5 +1,4 @@
-#[path = "../../../../crates/sculk-client/tests/support/mod.rs"]
-mod tls_support;
+use crate::tls_support;
 
 use super::*;
 use bson::doc;
@@ -298,7 +297,7 @@ async fn recovers_via_the_real_runner_reconciles_history_and_suppresses_duplicat
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("state");
     let id = RoomId::new(ROOM).unwrap();
-    let state = State::open(id, &path, true, None).unwrap();
+    let state = State::open(id, &path, true, 1, None).unwrap();
     let room = Room::new(id, 32, managed::Budget::default(), &state.staged).unwrap();
     let p = Progress::default();
     let ready = Arc::new(Notify::new());
@@ -393,7 +392,7 @@ async fn disconnect_and_handler_deadline_leave_uncertain_writes_fenced_across_re
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("state");
         let id = RoomId::new(ROOM).unwrap();
-        let state = State::open(id, &path, true, None).unwrap();
+        let state = State::open(id, &path, true, 1, None).unwrap();
         let room = Room::new(id, 32, managed::Budget::default(), &state.staged).unwrap();
         let p = Progress::default();
         let mut selected = Some(session);
@@ -429,7 +428,7 @@ async fn disconnect_and_handler_deadline_leave_uncertain_writes_fenced_across_re
             Some(RuntimeError::UnknownDelivery)
         ));
         assert!(!p.milestones().write_acknowledged);
-        let state = State::open(id, &path, true, None).unwrap();
+        let state = State::open(id, &path, true, 1, None).unwrap();
         assert_eq!(state.committed.get(), 200);
         assert_eq!(state.attempted.get(), 201);
         let room = Room::new(id, 32, managed::Budget::default(), &state.staged).unwrap();
@@ -652,4 +651,184 @@ async fn cancelling_a_command_probe_cannot_report_success() {
     ));
     assert!(!p.milestones().bot_command_dispatched && !p.milestones().write_acknowledged);
     assert!(p.milestones().shutdown);
+}
+
+#[tokio::test]
+async fn multiple_writes_have_separate_durable_fences_and_never_replay_an_ambiguous_second_write() {
+    for second_ack in [true, false] {
+        let (stop, cancel) = watch::channel(false);
+        let (session, mut peer) = connect_pair(cancel.clone(), Duration::from_secs(15)).await;
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("state");
+        let id = RoomId::new(ROOM).unwrap();
+        let state = State::open(id, &path, true, 2, None).unwrap();
+        let room = Room::new(id, 32, managed::Budget::default(), &state.staged).unwrap();
+        let progress = Progress::default();
+        let bot = Compiler::new(Limits {
+            handler_time: Duration::from_secs(2),
+            ..Limits::default()
+        })
+        .compile(&[Source {
+            filename: "multi.sc",
+            text: "command ping:\n    trigger:\n        reply \"첫째\"\n        reply \"둘째\"\n",
+        }])
+        .unwrap()
+        .install(Bot::new(Default::default()).unwrap())
+        .unwrap();
+        let mut session = Some(session);
+        let runner = Runner::new(
+            bot,
+            room,
+            state,
+            &progress,
+            cancel.clone(),
+            None,
+            Some(Duration::from_millis(20)),
+        );
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(4), async {
+            tokio::join!(
+                runner.run(|| std::future::ready(Ok(session.take().expect("single session")))),
+                async {
+                    watermark(&mut peer, 10).await;
+                    push(&mut peer, 11, 10).await;
+                    for (index, expected) in ["첫째", "둘째"].into_iter().enumerate() {
+                        let write = receive(&mut peer, "WRITE").await;
+                        assert_eq!(write.document().unwrap().get_str("msg").unwrap(), expected);
+                        let ordinal = path.join(format!("write-attempts/effect-{}", index + 1));
+                        wait_boundary(&ordinal, 11).await;
+                        if index == 1 && !second_ack {
+                            drop(peer);
+                            return;
+                        }
+                        peer.send(packet(
+                            write.id,
+                            "WRITE",
+                            doc! {"chatId":ROOM,"logId":20 + index as i64,"sendAt":1_i64},
+                        ))
+                        .await
+                        .unwrap();
+                    }
+                    wait_boundary(&path, 11).await;
+                    stop.send_replace(true);
+                    assert!(peer.next().await.is_none());
+                },
+            )
+        })
+        .await
+        .unwrap();
+        let state = State::open(id, &path, true, 2, None).unwrap();
+        assert_eq!(state.attempted.get(), 11);
+        assert!(progress.milestones().write_acknowledged);
+        if second_ack {
+            result.unwrap();
+            assert_eq!(state.committed.get(), 11);
+            continue;
+        }
+        assert!(matches!(
+            result.unwrap_err().downcast_ref(),
+            Some(RuntimeError::UnknownDelivery)
+        ));
+        assert_eq!(state.committed.get(), 10);
+
+        let (session, mut peer) = connect_pair(cancel.clone(), Duration::from_secs(15)).await;
+        let mut session = Some(session);
+        let room = Room::new(id, 32, managed::Budget::default(), &state.staged).unwrap();
+        let progress = Progress::default();
+        let runner = Runner::new(
+            program(500),
+            room,
+            state,
+            &progress,
+            cancel,
+            None,
+            Some(Duration::from_millis(20)),
+        );
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(4), async {
+            tokio::join!(
+                runner.run(|| std::future::ready(Ok(session
+                    .take()
+                    .expect("single recovery session")))),
+                async {
+                    watermark(&mut peer, 11).await;
+                    history(&mut peer, 10, 11).await;
+                    push(&mut peer, 11, 10).await;
+                    wait_boundary(&path, 11).await;
+                    stop.send_replace(true);
+                    assert!(peer.next().await.is_none());
+                },
+            )
+        })
+        .await
+        .unwrap();
+        result.unwrap();
+        assert!(!progress.milestones().write_acknowledged);
+    }
+}
+
+#[tokio::test]
+async fn live_directory_requires_a_complete_read_only_snapshot_before_structured_mentions() {
+    let (stop, cancel) = watch::channel(false);
+    let (session, mut peer) = connect_pair(cancel.clone(), Duration::from_secs(15)).await;
+    let id = RoomId::new(ROOM).unwrap();
+    let state = State::probe(id);
+    let room = Room::new(id, 32, managed::Budget::default(), &state.staged).unwrap();
+    let progress = Progress::default();
+    let directory = Arc::new(sculk_bot::Directory::new(&[id], 8, Duration::from_secs(30)).unwrap());
+    let mut bot = Compiler::default().compile(&[Source {
+        filename: "directory.sc",
+        text: "command ping:\n    trigger:\n        if member snapshot of event-room is complete:\n            send mention of sender to event-room\n",
+    }]).unwrap().install(Bot::new(Default::default()).unwrap()).unwrap();
+    bot.directory(directory.clone());
+    let mut runner = Runner::new(
+        bot,
+        room,
+        state,
+        &progress,
+        cancel,
+        Some("!ping"),
+        Some(Duration::from_secs(1)),
+    );
+    runner.directory = Some(directory);
+    let mut session = Some(session);
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(4), async {
+        tokio::join!(
+            runner.run(|| std::future::ready(Ok(session.take().expect("single session")))),
+            async {
+                watermark(&mut peer, 10).await;
+                for method in ["CHATINFO", "CHATINFO", "GETMEM", "CHATINFO", "GETMEM"] {
+                    let query = receive(&mut peer, method).await;
+                    assert_eq!(query.document().unwrap(), doc! {"chatId": ROOM});
+                    let body = if method == "CHATINFO" {
+                        doc! {"chatInfo": {"chatId": ROOM, "activeMembersCount": 1_i32}}
+                    } else {
+                        doc! {"chatId":ROOM,"token":1_i64,
+                        "members":[{"userId":2_i64,"nickName":"홍 길동"}]}
+                    };
+                    peer.send(packet(query.id, method, body)).await.unwrap();
+                }
+                push(&mut peer, 11, 10).await;
+                let write = receive(&mut peer, "WRITE").await;
+                let body = write.document().unwrap();
+                assert_eq!(body.get_str("msg").unwrap(), "@홍 길동");
+                let extra: serde_json::Value =
+                    serde_json::from_str(body.get_str("extra").unwrap()).unwrap();
+                assert_eq!(extra["mentions"][0]["at"], serde_json::json!([1]));
+                assert_eq!(extra["mentions"][0]["len"], 4);
+                assert_eq!(extra["mentions"][0]["user_id"], 2);
+                peer.send(packet(
+                    write.id,
+                    "WRITE",
+                    doc! {"chatId":ROOM,"logId":12_i64,"sendAt":1_i64},
+                ))
+                .await
+                .unwrap();
+                assert!(peer.next().await.is_none());
+                drop(stop);
+            }
+        )
+    })
+    .await
+    .unwrap();
+    result.unwrap();
+    assert!(progress.milestones().write_acknowledged);
 }

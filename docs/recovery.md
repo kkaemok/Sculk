@@ -202,6 +202,12 @@ intervention. A WRITE acknowledgment, counter save and processed checkpoint are
 independent operations. Neither history reconciliation nor restart guarantees
 execution of commands missed while disconnected.
 
+A separately configured multi-write handler records each allowed effect ordinal
+in a private checkpoint below the event fence before submission. If one write
+is acknowledged and the next is ambiguous, both remain suppressed during history
+reconciliation. Restore the ordinal subdirectories with the parent checkpoint.
+[Configuration and limits](runtime.md).
+
 The runner uses conservative pre-login retry classification, verified in-memory
 credentials and bounded exponential backoff. Flapping sessions stop after five
 recovery incidents in a sequence of unstable sessions. Credential expiry ends

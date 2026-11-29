@@ -1,0 +1,166 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sculk · Management</title>
+<link rel="stylesheet" href="/style.css">
+<script src="/app.js" defer></script>
+</head>
+<body>
+<div id="notice" role="status"></div>
+<div class="gate" id="gate">
+  <main class="login">
+    <div class="brand"><span class="brand-mark" aria-hidden="true">S</span> Sculk</div>
+    <h1 data-i="administration">Management console</h1>
+    <p id="gate-help" class="muted"></p>
+    <form id="login">
+      <label id="setup-row" hidden><span data-i="setupToken">Private console setup token</span><input name="setup" autocomplete="off" maxlength="64"></label>
+      <label><span data-i="adminPassword">Sculk administrator password</span><input name="password" type="password" required minlength="14" maxlength="256" autocomplete="current-password"></label>
+      <button type="submit" class="primary" id="login-button"></button>
+    </form>
+    <button type="button" class="quiet lang" data-language>한국어</button>
+  </main>
+</div>
+<div class="shell" id="shell" hidden>
+  <aside class="rail">
+    <div class="brand"><span class="brand-mark" aria-hidden="true">S</span> Sculk</div>
+    <nav aria-label="Management">
+      <button data-view="overview" data-i="overview" aria-current="page">Overview</button>
+      <button data-view="authentication" data-i="authentication">Authentication</button>
+      <button data-view="rooms" data-i="rooms">Rooms</button>
+      <button data-view="scripts" data-i="scripts">Scripts</button>
+      <button data-view="configuration" data-i="configuration">Configuration</button>
+      <button data-view="diagnostics" data-i="diagnostics">Diagnostics</button>
+    </nav>
+    <div class="rail-foot"><button type="button" class="quiet lang" data-language>한국어</button><button id="logout" class="quiet" data-i="logout">Log out</button></div>
+  </aside>
+  <main class="work">
+    <header class="top"><span id="location" class="muted">Overview</span><span id="connection" class="flag">Disconnected</span></header>
+    <section id="overview" class="view">
+      <h1 data-i="overview">Overview</h1>
+      <div class="summary" id="runtime"></div>
+      <section class="surface">
+        <h2 data-i="validation">Compatibility progress</h2>
+        <dl id="stages" class="status-list"></dl>
+      </section>
+    </section>
+    <section id="authentication" class="view" hidden>
+      <h1 data-i="authentication">Authentication</h1>
+      <div class="surface">
+        <h2 data-i="account">KakaoTalk account access</h2>
+        <p class="muted" data-i="accountExplanation">Use only an account you own and a room for which you have explicit authorization. The password is used for this run.</p>
+        <form id="account">
+          <div class="fields">
+            <label><span data-i="email">Account email</span><input name="email" type="email" required maxlength="320" autocomplete="off"></label>
+            <label><span data-i="accountPassword">KakaoTalk password</span><input name="password" type="password" required maxlength="1024" autocomplete="off"></label>
+            <label><span data-i="selectedRoom">Authorized room ID</span><input name="room" inputmode="numeric" pattern="[0-9]+" required maxlength="19"></label>
+            <div><div class="caption" data-i="profile">Protocol profile</div><div class="value" id="selected-profile">—</div></div>
+          </div>
+          <label class="check"><input name="account_approved" type="checkbox" required><span data-i="approveAccount">I authorize access to my configured account.</span></label>
+          <label class="check"><input name="room_approved" type="checkbox" required><span data-i="approveRoom">I authorize verification of the displayed room.</span></label>
+          <div class="actions"><button class="primary" type="submit" data-i="connect">Authenticate</button><button type="button" id="cancel" data-i="stop">Stop session</button></div>
+        </form>
+      </div>
+      <section class="surface" id="registration" hidden>
+        <h2 data-i="registerTitle">Device registration</h2>
+        <p data-i="registerInfo">Confirm only for your authorized device. Enter the code in the official KakaoTalk app when prompted.</p>
+        <div class="actions" id="registration-actions"><button class="primary" id="register-yes" data-i="register">Authorize registration</button><button id="register-no" data-i="decline">Decline</button></div>
+        <output id="challenge" class="code" hidden></output>
+      </section>
+      <section class="surface">
+        <h2 data-i="controlledTests">Controlled tests and activation</h2>
+        <div class="actions"><button id="receive" data-i="receive">Receive one message</button><button id="attest" data-i="attest">Record validated profile</button></div>
+        <p id="last-action" class="muted"></p>
+        <form id="send-review">
+          <label><span data-i="testMessage">Test message</span><textarea name="text" rows="2" required maxlength="4096"></textarea></label>
+          <button type="submit" data-i="review">Review test send</button>
+        </form>
+        <div id="review" class="review" hidden>
+          <p><span data-i="selectedRoom">Authorized room ID</span> <strong id="review-room"></strong></p>
+          <pre id="review-text"></pre>
+          <div class="actions"><button class="primary" id="submit-write" data-i="sendOnce">Send exactly once</button><button id="dismiss-review" data-i="decline">Decline</button></div>
+        </div>
+        <div class="actions"><button id="resolve-write" hidden data-i="resolveWrite">Resolve uncertain test send</button></div>
+        <hr>
+        <form id="activate">
+          <label class="check"><input type="checkbox" name="writes"><span data-i="approveWrites">Authorize loaded scripts to send in this selected room during this run.</span></label>
+          <label><span data-i="command">Controlled command (optional)</span><input name="trigger" maxlength="4096" autocomplete="off"></label>
+          <div class="actions"><button class="primary" type="submit" data-i="startRuntime">Start bot or run command test</button></div>
+        </form>
+      </section>
+    </section>
+    <section id="rooms" class="view" hidden>
+      <h1 data-i="rooms">Rooms</h1>
+      <div class="surface">
+        <h2 data-i="selectedRoom">Authorized room ID</h2><dl id="room-details" class="status-list"></dl>
+        <div class="actions"><button id="members" data-i="members">Read member snapshot</button><button id="list-rooms" data-i="listRooms">List account rooms</button></div>
+        <p class="muted" data-i="roomScope">Only the selected room can run scripts. Listing requests are read-only.</p>
+        <p id="snapshot-status" class="muted"></p>
+      </div>
+      <div class="surface"><h2 data-i="listing">Room listing</h2><p id="listing-status" class="muted"></p><div id="room-list"></div></div>
+    </section>
+    <section id="scripts" class="view" hidden>
+      <h1 data-i="scripts">Scripts</h1>
+      <div class="surface script-tools">
+        <label><span data-i="files">Script files</span><select id="script-list"></select></label>
+        <div class="actions"><button id="open-script" data-i="open">Open</button><button id="new-script" data-i="create">New</button><button id="rename-script" data-i="rename">Rename</button><button id="delete-script" data-i="delete">Delete</button></div>
+      </div>
+      <div class="surface editor-shell">
+        <div class="editor-bar"><label><span data-i="filename">Filename</span><input id="script-name" maxlength="128" autocomplete="off"></label><span id="editor-state" class="muted"></span></div>
+        <div class="editor">
+          <pre id="line-numbers" aria-hidden="true">1</pre>
+          <div class="code-input"><pre id="highlight" aria-hidden="true"></pre><textarea id="source" maxlength="65536" aria-label="Script source" spellcheck="false" wrap="off" autocapitalize="none" autocomplete="off"></textarea></div>
+        </div>
+        <div class="actions"><input id="find-script" type="search" aria-label="Find in script" autocomplete="off"><button id="find-next" data-i="find">Find next</button><button class="primary" id="save-script" data-i="save">Save</button><button id="validate-script" data-i="validate">Validate</button><button id="reload-script" data-i="reload">Reload active scripts</button></div>
+        <p id="active-script" class="muted"></p>
+        <div id="script-errors"></div>
+      </div>
+    </section>
+    <section id="configuration" class="view" hidden>
+      <h1 data-i="configuration">Configuration</h1>
+      <div class="surface">
+        <h2 data-i="profile">Protocol profile</h2>
+        <p id="device-status" class="muted"></p>
+        <form id="settings">
+          <div class="fields">
+            <label><span data-i="profile">Protocol profile</span><select name="protocol_profile"><option value="android-legacy">Android Legacy</option><option value="android-tablet">Android Tablet</option></select></label>
+            <label><span data-i="email">Account email</span><input name="email" type="email" required maxlength="320"></label>
+            <label><span data-i="accountId">Exact account ID</span><input name="expected_user_id" inputmode="numeric" pattern="[0-9]+" required maxlength="19"></label>
+            <label><span data-i="selectedRoom">Authorized room ID</span><input name="test_room_id" inputmode="numeric" pattern="[0-9]+" required maxlength="19"></label>
+            <label><span data-i="appVersion">App version</span><input name="app_version" required maxlength="64"></label>
+            <label><span data-i="osVersion">OS version</span><input name="os_version" required maxlength="64"></label>
+            <label><span data-i="apiLevel">API level</span><input name="api_level" required maxlength="16"></label>
+            <label><span data-i="deviceName">Device name</span><input name="device_name" required maxlength="128"></label>
+            <label><span data-i="mode">Connection mode</span><select name="connection_mode"><option value="direct">Direct TCP</option><option value="proxy">HTTP CONNECT</option></select></label>
+            <label><span data-i="proxyHost">Proxy host</span><input name="tcp_proxy_host" maxlength="253"></label>
+            <label><span data-i="proxyPort">Proxy port</span><input name="tcp_proxy_port" type="number" min="1" max="65535"></label>
+            <label><span data-i="publicKey">Trusted RSA public key (PKCS#1 DER)</span><input name="key" type="file" accept=".der,application/octet-stream"></label>
+          </div>
+          <label><span data-i="fingerprint">Independently verified SHA-256 fingerprint</span><input name="server_key_sha256" required pattern="[a-fA-F0-9]{64}" maxlength="64" spellcheck="false"></label>
+          <label><span data-i="endpoints">Approved endpoints, one host:port per line</span><textarea name="allowed_endpoints" rows="4" required spellcheck="false"></textarea></label>
+          <label class="check"><input name="trust_approved" type="checkbox" required><span data-i="approveTrust">I independently verified this key and authorized every endpoint.</span></label>
+          <div class="actions"><button class="primary" type="submit" data-i="saveProfile">Save validated configuration</button><button type="button" id="validate-config" data-i="validate">Validate</button><button type="button" id="preflight" data-i="preflight">Run network preflight</button></div>
+        </form>
+        <div id="profile-result" class="muted"></div>
+      </div>
+      <div class="surface">
+        <h2 data-i="runtimePolicy">Runtime policy</h2>
+        <form id="policy">
+          <label class="check"><input type="checkbox" name="writes"><span data-i="allowPolicyWrites">Allow script writes when separately authorized for a run.</span></label>
+          <label><span data-i="prefixPolicy">Selected-room prefixes, one per line (leave blank to keep current settings)</span><textarea name="prefixes" rows="3"></textarea></label>
+          <button class="primary" type="submit" data-i="savePolicy">Save runtime policy</button>
+        </form>
+      </div>
+    </section>
+    <section id="diagnostics" class="view" hidden>
+      <h1 data-i="diagnostics">Diagnostics</h1>
+      <div class="surface">
+        <div class="actions"><label><span data-i="protocolCommand">Protocol command</span><input id="diagnostic-filter" maxlength="12" autocomplete="off"></label><button id="load-diagnostics" data-i="refresh">Refresh</button><button id="export-diagnostics" data-i="export">Export sanitized JSON</button></div>
+        <div class="table-wrap"><table><thead><tr><th data-i="time">Time</th><th>TX/RX</th><th data-i="protocolCommand">Protocol command</th><th data-i="result">Result</th><th>Bytes</th><th>ms</th><th data-i="generation">Generation</th></tr></thead><tbody id="trace"></tbody></table></div>
+      </div>
+    </section>
+  </main>
+</div>
+</body>
+</html>

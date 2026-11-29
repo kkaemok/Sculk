@@ -35,6 +35,32 @@ enum Items {
     Map(Arc<BTreeMap<Arc<str>, Value>>),
 }
 impl Collection {
+    pub(crate) fn list(&self) -> Option<&[Value]> {
+        match &self.items {
+            Items::List(values) => Some(values),
+            Items::Map(_) => None,
+        }
+    }
+
+    pub(crate) fn elements(&self) -> Vec<(Option<Arc<str>>, Value)> {
+        match &self.items {
+            Items::List(values) => values.iter().cloned().map(|value| (None, value)).collect(),
+            Items::Map(values) => values
+                .iter()
+                .map(|(key, value)| (Some(key.clone()), value.clone()))
+                .collect(),
+        }
+    }
+
+    pub(crate) fn text_list(values: Vec<Value>) -> Result<Value, RuntimeError> {
+        if values.len() > CAPACITY {
+            return Err(RuntimeError::CollectionLimit);
+        }
+        Ok(Value::Collection(Self {
+            scalar: Scalar::Text,
+            items: Items::List(values.into()),
+        }))
+    }
     pub(crate) fn storage_size(&self) -> Option<usize> {
         if self.len() > CAPACITY {
             return None;

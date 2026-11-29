@@ -36,6 +36,29 @@ synthetic score example:
 cargo run -p sculk-addon-bot --locked
 ```
 
+## Optional web management
+
+Build with `cargo build -p sculk --release --locked --features web` to use
+the embedded administration console. The browser and CLI use the same account
+approval, device lock, LOCO session and durable script runtime. A dedicated
+HTTPS reverse proxy is required for remote use.
+[Web deployment](docs/web.md) · [Hydrodactyl and Korean setup](deploy/hydrodactyl/README.md) ·
+[Importable Egg](deploy/hydrodactyl/egg-sculk.json).
+
+## Find script syntax
+
+```sh
+cargo run -p sculk --locked -- syntax list --category members
+cargo run -p sculk --locked -- syntax info quoted-reply
+cargo run -p sculk --locked -- syntax export --format json
+```
+
+The CLI and compiler share the standard-library metadata. The language guide
+covers typed room, member and message values, Korean event aliases, quoted
+replies and structured mentions, file options, collection loops and optional
+room-scoped activity totals. [Language guide](docs/scripting.md) ·
+[Runnable Korean example](examples/openchat-bot/advanced.sculk).
+
 ## Run the offline example
 
 Install stable Rust with rustfmt and clippy, then from this checkout:

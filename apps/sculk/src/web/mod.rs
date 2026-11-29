@@ -1,0 +1,1192 @@
+//! Same-origin, optional native administration. No bot work is driven by HTTP polling.
+mod files;
+pub(crate) use files::Folder;
+mod security;
+mod session;
+#[cfg(test)]
+mod tests;
+
+use self::{
+    files::{script_name, Files},
+    security::{Admin, Denial, Origin},
+    session::{Coordinator, Request as Operation, PROFILE},
+};
+use crate::{config::Configuration, Host, Result};
+use axum::{
+    body::to_bytes,
+    extract::{Request, State as AxumState},
+    http::{header, HeaderMap, HeaderValue, Method, StatusCode},
+    response::{IntoResponse, Response},
+    Extension, Json, Router,
+};
+use base64::{engine::general_purpose::STANDARD, Engine};
+use hyper_util::{
+    rt::{TokioIo, TokioTimer},
+    service::TowerToHyperService,
+};
+use sculk_auth_client::{Prepared, Progress};
+use sculk_bot::RoomId;
+use serde::{de::DeserializeOwned, Deserialize};
+use serde_json::{json, Value};
+use std::{
+    net::{IpAddr, SocketAddr},
+    path::{Path, PathBuf},
+    process::ExitCode,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+use tokio::{
+    net::TcpListener,
+    sync::{watch, Semaphore},
+    task::JoinSet,
+};
+use zeroize::{Zeroize, Zeroizing};
+
+const INDEX: &str = include_str!("assets/index.html");
+const STYLES: &str = include_str!("assets/style.css");
+const SCRIPT: &str = include_str!("assets/app.js");
+const BODY_LIMIT: usize = 96 * 1024;
+const RAW_SCRIPT_LIMIT: usize = 65_536;
+
+struct State {
+    root: PathBuf,
+    config: Configuration,
+    config_name: String,
+    files: Files,
+    origin: Origin,
+    admin: Admin,
+    coordinator: Coordinator,
+    changes: tokio::sync::Mutex<()>,
+    preflight: Mutex<Preflight>,
+    started: Instant,
+    shutdown: watch::Receiver<bool>,
+}
+
+impl State {
+    fn runtime_config(&self) -> Result<Configuration> {
+        let config = Configuration::read(&self.root.join(&self.config_name))?;
+        if config.bot.scripts != self.config.bot.scripts {
+            return Err("restart web management after changing scripts directory".into());
+        }
+        Ok(config)
+    }
+}
+
+#[derive(Default)]
+struct Preflight {
+    running: bool,
+    last: Option<Instant>,
+    result: Option<&'static str>,
+}
+
+#[derive(Debug)]
+struct ApiError(StatusCode, &'static str);
+type Api<T = Value> = std::result::Result<T, ApiError>;
+
+impl ApiError {
+    fn bad(label: &'static str) -> Self {
+        Self(StatusCode::BAD_REQUEST, label)
+    }
+    fn conflict(label: &'static str) -> Self {
+        Self(StatusCode::CONFLICT, label)
+    }
+    fn unavailable(label: &'static str) -> Self {
+        Self(StatusCode::UNPROCESSABLE_ENTITY, label)
+    }
+    fn denied() -> Self {
+        Self(StatusCode::FORBIDDEN, "request-not-authorized")
+    }
+    fn limited() -> Self {
+        Self(StatusCode::TOO_MANY_REQUESTS, "retry-after-cooldown")
+    }
+    fn internal() -> Self {
+        Self(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "private-operation-failed",
+        )
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (self.0, Json(json!({"error":self.1}))).into_response()
+    }
+}
+
+pub(super) fn launch(path: &Path) -> Result<ExitCode> {
+    let host = Host::load(path)?;
+    if !host.config.web.enabled {
+        return Err("explicitly enable [web] in sculk.toml before starting the listener".into());
+    }
+    let bind = SocketAddr::new(host.config.web.bind, host.config.web.port);
+    let origin = Origin::load(&host.config.web)?;
+    let root = std::path::absolute(host.directory)?;
+    let config_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or("web requires a UTF-8 config filename")?
+        .to_owned();
+    let files = Files::open(&root, &host.config.bot.scripts)?;
+    let (admin, setup_token) =
+        Admin::open(&files.private, host.config.web.session_timeout_minutes)?;
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async move {
+            let (_signal, cancel) = sculk_auth_client::signal_channel()?;
+            let listener = TcpListener::bind(bind).await?;
+            let state = Arc::new(State {
+                root,
+                config: host.config,
+                config_name,
+                files,
+                origin,
+                admin,
+                coordinator: Coordinator::default(),
+                changes: tokio::sync::Mutex::new(()),
+                preflight: Mutex::new(Preflight::default()),
+                started: Instant::now(),
+                shutdown: cancel.clone(),
+            });
+            println!("Sculk Web listening on {bind}.");
+            if let Some(setup) = setup_token {
+                println!(
+                    "Private console only. Administrator setup token (10 minutes, one use): {}",
+                    *setup
+                );
+            }
+            serve(listener, state, cancel).await?;
+            Ok(ExitCode::SUCCESS)
+        })
+}
+
+async fn serve(
+    listener: TcpListener,
+    state: Arc<State>,
+    mut cancel: watch::Receiver<bool>,
+) -> Result<()> {
+    let router = Router::new().fallback(dispatch).with_state(state.clone());
+    let limit = Arc::new(Semaphore::new(24));
+    let mut workers = JoinSet::new();
+    let outcome = loop {
+        tokio::select! { biased;
+            _ = crate::live::wait_cancel(&mut cancel) => break Ok(()),
+            _ = workers.join_next(), if !workers.is_empty() => {},
+            connection = listener.accept() => {
+                let (socket, address) = match connection { Ok(conn)=>conn, Err(error)=>break Err(error.into()) };
+                let Ok(slot) = limit.clone().try_acquire_owned() else { continue; };
+                let svc = TowerToHyperService::new(router.clone().layer(Extension(address.ip())));
+                workers.spawn(async move {
+                    let _slot = slot;
+                    let connection = hyper::server::conn::http1::Builder::new()
+                        .keep_alive(false)
+                        .timer(TokioTimer::new())
+                        .header_read_timeout(Duration::from_secs(5))
+                        .max_headers(32)
+                        .max_buf_size(32 * 1024)
+                        .serve_connection(TokioIo::new(socket), svc);
+                    let _ = tokio::time::timeout(Duration::from_secs(20),connection).await;
+                });
+            }
+        }
+    };
+    drop(listener);
+    state.coordinator.cancel();
+    workers.shutdown().await;
+    let drained = tokio::time::timeout(Duration::from_secs(8), async {
+        while state.coordinator.pending() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    if drained.is_err() {
+        return Err("web was stopped before live shutdown could be confirmed".into());
+    }
+    println!("Sculk Web stopped.");
+    outcome
+}
+
+async fn dispatch(
+    AxumState(state): AxumState<Arc<State>>,
+    Extension(peer): Extension<IpAddr>,
+    request: Request,
+) -> Response {
+    let is_get = request.method() == Method::GET;
+    let is_post = request.method() == Method::POST;
+    let mut response = if !is_get && !is_post {
+        ApiError(StatusCode::METHOD_NOT_ALLOWED, "method-not-allowed").into_response()
+    } else if !state.origin.accepts(peer, request.headers(), is_post) {
+        ApiError::denied().into_response()
+    } else {
+        match route(state, request).await {
+            Ok(response) => response,
+            Err(error) => error.into_response(),
+        }
+    };
+    for (name,value) in [
+        ("cache-control","no-store"),
+        ("content-security-policy","default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"),
+        ("referrer-policy","no-referrer"),
+        ("x-content-type-options","nosniff"),
+        ("x-frame-options","DENY"),
+        ("cross-origin-resource-policy","same-origin"),
+        ("permissions-policy","camera=(), microphone=(), geolocation=()"),
+    ] {
+        response.headers_mut().insert(header::HeaderName::from_static(name),HeaderValue::from_static(value));
+    }
+    response
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LoginBody {
+    password: Zeroizing<String>,
+    setup: Option<Zeroizing<String>>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StartBody {
+    email: String,
+    password: Zeroizing<String>,
+    room: String,
+    account_approved: bool,
+    room_approved: bool,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Confirm {
+    confirm: bool,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Activate {
+    writes: bool,
+    confirm: bool,
+    trigger: Option<Zeroizing<String>>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SendReview {
+    text: Zeroizing<String>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SendConfirm {
+    ticket: Zeroizing<String>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Edit {
+    name: String,
+    text: String,
+    version: Option<String>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Rename {
+    name: String,
+    to: String,
+    version: String,
+    confirm: bool,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Remove {
+    name: String,
+    version: String,
+    confirm: bool,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OpenScript {
+    name: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BotPolicy {
+    writes: bool,
+    prefixes: Option<Vec<String>>,
+    confirm: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Profile {
+    settings: Value,
+    key: Option<String>,
+    trust_approved: bool,
+}
+
+fn asset(kind: &'static str, text: &'static str) -> Response {
+    ([(header::CONTENT_TYPE, kind)], text).into_response()
+}
+
+async fn parse<T: DeserializeOwned>(request: Request) -> Api<T> {
+    if request
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        != Some("application/json")
+    {
+        return Err(ApiError(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "json-required",
+        ));
+    }
+    let bytes = tokio::time::timeout(
+        Duration::from_secs(5),
+        to_bytes(request.into_body(), BODY_LIMIT),
+    )
+    .await
+    .map_err(|_| ApiError(StatusCode::REQUEST_TIMEOUT, "body-timeout"))?
+    .map_err(|_| {
+        ApiError(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "body-too-large-or-incomplete",
+        )
+    })?;
+    let result = serde_json::from_slice(&bytes).map_err(|_| ApiError::bad("invalid-json-fields"));
+    if let Ok(mut bytes) = bytes.try_into_mut() {
+        bytes.as_mut().zeroize();
+    }
+    result
+}
+
+fn mutation_csrf(headers: &HeaderMap) -> Option<&str> {
+    let mut entries = headers.get_all("x-sculk-csrf").iter();
+    let csrf = entries.next()?.to_str().ok()?;
+    (entries.next().is_none() && csrf.len() == 64).then_some(csrf)
+}
+
+async fn route(state: Arc<State>, request: Request) -> Api<Response> {
+    let path = request.uri().path().to_owned();
+    let is_get = request.method() == Method::GET;
+    if is_get {
+        match path.as_str() {
+            "/" => return Ok(asset("text/html; charset=utf-8", INDEX)),
+            "/style.css" => return Ok(asset("text/css; charset=utf-8", STYLES)),
+            "/app.js" => return Ok(asset("text/javascript; charset=utf-8", SCRIPT)),
+            "/api/bootstrap" => {
+                return Ok(
+                    Json(json!({"setup_required":state.admin.bootstrap_required()}))
+                        .into_response(),
+                )
+            }
+            _ => {}
+        }
+    } else if path == "/api/login" {
+        let input: LoginBody = parse(request).await?;
+        let _change = state
+            .changes
+            .try_lock()
+            .map_err(|_| ApiError::conflict("another-management-change-is-in-progress"))?;
+        let worker = state.clone();
+        let login = tokio::task::spawn_blocking(move || {
+            let setup = input.setup.as_deref().map(String::as_str);
+            worker
+                .admin
+                .authenticate(&worker.files.private, &input.password, setup)
+        })
+        .await
+        .map_err(|_| ApiError::internal())?
+        .map_err(|error| match error {
+            Denial::Invalid => ApiError::denied(),
+            Denial::Busy | Denial::Limited => ApiError::limited(),
+            Denial::Storage => ApiError::internal(),
+        })?;
+        let cookie = state.origin.cookie(&login.token, login.seconds);
+        return Ok(([(header::SET_COOKIE, cookie)], Json(json!({"ok":true}))).into_response());
+    }
+    let csrf = if is_get {
+        None
+    } else {
+        Some(mutation_csrf(request.headers()).ok_or_else(ApiError::denied)?)
+    };
+    let user = state
+        .origin
+        .session_cookie(request.headers())
+        .and_then(|cookie| state.admin.check(cookie, csrf))
+        .ok_or(ApiError(
+            StatusCode::UNAUTHORIZED,
+            "administrator-session-required",
+        ))?;
+    if is_get {
+        let value = match path.as_str() {
+            "/api/session" => json!({"csrf":&*user.csrf}),
+            "/api/status" => status(&state, user.epoch),
+            "/api/private" => job(&state)?.private_status(user.epoch)?,
+            "/api/profile" => profile_view(&state)?,
+            "/api/scripts" => {
+                let names = state
+                    .files
+                    .scripts
+                    .scripts()
+                    .map_err(|_| ApiError::unavailable("unsafe-script-directory"))?;
+                json!({"scripts":names})
+            }
+            "/api/diagnostics" => {
+                let filter = request
+                    .uri()
+                    .query()
+                    .and_then(|value| value.strip_prefix("command="))
+                    .filter(|command| {
+                        command.len() <= 12 && command.bytes().all(|b| b.is_ascii_uppercase())
+                    });
+                state.coordinator.get().map_or_else(
+                    || json!({"stage":"not-started","entries":[]}),
+                    |job| job.diagnostics(filter),
+                )
+            }
+            _ => return Err(ApiError(StatusCode::NOT_FOUND, "not-found")),
+        };
+        return Ok(Json(value).into_response());
+    }
+    let _changes = state
+        .changes
+        .try_lock()
+        .map_err(|_| ApiError::conflict("another-management-change-is-in-progress"))?;
+    let result = match path.as_str() {
+        "/api/logout" => {
+            let _: Confirm = parse(request).await?;
+            state.admin.revoke(user.epoch);
+            if let Some(job) = state.coordinator.get() {
+                job.cancel_untransferred(user.epoch);
+            }
+            return Ok((
+                [(header::SET_COOKIE, state.origin.cookie("", 0))],
+                Json(json!({"ok":true})),
+            )
+                .into_response());
+        }
+        "/api/profile/validate" => {
+            let _: Confirm = parse(request).await?;
+            let state = state.clone();
+            tokio::task::spawn_blocking(move || validate_profile(&state))
+                .await
+                .map_err(|_| ApiError::internal())?
+        }
+        "/api/profile/save" => {
+            let input: Profile = parse(request).await?;
+            let state = state.clone();
+            tokio::task::spawn_blocking(move || save_profile(&state, input))
+                .await
+                .map_err(|_| ApiError::internal())??
+        }
+        "/api/preflight" => {
+            confirm(parse(request).await?)?;
+            preflight(state.clone())?;
+            json!({"started":true})
+        }
+        "/api/account/start" => {
+            let input: StartBody = parse(request).await?;
+            if !input.account_approved || !input.room_approved {
+                return Err(ApiError::bad("account-and-room-consent-required"));
+            }
+            if state
+                .preflight
+                .lock()
+                .map_err(|_| ApiError::internal())?
+                .running
+            {
+                return Err(ApiError::conflict("preflight-in-progress"));
+            }
+            let room = RoomId::new(
+                input
+                    .room
+                    .parse()
+                    .map_err(|_| ApiError::bad("invalid-room-id"))?,
+            )
+            .map_err(|_| ApiError::bad("invalid-room-id"))?;
+            let bytes = state
+                .files
+                .private
+                .read(PROFILE, 16_384)
+                .map_err(|_| ApiError::unavailable("profile-not-configured"))?;
+            let progress = Progress::default();
+            let prepared = Prepared::load(&state.files.private_path.join(PROFILE), &progress, true)
+                .map_err(|_| ApiError::unavailable("profile-validation-required"))?;
+            let approved = prepared
+                .permit_confirmed_browser(&input.email, input.password, room)
+                .map_err(|_| ApiError::denied())?;
+            if !state.admin.active(user.epoch) {
+                return Err(ApiError::denied());
+            }
+            state.coordinator.start(
+                state.clone(),
+                session::Start {
+                    owner: user.epoch,
+                    room,
+                    prepared,
+                    approval: approved,
+                    profile_stamp: session::stamp(&bytes),
+                    progress,
+                },
+            )?;
+            json!({"started":true})
+        }
+        "/api/account/cancel" => {
+            confirm(parse(request).await?)?;
+            job(&state)?.cancel();
+            json!({"stopping":true})
+        }
+        "/api/account/register" => {
+            let input: Confirm = parse(request).await?;
+            job(&state)?.registration(user.epoch, input.confirm)?;
+            json!({"ok":true})
+        }
+        "/api/rooms/list" | "/api/rooms/members" | "/api/test/receive" => {
+            confirm(parse(request).await?)?;
+            let operation = match path.as_str() {
+                "/api/rooms/list" => Operation::Rooms,
+                "/api/rooms/members" => Operation::Members,
+                _ => Operation::Receive,
+            };
+            job(&state)?.enqueue(user.epoch, operation)?;
+            json!({"started":true})
+        }
+        "/api/test/review" => {
+            let input: SendReview = parse(request).await?;
+            job(&state)?.review(user.epoch, input.text)?
+        }
+        "/api/test/send" => {
+            let input: SendConfirm = parse(request).await?;
+            job(&state)?.submit(user.epoch, &input.ticket)?;
+            json!({"started":true})
+        }
+        "/api/test/resolve" => {
+            confirm(parse(request).await?)?;
+            if state.coordinator.pending() {
+                return Err(ApiError::conflict(
+                    "stop-account-operation-before-ledger-review",
+                ));
+            }
+            session::review_unknown(&state.files)
+                .map_err(|_| ApiError::conflict("no-unresolved-test-write"))?;
+            json!({"ok":true})
+        }
+        "/api/profile/attest" => {
+            confirm(parse(request).await?)?;
+            attest(&state, user.epoch)?;
+            json!({"ok":true})
+        }
+        "/api/runtime/policy" => {
+            let policy: BotPolicy = parse(request).await?;
+            let state = state.clone();
+            tokio::task::spawn_blocking(move || save_bot_policy(&state, policy))
+                .await
+                .map_err(|_| ApiError::internal())??
+        }
+        "/api/runtime/start" => {
+            let input: Activate = parse(request).await?;
+            if !input.confirm || (input.trigger.is_some() && !input.writes) {
+                return Err(ApiError::bad("explicit-runtime-consent-required"));
+            }
+            if input.trigger.as_ref().is_some_and(|text| {
+                text.trim().is_empty() || text.len() > 4096 || text.contains(['\n', '\r', '\0'])
+            }) {
+                return Err(ApiError::bad("invalid-controlled-command"));
+            }
+            let job = job(&state)?;
+            if !job.attested.load(std::sync::atomic::Ordering::Acquire) && input.trigger.is_none() {
+                return Err(ApiError::conflict("profile-attestation-required"));
+            }
+            if input.writes
+                && (!state.config.live.enable_write
+                    || session::pending_test(&state.files).unwrap_or(true))
+            {
+                return Err(ApiError::conflict("operator-write-policy-denied"));
+            }
+            job.enqueue(
+                user.epoch,
+                Operation::Activate {
+                    writes: input.writes,
+                    trigger: input.trigger,
+                },
+            )?;
+            json!({"started":true})
+        }
+        "/api/scripts/open" => {
+            let input: OpenScript = parse(request).await?;
+            let bytes = read_script(&state, &input.name)?;
+            let version = version(&bytes);
+            let text = String::from_utf8(bytes)
+                .map_err(|_| ApiError::unavailable("script-is-not-utf8"))?;
+            json!({"name":input.name,"version":version,"text":text})
+        }
+        "/api/scripts/save" => {
+            let input: Edit = parse(request).await?;
+            check_name(&input.name)?;
+            if input.text.len() > RAW_SCRIPT_LIMIT || input.text.contains('\0') {
+                return Err(ApiError::bad("script-too-large-or-invalid"));
+            }
+            if let Some(expected) = &input.version {
+                check_version(&state, &input.name, expected)?;
+            } else if state
+                .files
+                .scripts
+                .scripts()
+                .map_err(|_| ApiError::unavailable("unsafe-script-directory"))?
+                .len()
+                >= 16
+            {
+                return Err(ApiError::bad("script-count-limit"));
+            }
+            state
+                .files
+                .scripts
+                .atomic(&input.name, input.text.as_bytes(), input.version.is_some())
+                .map_err(|_| ApiError::conflict("script-already-exists-or-save-failed"))?;
+            json!({"version":version(input.text.as_bytes())})
+        }
+        "/api/scripts/rename" => {
+            let input: Rename = parse(request).await?;
+            confirm(Confirm {
+                confirm: input.confirm,
+            })?;
+            check_name(&input.to)?;
+            check_version(&state, &input.name, &input.version)?;
+            state
+                .files
+                .scripts
+                .rename(&input.name, &input.to)
+                .map_err(|_| ApiError::conflict("rename-failed"))?;
+            json!({"ok":true})
+        }
+        "/api/scripts/delete" => {
+            let input: Remove = parse(request).await?;
+            confirm(Confirm {
+                confirm: input.confirm,
+            })?;
+            check_version(&state, &input.name, &input.version)?;
+            state
+                .files
+                .scripts
+                .remove(&input.name)
+                .map_err(|_| ApiError::conflict("delete-failed"))?;
+            json!({"ok":true})
+        }
+        "/api/scripts/validate" => {
+            let _: Confirm = parse(request).await?;
+            let state = state.clone();
+            tokio::task::spawn_blocking(move || script_diagnostics(&state))
+                .await
+                .map_err(|_| ApiError::internal())?
+        }
+        "/api/scripts/reload" => {
+            confirm(parse(request).await?)?;
+            job(&state)?.reload()?;
+            json!({"started":true})
+        }
+        _ => return Err(ApiError(StatusCode::NOT_FOUND, "not-found")),
+    };
+    Ok(Json(result).into_response())
+}
+
+fn job(state: &State) -> Api<Arc<session::Job>> {
+    state
+        .coordinator
+        .get()
+        .ok_or_else(|| ApiError::conflict("no-account-operation"))
+}
+
+fn confirm(value: Confirm) -> Api<()> {
+    if !value.confirm {
+        return Err(ApiError::bad("confirmation-required"));
+    }
+    Ok(())
+}
+
+fn status(state: &State, epoch: u64) -> Value {
+    let preflight = state
+        .preflight
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let rss = std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|text| {
+            text.lines().find_map(|line| {
+                line.strip_prefix("VmRSS:")
+                    .and_then(|s| s.split_whitespace().next()?.parse::<u64>().ok())
+            })
+        });
+    json!({
+        "uptime_seconds":state.started.elapsed().as_secs(),"rss_kib":rss,
+        "profile_configured":state.files.private.exists(PROFILE).unwrap_or(false),
+        "write_policy":state.runtime_config().is_ok_and(|config|config.live.enable_write),
+        "unresolved_test_write":session::pending_test(&state.files).unwrap_or(true),
+        "preflight":if preflight.running {Some("in-progress")} else {preflight.result},
+        "operation":state.coordinator.get().map(|job|job.status(epoch)),
+    })
+}
+fn save_bot_policy(state: &State, policy: BotPolicy) -> Api {
+    if !policy.confirm {
+        return Err(ApiError::bad("confirmation-required"));
+    }
+    if state.coordinator.get().is_some_and(|job| job.running()) {
+        return Err(ApiError::conflict("stop-runtime-before-editing-policy"));
+    }
+    let old = state
+        .files
+        .config
+        .read(&state.config_name, 65_536)
+        .map_err(|_| ApiError::unavailable("host-configuration-unavailable"))?;
+    let mut document = std::str::from_utf8(&old)
+        .map_err(|_| ApiError::unavailable("invalid-host-configuration"))?
+        .parse::<toml_edit::DocumentMut>()
+        .map_err(|_| ApiError::unavailable("invalid-host-configuration"))?;
+    document["live"]["enable_write"] = toml_edit::value(policy.writes);
+    if let Some(prefixes) = policy.prefixes {
+        if prefixes.len() > 16
+            || prefixes.iter().any(|prefix| {
+                prefix.is_empty() || prefix.len() > 64 || prefix.chars().any(char::is_control)
+            })
+        {
+            return Err(ApiError::bad("invalid-room-prefixes"));
+        }
+        let profile = sculk_auth_client::browser_profile(&state.files.private_path.join(PROFILE))
+            .map_err(|_| ApiError::conflict("configure-a-selected-room-first"))?;
+        let room = profile["test_room_id"]
+            .as_str()
+            .and_then(|value| value.parse::<i64>().ok())
+            .ok_or_else(|| ApiError::conflict("configure-a-selected-room-first"))?;
+        if document.get("rooms").is_none() {
+            let mut rooms = toml_edit::ArrayOfTables::new();
+            let offline_room = state
+                .runtime_config()
+                .map_err(|_| ApiError::unavailable("invalid-host-configuration"))?
+                .bot
+                .offline_room;
+            if offline_room != room {
+                let mut offline = toml_edit::Table::new();
+                offline["id"] = toml_edit::value(offline_room);
+                rooms.push(offline);
+            }
+            document["rooms"] = toml_edit::Item::ArrayOfTables(rooms);
+        }
+        let rooms = document["rooms"]
+            .as_array_of_tables_mut()
+            .ok_or_else(|| ApiError::unavailable("invalid-host-room-configuration"))?;
+        let existing = rooms
+            .iter()
+            .position(|existing| existing["id"].as_integer() == Some(room));
+        let item = if let Some(index) = existing {
+            rooms.get_mut(index).ok_or_else(ApiError::internal)?
+        } else {
+            let mut entry = toml_edit::Table::new();
+            entry["id"] = toml_edit::value(room);
+            let index = rooms.len();
+            rooms.push(entry);
+            rooms.get_mut(index).ok_or_else(ApiError::internal)?
+        };
+        let values: toml_edit::Array = prefixes.into_iter().collect();
+        item["prefixes"] = toml_edit::value(values);
+    }
+    let candidate = format!(
+        ".web-config-{}.toml",
+        security::token().map_err(|_| ApiError::internal())?
+    );
+    let replacement = document.to_string();
+    state
+        .files
+        .config
+        .atomic(&candidate, replacement.as_bytes(), false)
+        .map_err(|_| ApiError::internal())?;
+    let check = Configuration::read(&state.root.join(&candidate));
+    state
+        .files
+        .config
+        .remove(&candidate)
+        .map_err(|_| ApiError::internal())?;
+    if check.is_err() {
+        return Err(ApiError::bad("host-policy-validation-failed"));
+    }
+    if state
+        .files
+        .config
+        .read(&state.config_name, 65_536)
+        .map_err(|_| ApiError::internal())?
+        != old
+    {
+        return Err(ApiError::conflict("host-configuration-changed-externally"));
+    }
+    state
+        .files
+        .config
+        .atomic(&state.config_name, replacement.as_bytes(), true)
+        .map_err(|_| ApiError::internal())?;
+    Ok(json!({"ok":true}))
+}
+
+fn profile_view(state: &State) -> Api {
+    if !state
+        .files
+        .private
+        .exists(PROFILE)
+        .map_err(|_| ApiError::internal())?
+    {
+        return Ok(json!({"profile":null,"device_identity_present":false}));
+    }
+    let path = state.files.private_path.join(PROFILE);
+    let profile = sculk_auth_client::browser_profile(&path)
+        .map_err(|_| ApiError::unavailable("private-profile-unavailable"))?;
+    let identity = Prepared::load(&path, &Progress::default(), true)
+        .is_ok_and(|prepared| prepared.has_device_identity());
+    Ok(json!({"profile":profile,"device_identity_present":identity}))
+}
+fn validate_profile(state: &State) -> Value {
+    let progress = Progress::default();
+    let configured = Prepared::load(&state.files.private_path.join(PROFILE), &progress, true);
+    match configured {
+        Ok(_) => json!({"ok":true,"milestones":progress.milestones()}),
+        Err(error) => json!({
+            "ok":false,"stage":progress.stage.get(),"issues":error.downcast_ref::<sculk_auth_client::ConfigurationIssues>().map(|e|&e.0),
+            "reason":sculk_auth_client::failure_category(&error),"milestones":progress.milestones()
+        }),
+    }
+}
+
+fn save_profile(state: &State, input: Profile) -> Api {
+    if state.coordinator.pending()
+        || state
+            .preflight
+            .lock()
+            .map_err(|_| ApiError::internal())?
+            .running
+    {
+        return Err(ApiError::conflict(
+            "stop-network-operation-before-editing-profile",
+        ));
+    }
+    if !input.trust_approved {
+        return Err(ApiError::bad(
+            "independent-key-and-endpoint-approval-required",
+        ));
+    }
+    let mut data = input.settings;
+    let fields = data
+        .as_object_mut()
+        .ok_or_else(|| ApiError::bad("invalid-profile-fields"))?;
+    for key in ["expected_user_id", "test_room_id"] {
+        let number = fields
+            .get(key)
+            .and_then(Value::as_str)
+            .and_then(|value| value.parse::<i64>().ok())
+            .filter(|number| *number > 0)
+            .ok_or_else(|| ApiError::bad("profile-ids-must-be-positive-decimal-strings"))?;
+        fields.insert(key.to_owned(), Value::from(number));
+    }
+    let prior: Option<Value> = if state
+        .files
+        .private
+        .exists(PROFILE)
+        .map_err(|_| ApiError::internal())?
+    {
+        let current =
+            sculk_client::auth::read_private_file(&state.files.private_path.join(PROFILE), 16_384)
+                .map_err(|_| ApiError::conflict("private-profile-unavailable"))?;
+        Some(
+            serde_json::from_slice(&current)
+                .map_err(|_| ApiError::conflict("private-profile-unavailable"))?,
+        )
+    } else {
+        None
+    };
+    // Paths are inherited only from an operator-owned file already on disk.
+    // The request schema never accepts a device or key file path.
+    let device = prior
+        .as_ref()
+        .and_then(|current| current["device_file"].as_str())
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .unwrap_or_else(|| state.files.private_path.join("device"));
+    let registered = match device.symlink_metadata() {
+        Ok(_) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(_) => return Err(ApiError::conflict("registered-device-profile-unavailable")),
+    };
+    if registered {
+        let old = prior
+            .as_ref()
+            .ok_or_else(|| ApiError::conflict("registered-device-profile-unavailable"))?;
+        for name in [
+            "expected_user_id",
+            "email",
+            "protocol_profile",
+            "app_version",
+            "os_version",
+            "api_level",
+            "device_name",
+        ] {
+            let matches = match name {
+                "protocol_profile" => {
+                    old[name].as_str().unwrap_or("android-legacy")
+                        == data[name].as_str().unwrap_or("android-legacy")
+                }
+                _ => old[name] == data[name],
+            };
+            if !matches {
+                return Err(ApiError::conflict(
+                    "registered-device-profile-cannot-be-replaced",
+                ));
+            }
+        }
+    }
+    let pin = data["server_key_sha256"]
+        .as_str()
+        .filter(|pin| pin.len() == 64 && pin.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or_else(|| ApiError::bad("independent-key-fingerprint-required"))?;
+    let key_name = format!("loco-{}.der", pin.to_ascii_lowercase());
+    let inherited_key = prior
+        .as_ref()
+        .filter(|current| {
+            current["server_key_sha256"]
+                .as_str()
+                .is_some_and(|existing| existing.eq_ignore_ascii_case(pin))
+        })
+        .and_then(|current| current["server_key_file"].as_str())
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute());
+    let mut key_created = false;
+    if let Some(encoded) = input.key {
+        let data = STANDARD
+            .decode(encoded)
+            .map_err(|_| ApiError::bad("invalid-public-key-encoding"))?;
+        if !(1..=4096).contains(&data.len()) || !version(&data).eq_ignore_ascii_case(pin) {
+            return Err(ApiError::bad("public-key-fingerprint-mismatch"));
+        }
+        if inherited_key.is_none()
+            && !state
+                .files
+                .private
+                .exists(&key_name)
+                .map_err(|_| ApiError::internal())?
+        {
+            if state
+                .files
+                .private
+                .entries("loco-", ".der")
+                .map_err(|_| ApiError::internal())?
+                .len()
+                >= 2
+            {
+                return Err(ApiError::conflict(
+                    "review-orphaned-private-key-files-before-replacing",
+                ));
+            }
+            state
+                .files
+                .private
+                .atomic(&key_name, &data, false)
+                .map_err(|_| ApiError::internal())?;
+            key_created = true;
+        }
+    }
+    let key_path = inherited_key.unwrap_or_else(|| state.files.private_path.join(&key_name));
+    let result = (|| -> Api {
+        let config = sculk_auth_client::browser_configuration(data, &device, &key_path)
+            .map_err(|_| ApiError::bad("invalid-profile-fields"))?;
+        let candidate = format!(
+            "profile-{}.staged",
+            security::token().map_err(|_| ApiError::internal())?
+        );
+        state
+            .files
+            .private
+            .atomic(&candidate, &config, false)
+            .map_err(|_| ApiError::internal())?;
+        let progress = Progress::default();
+        let validated = Prepared::load(&state.files.private_path.join(&candidate), &progress, true);
+        state
+            .files
+            .private
+            .remove(&candidate)
+            .map_err(|_| ApiError::internal())?;
+        if let Err(error) = validated {
+            return Ok(
+                json!({"ok":false,"stage":progress.stage.get(),"issues":error.downcast_ref::<sculk_auth_client::ConfigurationIssues>().map(|e|&e.0),
+            "reason":sculk_auth_client::failure_category(&error)}),
+            );
+        }
+        state
+            .files
+            .private
+            .atomic(PROFILE, &config, true)
+            .map_err(|_| ApiError::internal())?;
+        Ok(json!({"ok":true,"milestones":progress.milestones()}))
+    })();
+    if result.as_ref().is_ok_and(|result| result["ok"] == true) {
+        if let Ok(keys) = state.files.private.entries("loco-", ".der") {
+            for previous in keys {
+                if state.files.private_path.join(&previous) != key_path
+                    && previous.len() == 73
+                    && previous[5..69].bytes().all(|byte| byte.is_ascii_hexdigit())
+                {
+                    let _ = state.files.private.remove(&previous);
+                }
+            }
+        }
+    } else if key_created {
+        // Keep the key if an atomic replacement installed the profile but
+        // its final fsync could not be confirmed. Never leave a broken pair.
+        let consistently_referenced = state
+            .files
+            .private
+            .read(PROFILE, 16_384)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .is_some_and(|value| {
+                value["server_key_file"].as_str().is_some_and(|path| {
+                    Path::new(path)
+                        .file_name()
+                        .is_some_and(|name| name == key_name.as_str())
+                })
+            });
+        if !consistently_referenced {
+            let _ = state.files.private.remove(&key_name);
+        }
+    }
+    result
+}
+
+fn attest(state: &State, epoch: u64) -> Api<()> {
+    let job = job(state)?;
+    let bytes = state
+        .files
+        .private
+        .read(PROFILE, 16_384)
+        .map_err(|_| ApiError::internal())?;
+    if !job.can_attest(epoch, session::stamp(&bytes)) {
+        return Err(ApiError::conflict(
+            "complete-identity-room-receive-and-send-tests-first",
+        ));
+    }
+    let attested = sculk_auth_client::browser_attestation(&state.files.private_path.join(PROFILE))
+        .map_err(|_| ApiError::internal())?;
+    state
+        .files
+        .private
+        .atomic(PROFILE, &attested, true)
+        .map_err(|_| ApiError::internal())?;
+    job.attested
+        .store(true, std::sync::atomic::Ordering::Release);
+    Ok(())
+}
+
+fn preflight(state: Arc<State>) -> Api<()> {
+    let mut preflight = state.preflight.lock().map_err(|_| ApiError::internal())?;
+    if state.coordinator.pending() || preflight.running {
+        return Err(ApiError::conflict("another-network-operation-is-active"));
+    }
+    if preflight
+        .last
+        .is_some_and(|last| last.elapsed() < Duration::from_secs(5))
+    {
+        return Err(ApiError::limited());
+    }
+    let path = state.files.private_path.join(PROFILE);
+    let worker = state.clone();
+    preflight.running = true;
+    preflight.last = Some(Instant::now());
+    tokio::spawn(async move {
+        let outcome =
+            sculk_auth_client::preflight(&path, &Progress::default(), worker.shutdown.clone())
+                .await;
+        if let Ok(mut preflight) = worker.preflight.lock() {
+            preflight.running = false;
+            preflight.result = Some(if outcome.is_ok() {
+                "passed"
+            } else {
+                "route-unavailable"
+            });
+        }
+    });
+    Ok(())
+}
+
+fn check_name(name: &str) -> Api<()> {
+    if !script_name(name) {
+        return Err(ApiError::bad("invalid-script-name"));
+    }
+    Ok(())
+}
+fn read_script(state: &State, name: &str) -> Api<Vec<u8>> {
+    check_name(name)?;
+    state
+        .files
+        .scripts
+        .read(name, RAW_SCRIPT_LIMIT)
+        .map_err(|_| ApiError::unavailable("script-missing-or-unsafe"))
+}
+fn version(bytes: &[u8]) -> String {
+    session::stamp(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+fn check_version(state: &State, name: &str, expected: &str) -> Api<()> {
+    if version(&read_script(state, name)?) != expected {
+        return Err(ApiError::conflict(
+            "script-changed-externally-reopen-before-saving",
+        ));
+    }
+    Ok(())
+}
+fn script_diagnostics(state: &State) -> Value {
+    let Ok(config) = state.runtime_config() else {
+        return json!({"ok":false,"error":"invalid-host-configuration"});
+    };
+    let host = Host {
+        config,
+        directory: &state.root,
+    };
+    let program = compile_snapshot(&host, &state.files.scripts, Arc::default());
+    match program {
+        Ok(Ok(program)) if host.install(&program).is_ok() => json!({
+            "ok":true,"handlers":program.handlers().len(),"commands":program.commands().map(|c|c.name).collect::<Vec<_>>(),
+        }),
+        Ok(Err(errors)) => json!({"ok":false,"diagnostics":errors.iter().map(|error| json!({
+            "filename":error.filename,"line":error.span.line,"column":error.span.column,
+            "start":error.span.start,"end":error.span.end,"category":error.category.code(),"text":error.explanation,
+        })).collect::<Vec<_>>()}),
+        _ => json!({"ok":false,"error":"script-loading-or-registration-failed"}),
+    }
+}
+
+pub(crate) fn installed_snapshot(
+    host: &Host<'_>,
+    directory: &Folder,
+    globals: Arc<sculk_script::GlobalCounters>,
+) -> Result<(sculk_bot::Bot, sculk_script::CompiledScripts)> {
+    let program =
+        compile_snapshot(host, directory, globals)?.map_err(|_| "script compilation failed")?;
+    let bot = host.install(&program)?;
+    Ok((bot, program))
+}
+
+pub(super) fn compile_snapshot(
+    host: &Host<'_>,
+    directory: &files::Folder,
+    globals: Arc<sculk_script::GlobalCounters>,
+) -> Result<std::result::Result<sculk_script::CompiledScripts, Vec<sculk_script::Diagnostic>>> {
+    let names = directory.scripts()?;
+    let texts: Vec<_> = names
+        .iter()
+        .map(|name| {
+            directory
+                .read(name, RAW_SCRIPT_LIMIT)
+                .map_err(|_| "unsafe script file")
+                .and_then(|bytes| String::from_utf8(bytes).map_err(|_| "script must be UTF-8"))
+        })
+        .collect::<std::result::Result<_, _>>()?;
+    let sources: Vec<_> = names
+        .iter()
+        .zip(&texts)
+        .map(|(filename, text)| sculk_script::Source { filename, text })
+        .collect();
+    Ok(sculk_script::Compiler::new(host.config.script_limits())
+        .case_sensitive(host.config.bot.case_sensitive)
+        .default_prefixes(host.config.bot.default_prefixes.clone())
+        .with_globals(globals)
+        .compile(&sources))
+}
