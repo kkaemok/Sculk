@@ -1,5 +1,51 @@
 # Performance record
 
+## Compiled scripting standard library — 2026-11-29
+
+Comparison against `1aa9353ceb4bc72602dd14a80329f401b4c27306` on the same
+x86-64 GNU/Linux worker and Rust 1.100.0. Build each checkout with
+`cargo bench -p sculk-script --bench runtime --locked`. Run the printed
+benchmark executables alternately after one warm-up and take the median of
+three samples. Each dispatch case processes 30,000 synthetic events.
+
+| Equivalent workload | Baseline | Updated |
+| --- | ---: | ---: |
+| Compile the same 586-byte script | 4.12 μs | 8.17 μs |
+| Script message handler | 1.354 μs/event | 1.462 μs/event |
+| Script variable and condition | 1.938 μs/event | 1.913 μs/event |
+| Script command dispatch | 3.635 μs/event | 2.917 μs/event |
+| Function invocation | 4.391 μs/event | 4.476 μs/event |
+| Idle script benchmark RSS | 2,220 KiB | 3,064 KiB |
+
+Allocation counts were unchanged in these cases. The instrumented allocator
+recorded 232 additional bytes requested per scripted event in the shared
+message workload. New cases measured 3.301 μs/event and 17 allocations/event
+for typed message and member access plus Unicode substring and interpolation,
+and 6.191 μs/event and 41 allocations/event for tokenization and a collection
+loop. The cases use different scripts and should be compared only with their own
+equivalent future runs. These microbenchmarks do not measure deployed bots.
+
+The release console processed the same 10,000 `!ping` lines with SQLite disabled
+and output redirected to `/dev/null`. Median of five paired runs after warm-up
+was 76.7 ms baseline and 77.1 ms updated, with 76.5 and 77.0 ms process CPU.
+The launcher's `wait4` RSS high-water includes pre-exec memory, so only the
+benchmark's in-process idle measurement is used in the table.
+
+Run `scripts/benchmark-storage.sh target/release/sculk` for 2,000 changed
+counters. The baseline and update took 0.096 and 0.087 seconds with
+`commit_every = 1`. Both took 0.021 seconds with `commit_every = 32`. The
+updated `--trace` run recorded 8,004 versus 256 fsync calls. It illustrates
+transaction overhead and introduces tracing delay. Full SQLite synchronization
+remains enabled. A process or host crash can lose the current offline group
+when batching is explicitly enabled. It does not change the executable's durable
+live checkpoint policy.
+
+The all-feature workspace benchmarks also covered local framing, BSON,
+encryption, session correlation, room reads, caches and checkpoint commits.
+The updated local encrypted-peer idle sample read 3,884 KiB of RSS after five
+seconds at 0.15% of one CPU core. None of these runs contacted KakaoTalk or ran
+on Oracle Cloud. [Verification](verification.md).
+
 Measured 2026-10-24 on the managed x86-64 Linux development host with Rust 1.99.1,
 Tokio 1.54.1, default Cargo release settings. Host reported five logical CPUs
 and ~33 GiB host memory; it is **not** the Oracle E2.1.Micro target.
