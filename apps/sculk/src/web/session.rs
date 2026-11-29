@@ -1,7 +1,9 @@
 //! One owner job per process. The shared device lock also excludes the CLI.
 use super::{files::Files, security::Admin, ApiError, State};
 use crate::{
-    live::{multi, Reload, RunControl, RunPolicy, RunSetup, RuntimeError, RuntimeStatus, SetupError},
+    live::{
+        multi, Reload, RunControl, RunPolicy, RunSetup, RuntimeError, RuntimeStatus, SetupError,
+    },
     Host, Result,
 };
 use sculk_auth_client::{Approved, Prepared, Progress, RegistrationUi, Stage};
@@ -748,7 +750,11 @@ impl Job {
 
             let state_for_setup = state.clone();
             let single = trigger.is_some();
-            let control = if single { None } else { Some(multi::Rooms::new(rooms.clone())?) };
+            let control = if single {
+                None
+            } else {
+                Some(multi::Rooms::new(rooms.clone())?)
+            };
             let room = self.room().ok_or("selected room required")?;
             let setup = tokio::task::spawn_blocking(move || {
                 let config = state_for_setup.runtime_config()?;
@@ -760,19 +766,27 @@ impl Job {
                     directory: &state_for_setup.root,
                 };
                 let progress = Progress::default();
-                let setups = if single { vec![RunSetup::prepare(
-                    &host,
-                    room,
-                    RunPolicy {
-                        writes,
-                        durable: true,
-                        allow_multiple: !single,
-                    },
-                    &progress,
-                    |counters| {
-                        super::installed_snapshot(&host, &state_for_setup.files.scripts, counters)
-                    },
-                )?] } else { multi::prepare(&host, &rooms, writes, &state_for_setup.files.scripts)? };
+                let setups = if single {
+                    vec![RunSetup::prepare(
+                        &host,
+                        room,
+                        RunPolicy {
+                            writes,
+                            durable: true,
+                            allow_multiple: !single,
+                        },
+                        &progress,
+                        |counters| {
+                            super::installed_snapshot(
+                                &host,
+                                &state_for_setup.files.scripts,
+                                counters,
+                            )
+                        },
+                    )?]
+                } else {
+                    multi::prepare(&host, &rooms, writes, &state_for_setup.files.scripts)?
+                };
                 Ok((setups, config))
             })
             .await;
@@ -796,7 +810,10 @@ impl Job {
             }
             self.runtime_stop.send_replace(false);
             let run_cancel = self.runtime_stop.subscribe();
-            *self.room_control.lock().map_err(|_| "room control unavailable")? = control.clone();
+            *self
+                .room_control
+                .lock()
+                .map_err(|_| "room control unavailable")? = control.clone();
             self.active.store(true, Ordering::Release);
             self.phase(if trigger.is_some() {
                 "controlled-command"
@@ -827,7 +844,11 @@ impl Job {
                     if let Some(control) = control {
                         multi::run(setups, &authorized, session, run_control, control).await
                     } else {
-                        setups.pop().ok_or("missing room setup")?.run(&authorized, Some(session), run_control).await
+                        setups
+                            .pop()
+                            .ok_or("missing room setup")?
+                            .run(&authorized, Some(session), run_control)
+                            .await
                     }
                 };
                 tokio::pin!(run);
@@ -840,7 +861,10 @@ impl Job {
                 }
             };
             self.active.store(false, Ordering::Release);
-            *self.room_control.lock().map_err(|_| "room control unavailable")? = None;
+            *self
+                .room_control
+                .lock()
+                .map_err(|_| "room control unavailable")? = None;
             if *cancel.borrow() || !state.admin.active(self.owner) {
                 return result;
             }
