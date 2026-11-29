@@ -48,6 +48,13 @@ const errors = {
   "script-changed-externally-reopen-before-saving":["The script changed on disk. Reopen it before saving.","파일이 외부에서 변경됐습니다. 다시 연 뒤 저장하세요."],
   "complete-identity-room-receive-and-send-tests-first":["Finish identity, room, controlled receive and acknowledged-send tests first.","먼저 계정·방·수신·전송 ACK 검증을 완료하세요."],
   "registered-device-profile-cannot-be-replaced":["This registered device is bound to the current account and profile.","등록된 기기는 현재 계정 및 프로필에 연결돼 있습니다."],
+  "checkpoint-not-configured":["Configure live.checkpoint_dir.","live.checkpoint_dir 설정이 필요합니다."],
+  "checkpoint-state-unavailable":["Cannot open durable state. Check permissions, locks, checkpoint integrity and storage.","복구 상태를 열 수 없습니다. 경로 권한, 잠금 파일, 체크포인트 무결성 및 저장소를 확인하세요."],
+  "script-setup-failed":["Script compilation or registration failed. Check Scripts diagnostics.","스크립트 컴파일 또는 등록 실패. 스크립트 진단을 확인하세요."],
+  "activity-setup-failed":["Activity configuration failed.","활동 통계 설정에 실패했습니다."],
+  "invalid-host-configuration":["Invalid sculk.toml configuration.","sculk.toml 설정을 확인하세요."],
+  "runtime-setup-worker-failed":["Runtime setup worker failed.","런타임 초기화 작업에 실패했습니다."],
+  "profile-attestation-required":["Complete the selected room's validation first.","선택한 채팅방의 검증을 먼저 완료하세요."],
   "test-send-review-missing-or-expired":["Review the exact message again before sending.","보낼 메시지를 다시 확인하세요."],
 };
 function describe(code) { const pair = errors[code]; return pair ? text(...pair) : String(code || "request-failed"); }
@@ -184,7 +191,7 @@ function draw() {
   q("resolve-write").hidden = !status.unresolved_test_write;
   q("receive").disabled = operation?.phase !== "ready" || operation.busy;
   q("attest").disabled = !operation?.milestones?.write_acknowledged || !operation?.milestones?.controlled_message || operation.busy;
-  fill(q("last-action"),operation?.action !== "none" && operation ? `${operation.action} · ${operation.outcome}` : "");
+  fill(q("last-action"),operation && (operation.action !== "none" || operation.phase === "failed") ? `${operation.action} · ${describe(operation.outcome)}` : "");
   fill(q("active-script"),operation?.running ? `${text("Active handlers","실행 중인 핸들러")} ${stable.handlers} · ${stable.reload_result || status.operation.stage}` : text("Runtime inactive","실행 중인 봇 없음"));
   q("reload-script").disabled = !operation?.running;
   const room = accountView?.selected;
@@ -204,8 +211,14 @@ function draw() {
       entry.className = "actions";
       const line = document.createElement("span"), select = document.createElement("button");
       fill(line,`${item.id} · ${item.type ?? "—"} · ${item.member_count ?? "—"}`);
-      fill(select,text("Use ID in settings","설정에 ID 입력"));
-      select.addEventListener("click",run(async () => { await selectView("configuration"); q("settings").elements.test_room_id.value = item.id; }));
+      const selected = String(profile?.test_room_id) === String(item.id);
+      fill(select,selected ? text("Selected","선택됨") : text("Select room","채팅방 선택"));
+      select.disabled = selected;
+      select.addEventListener("click",run(async () => {
+        await selectView("configuration");
+        q("settings").elements.test_room_id.value = item.id;
+        notify(text("Disconnect the current session, then save settings and authorize this room.","현재 연결을 종료한 후 설정을 저장하고 새 방을 승인하세요."));
+      }));
       entry.append(line,select); q("room-list").append(entry);
     }
   }
