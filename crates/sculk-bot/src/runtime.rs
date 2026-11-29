@@ -1,7 +1,7 @@
 use crate::{
     command, permissions::Permissions, BoxFuture, Command, Context, DisabledOutbound, Event,
-    EventKind, EventSource, MemoryPermissions, Message, Outbound, PermissionId, PermissionStore, RoomId,
-    SourceError,
+    EventKind, EventSource, MemoryPermissions, Message, Outbound, PermissionId, PermissionStore,
+    RoomId, SourceError,
 };
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -525,7 +525,9 @@ impl Bot {
                     }
                     previous
                 }
-                Event::Lagged(_) | Event::Connection(_) | Event::Unknown(crate::ClientEvent::Malformed(_)) => {
+                Event::Lagged(_)
+                | Event::Connection(_)
+                | Event::Unknown(crate::ClientEvent::Malformed(_)) => {
                     previous_by_room.clear();
                     None
                 }

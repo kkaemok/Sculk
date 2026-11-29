@@ -997,11 +997,15 @@ impl CompiledScripts {
                         };
                         let message = match &*value {
                             crate::DomainValue::Message(message) => message,
-                            crate::DomainValue::Optional(_, Some(Value::Domain(inner))) => match &**inner {
-                                crate::DomainValue::Message(message) => message,
-                                _ => return Err(failure(RuntimeError::Invalid)),
-                            },
-                            crate::DomainValue::Optional(_, None) => return Err(failure(RuntimeError::Context)),
+                            crate::DomainValue::Optional(_, Some(Value::Domain(inner))) => {
+                                match &**inner {
+                                    crate::DomainValue::Message(message) => message,
+                                    _ => return Err(failure(RuntimeError::Invalid)),
+                                }
+                            }
+                            crate::DomainValue::Optional(_, None) => {
+                                return Err(failure(RuntimeError::Context))
+                            }
                             _ => return Err(failure(RuntimeError::Invalid)),
                         };
                         let value = eval(e, ctx, &frame.locals, &mut budget).map_err(failure)?;

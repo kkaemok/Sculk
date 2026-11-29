@@ -511,7 +511,9 @@ impl Group<'_> {
                     self.status("healthy");
                 }
                 Ok(Incoming::Malformed(_)) => {
-                    for runner in &mut self.runners { runner.previous_message = None; }
+                    for runner in &mut self.runners {
+                        runner.previous_message = None;
+                    }
                     if self.control.best_effort_live {
                         self.status("malformed-message-skipped");
                     } else {
@@ -520,7 +522,9 @@ impl Group<'_> {
                     }
                 }
                 Err(ReceiveError::Lagged(count)) => {
-                    for runner in &mut self.runners { runner.previous_message = None; }
+                    for runner in &mut self.runners {
+                        runner.previous_message = None;
+                    }
                     self.status("lagged");
                     for runner in &mut self.runners {
                         if active.contains(&runner.room.room_id()) {

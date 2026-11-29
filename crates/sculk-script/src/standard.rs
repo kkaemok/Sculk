@@ -2010,7 +2010,12 @@ pub(crate) fn run(
         EventMessage => domain(D::Message(current()?.clone())),
         PreviousMessage => {
             let room = authorized_room(0)?;
-            optional(OptionalType::Domain(DomainType::Message), ctx.previous_message().filter(|m| m.room == room).map(|m| domain(D::Message(m.clone()))))
+            optional(
+                OptionalType::Domain(DomainType::Message),
+                ctx.previous_message()
+                    .filter(|m| m.room == room)
+                    .map(|m| domain(D::Message(m.clone()))),
+            )
         }
         SenderMember => domain(member(current()?)?),
         EventTimer => {

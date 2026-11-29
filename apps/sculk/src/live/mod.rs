@@ -1139,7 +1139,10 @@ impl<'a> Runner<'a> {
         let (sender, source) = sculk_bot::channel(1)?;
         sender.try_send(event).map_err(|_| RuntimeError::Dispatch)?;
         drop(sender);
-        Ok(self.bot.run_source_with_previous(source, self.cancel.clone(), self.previous_message.clone()).await)
+        Ok(self
+            .bot
+            .run_source_with_previous(source, self.cancel.clone(), self.previous_message.clone())
+            .await)
     }
 
     async fn acknowledge(&mut self, message: &Message, save_counters: bool) -> Result<()> {
