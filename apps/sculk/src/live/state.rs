@@ -265,7 +265,8 @@ impl State {
                 let mut disk = disk.lock().map_err(|_| "private state lock failed")?;
                 if save_counters {
                     if let Some(storage) = &disk.storage {
-                        let mut storage = storage.lock().map_err(|_| "shared storage lock failed")?;
+                        let mut storage =
+                            storage.lock().map_err(|_| "shared storage lock failed")?;
                         storage
                             .save(&counters)
                             .map_err(|_| "live counter commit failed")?;
