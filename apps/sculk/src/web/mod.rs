@@ -269,6 +269,14 @@ struct Activate {
     writes: bool,
     confirm: bool,
     trigger: Option<Zeroizing<String>>,
+    rooms: Option<Vec<String>>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RoomToggle {
+    room: String,
+    enabled: bool,
+    confirm: bool,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -311,6 +319,7 @@ struct OpenScript {
 #[serde(deny_unknown_fields)]
 struct BotPolicy {
     writes: bool,
+    member_directory: Option<bool>,
     prefixes: Option<Vec<String>>,
     confirm: bool,
 }
@@ -652,14 +661,42 @@ async fn route(state: Arc<State>, request: Request) -> Api<Response> {
             {
                 return Err(ApiError::conflict("operator-write-policy-denied"));
             }
+            let rooms = match input.rooms {
+                Some(rooms) if (1..=16).contains(&rooms.len()) => rooms
+                    .iter()
+                    .map(|id| {
+                        id.parse::<i64>()
+                            .ok()
+                            .and_then(|id| RoomId::new(id).ok())
+                            .ok_or_else(|| ApiError::bad("invalid-room-scope"))
+                    })
+                    .collect::<Api<Vec<_>>>()?,
+                Some(_) => return Err(ApiError::bad("invalid-room-scope")),
+                None => vec![job.room().ok_or_else(|| ApiError::conflict("configure-a-selected-room-first"))?],
+            };
             job.enqueue(
                 user.epoch,
                 Operation::Activate {
                     writes: input.writes,
                     trigger: input.trigger,
+                    rooms,
                 },
             )?;
             json!({"started":true})
+        }
+        "/api/runtime/room" => {
+            let input: RoomToggle = parse(request).await?;
+            if !input.confirm {
+                return Err(ApiError::bad("confirmation-required"));
+            }
+            let room = input
+                .room
+                .parse::<i64>()
+                .ok()
+                .and_then(|id| RoomId::new(id).ok())
+                .ok_or_else(|| ApiError::bad("invalid-room-scope"))?;
+            job(&state)?.toggle_room(user.epoch, room, input.enabled)?;
+            json!({"requested":true})
         }
         "/api/runtime/stop" => {
             confirm(parse(request).await?)?;
@@ -745,6 +782,9 @@ async fn route(state: Arc<State>, request: Request) -> Api<Response> {
 
 fn runtime_failure(error: &sculk_auth_client::Failure) -> &'static str {
     use sculk_client::{managed, synchronization};
+    if let Some(error) = error.downcast_ref::<crate::live::SetupError>() {
+        return error.code();
+    }
     if let Some(error) = error.downcast_ref::<crate::live::RuntimeError>() {
         return error.diagnostic().0;
     }
@@ -807,6 +847,7 @@ fn status(state: &State, epoch: u64) -> Value {
         "uptime_seconds":state.started.elapsed().as_secs(),"rss_kib":rss,
         "profile_configured":state.files.private.exists(PROFILE).unwrap_or(false),
         "write_policy":state.runtime_config().is_ok_and(|config|config.live.enable_write),
+        "member_directory":state.runtime_config().is_ok_and(|config|config.live.member_directory),
         "unresolved_test_write":session::pending_test(&state.files).unwrap_or(true),
         "preflight":if preflight.running {Some("in-progress")} else {preflight.result},
         "operation":state.coordinator.get().map(|job|job.status(epoch)),
@@ -829,6 +870,9 @@ fn save_bot_policy(state: &State, policy: BotPolicy) -> Api {
         .parse::<toml_edit::DocumentMut>()
         .map_err(|_| ApiError::unavailable("invalid-host-configuration"))?;
     document["live"]["enable_write"] = toml_edit::value(policy.writes);
+    if let Some(enabled) = policy.member_directory {
+        document["live"]["member_directory"] = toml_edit::value(enabled);
+    }
     if let Some(prefixes) = policy.prefixes {
         if prefixes.len() > 16
             || prefixes.iter().any(|prefix| {
