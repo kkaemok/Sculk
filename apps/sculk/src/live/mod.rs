@@ -470,6 +470,8 @@ enum Next {
 #[derive(Default)]
 struct Health {
     dispatched: u64,
+    matched_commands: u64,
+    dispatch_failures: u64,
     reconciled: u64,
     suppressed: u64,
     writes: u64,
@@ -490,6 +492,21 @@ pub(super) struct RuntimeStatus {
     commands: usize,
     reload_result: Option<&'static str>,
     scripts: Vec<String>,
+    routing: RoutingStatus,
+}
+
+#[derive(Clone, Default, serde::Serialize)]
+struct RoutingStatus {
+    received_messages: u64,
+    malformed_messages: u64,
+    outside_active_rooms: u64,
+    duplicate_or_older: u64,
+    write_fenced_or_echo: u64,
+    matched_commands: u64,
+    dispatch_failures: u64,
+    writes_enabled: bool,
+    approved_rooms: usize,
+    active_rooms: usize,
 }
 
 struct Runner<'a> {
@@ -590,6 +607,7 @@ impl<'a> Runner<'a> {
                     commands: self.health.commands,
                     reload_result,
                     scripts: self.health.scripts.clone(),
+                    routing: observer.routing.clone(),
                 };
             }
         }
@@ -1044,6 +1062,8 @@ impl<'a> Runner<'a> {
         }
         self.progress.stage.set(Stage::BotDispatch);
         let report = self.dispatch_event(Event::Message(message.clone())).await?;
+        self.health.matched_commands = self.health.matched_commands.saturating_add(report.commands as u64);
+        self.health.dispatch_failures = self.health.dispatch_failures.saturating_add(report.failures as u64);
         if report.commands == 1 {
             self.progress.completed(Stage::BotDispatch);
         }
