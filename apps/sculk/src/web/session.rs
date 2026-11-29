@@ -369,9 +369,10 @@ impl Job {
                 "bytes":entry.packet_bytes, "elapsed_ms":entry.elapsed.map(|d|d.as_millis()),
                 "pending":entry.pending,"queued":entry.queued,
             })).collect();
+        let status = self.status(self.owner);
         json!({
             "stage": self.progress.stage.get(), "milestones": self.progress.milestones(),
-            "phase": self.status(self.owner)["phase"], "outcome": self.status(self.owner)["outcome"],
+            "phase": status["phase"], "outcome": status["outcome"],
             "requests": stats.requests, "acknowledgments": stats.acknowledgments, "rejections":stats.rejections,
             "events":stats.events, "generations":stats.generations, "pending_peak":stats.pending_peak,
             "queued_peak":stats.queued_peak, "dropped":stats.dropped,"overwritten":stats.overwritten,
