@@ -1,5 +1,36 @@
 # Verification record
 
+## Authentication and session stabilization — 2026-12-03
+
+Baseline `e1d7656b408236f213108f30a99637ad959a89a1`, x86-64 Linux, Rust 1.100.0.
+All protocol exercise used synthetic credentials and local fixtures.
+
+| Check | Result |
+| --- | --- |
+| Locked default and all-feature suites | 175 and 289 passed, including doc tests |
+| Formatting, strict Clippy, release build, rustdoc, fuzz-manifest check and static systemd verification | Passed |
+| Paused-clock TLS session | One LOGINLIST, authenticated at 10 minutes and 1 hour, 2,879 acknowledged heartbeats through the final 30-second interval, then lease expiry and actor termination at 24 simulated hours |
+| Fault injection | Half-open peer stopped after one unanswered PING. Malformed protocol and unsolicited KICKOUT remained separate from socket loss. Synthetic LOGINLIST `-329` was preserved and classed as terminal. |
+| Circuit and ownership | Eight separate process launches attempted a local connection. Exactly five reached the listener. The latched circuit also refused password admission. A second simultaneous SDK attempt was refused before dialing and cancellation released ownership. |
+| Room and script boundaries | Both test rooms shared one login and returned the socket on bot stop. A blocked room handler allowed two independent PING acknowledgments. Existing reload, duplicate suppression, checkpoint restart and unknown-WRITE regressions passed. |
+| Browser smoke | Chromium administrator setup, script editing and checking, diagnostic export and shutdown passed |
+| Decoder fuzzing | 20,000 seeded AddressSanitizer cases completed with no crash |
+
+Reproduce the host tests with the locked workspace commands below. Use these
+filters for the account lifecycle regressions.
+
+```sh
+cargo test -p sculk-client --all-features --locked --test session
+cargo test -p sculk-client --all-features --locked --test connect
+cargo test -p sculk-auth-client --features live --locked session_policy
+cargo test -p sculk --all-features --locked heartbeat_remains_independent
+cargo test -p sculk --all-features --locked shared_session_routes
+```
+
+The 24-hour check uses Tokio simulated time. This work does not establish a
+production soak, a server lifetime or renewal policy, or the cause of the
+reported restriction. [Recovery and intervention](recovery.md)
+
 ## Web management and hosting-panel deployment — 2026-11-29
 
 Baseline `0b00222fa5eeb2412a3175211a5e8bd903da2e44`. Local measurements use

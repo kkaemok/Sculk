@@ -82,6 +82,12 @@ SQLite transaction. Keep a pre-upgrade backup if you may restore the previous
 release. Version 2 stores bounded typed variables alongside counters. Back up
 with the service stopped and restore a matching application and database copy.
 
+The unit leaves `Restart=no`. Automatic account recovery is internal to Sculk.
+The recovery ledger beside the configured device identity survives process
+restarts. Keep it and room checkpoints when updating or rolling back. Review
+the journal and the account status before approving a new connection after a
+latched failure. [Recovery and intervention](recovery.md)
+
 Use an administrator terminal for start-sculk. It asks for explicit account
 and room consent, then obtains the password without terminal echo. The staged
 credential lives in a root-private directory under /run, expires for new use

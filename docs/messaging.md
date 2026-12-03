@@ -45,7 +45,7 @@ Subscribe after authentication, from the current point. Initial LOGINLIST pushes
 messages before subscription, deduplication, heartbeats, reconnect/replay, ordering
 across sessions and durable cursors are unsupported. This is a receive foundation,
 not a complete bot event stream. Do not use feedType values to infer moderation
-actions; unknown commands such as KICKOUT stay raw.
+actions. The transport treats an unsolicited KICKOUT as terminal session revocation.
 
 The typed MSG subset requires outer chatId and nested chatLog with logId, authorId,
 type and sendAt. Text type 1 requires a message string; empty incoming text is

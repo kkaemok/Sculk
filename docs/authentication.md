@@ -44,14 +44,17 @@ Refresh stays bound to the previously validated account/device and checks any
 returned userId. A refresh response without userId does not independently confirm
 the new token's account: subsequent LOGINLIST still validates it exactly.
 
-Credentials are zeroizing in-memory values with redacted Debug. Only device
-identity is persisted. Server expires_in, when supplied, caps lifetime together
-with an explicit local age limit. When absent, the default 15-minute cap is
-**local policy**, not an invented server TTL. Provider state/check_expiration and
-protocol_token refuse known-expired credentials. Explicit refresh can use expired
-access credentials when a refresh token exists; LOCO never replays the failed login.
-A refresh does not extend an already-created Session automatically: establish a
-new explicitly authorized connection with the returned credentials.
+Credentials are zeroizing in-memory values with redacted Debug. The valid
+access and refresh tokens are kept for the process lifetime, scoped to the
+approved account and device. Sculk persists the device identity and a private
+recovery ledger, without tokens or passwords. For a reported `expires_in`, the
+native account owner uses the lesser of the provider lifetime and the 24-hour
+local maximum. An explicit `credential_age_seconds` applies a stricter operator
+limit if configured. When expiry is absent, the default 15-minute cap is local
+policy. Automatic renewal requires reported expiry and an available refresh
+token. Explicit probe refresh still requires operator approval. Each renewed
+credential is rechecked in a new LOGINLIST after the previous socket is retired.
+Ambiguous or rejected renewal requires intervention. [Recovery](recovery.md)
 
 DeviceIdentity::load_or_create uses OS randomness, exclusive 0600 creation,
 owner/permission checks, a private real parent directory, bounded reads and final
