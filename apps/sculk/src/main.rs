@@ -38,6 +38,7 @@ sculk syntax search QUERY | info NAME
 sculk syntax export --format json
 sculk [--config PATH] run --offline [--schedule]
 sculk [--config PATH] web | run --web
+sculk [--config PATH] panel password set [--stdin] | reset | status
 sculk [--config PATH] run --live PRIVATE_JSON [--refresh] [--report NEW_PATH]
 sculk [--config PATH] run --live PRIVATE_JSON --validate-command PRIVATE_TRIGGER_FILE
 sculk [--config PATH] run --live-service PRIVATE_JSON
@@ -48,7 +49,18 @@ sculk protocol status | monitor | stats PRIVATE_JSON [owner validation options]
 sculk rooms list | info PRIVATE_JSON
 The offline console supports :reload, :list, :room ID, :status and :quit.
 Synthetic events: :member-add ID NAME, :member-leave ID, :bot-join ID NAME, :ready.
-Build with --features live-validation to use the interactive owner probe.";
+Build with --features live-validation to use the interactive owner probe.
+Build with --features web to use the web panel and panel password commands.";
+
+const PANEL_PASSWORD_HELP: &str = "\
+sculk [--config PATH] panel password set [--stdin]
+sculk [--config PATH] panel password reset
+sculk [--config PATH] panel password status
+
+set prompts twice with hidden input on a controlling terminal.
+set --stdin reads one UTF-8 password up to EOF from redirected stdin.
+reset writes the generated password only to the controlling terminal.
+Stop the web panel before set or reset. These commands require --features web.";
 
 const STARTER_CONFIG: &str = "\
 [bot]
@@ -139,6 +151,18 @@ fn cli(args: Vec<String>) -> Result<ExitCode> {
             syntax(action, options)?;
         }
         ["script", "list"] => list(&Host::load(path)?.script_paths()?),
+        ["panel", "password", "--help" | "-h"] => println!("{PANEL_PASSWORD_HELP}"),
+        ["panel", "password", options @ ..] => {
+            #[cfg(all(unix, feature = "web"))]
+            web::password::run(path, options)?;
+            #[cfg(not(all(unix, feature = "web")))]
+            {
+                let _ = options;
+                return Err(
+                    "panel password management requires a Unix build with --features web".into(),
+                );
+            }
+        }
         ["web"] | ["run", "--web"] => {
             #[cfg(all(unix, feature = "web"))]
             return web::launch(path);

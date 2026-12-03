@@ -45,15 +45,50 @@ trusted_proxy = "10.1.0.2"
 session_timeout_minutes = 30
 ```
 
-The first run prints one single-use setup token to the private host console.
-Its ten-minute lifetime is process local. An unused token stops working on
-restart. Use an administrator password of at least 14 bytes. The verifier is
-salted PBKDF2-HMAC-SHA256 with 600,000 iterations in `private/web-admin.json`.
-The administrator password is separate from KakaoTalk credentials. Back up
-the verifier with owner-only permissions. To recover it, stop the server,
-move only that verifier to a private backup through the hosting file manager,
-then start the server from a trusted private console. This generates new setup
-credentials and revokes management sessions.
+An unconfigured web panel prints a single-use setup token to the private host
+console. Its ten-minute lifetime is process local. You can also configure the
+administrator from the CLI before the first web start.
+
+### Manage the administrator password locally
+
+Run these commands as the same OS user that runs the web panel. They resolve
+`private/web-admin.json` beside the selected TOML file. The browser and CLI use
+the same password policy and salted PBKDF2-HMAC-SHA256 verifier with 600,000
+iterations. Passwords must be 14–256 UTF-8 bytes without control characters.
+
+```sh
+sculk --config /path/to/sculk.toml panel password status
+sculk --config /path/to/sculk.toml panel password set
+sculk --config /path/to/sculk.toml panel password reset
+```
+
+`status` works while the panel runs. Stop the panel before `set` or `reset`.
+They hold the same `private/web.lock` as the web process and fail if the state
+is in use. Each change writes an owner-private verifier by atomic replacement.
+After restart, previous administrator sessions and setup tokens are invalid.
+A bot hosted by the web process also restarts when you restart that process.
+These commands operate only on the panel administrator verifier.
+
+`set` prompts twice with hidden input. `reset` generates a password from 32
+random bytes and displays it once through a controlling terminal. Use a private
+terminal with session recording disabled. For automation, pipe one UTF-8
+password from your secret provider into `panel password set --stdin`. The
+command reads to EOF and accepts an optional final LF or CRLF. Keep the value
+out of command arguments, startup settings and shell history.
+
+With systemd, stop the web service and run the command as its service user.
+An enrolled encrypted systemd credential can supply the pipe. With Docker,
+stop the web container and use a one-shot container with the same volume and
+runtime UID. For the layout used by the bundled image, run:
+
+```sh
+docker run --rm -it --log-driver=none \
+  -v /path/to/private/sculk:/var/lib/sculk sculk-web panel password set
+```
+
+For a managed Docker deployment, use `-i` and `panel password set --stdin`
+with input piped from the secret provider. Keep the panel stopped until the
+helper exits. [한국어 Hydrodactyl 안내](../deploy/hydrodactyl/README.md#cli에서-관리자-비밀번호-설정)
 
 The browser uses an expiring SameSite=Strict, HttpOnly cookie. HTTPS uses the
 `__Host-sculk` name and Secure flag. A new login rotates the cookie and revokes
