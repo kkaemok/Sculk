@@ -188,7 +188,11 @@ async fn interruptions_and_invalid_wire_frames_fail_closed() {
             session
                 .authenticate_with(token(60), Duration::from_secs(1), cancel, provider)
                 .await,
-            Err(AuthError::Interrupted)
+            Err(if corrupt {
+                AuthError::Protocol
+            } else {
+                AuthError::Interrupted
+            })
         );
         server.await.unwrap();
     }
@@ -420,4 +424,159 @@ fn duplicate_authentication_fields_and_non_integer_identity_are_rejected() {
         parse_loginlist_reply(&reply, 42, Duration::from_secs(1)),
         Err(AuthError::InvalidResponse)
     ));
+}
+
+#[tokio::test]
+async fn one_login_and_heartbeats_through_the_24_hour_local_lease() {
+    let (settings, acceptor) = support::tls_pair();
+    let (client, peer) = duplex(8192);
+    let (_stop, cancel) = watch::channel(false);
+    let (session, peer) = tokio::join!(
+        Session::establish(
+            client,
+            "localhost",
+            &settings,
+            Duration::from_secs(2),
+            Config::default(),
+            cancel.clone()
+        ),
+        acceptor.accept(peer),
+    );
+    let mut session = session.unwrap();
+    session.set_heartbeat(Duration::from_secs(30)).unwrap();
+    tokio::time::pause();
+    let (ping_tx, mut pings) = tokio::sync::mpsc::channel(1);
+    let peer = tokio::spawn(async move {
+        let mut framed = Framed::new(peer.unwrap(), LocoCodec::default());
+        let login = framed.next().await.unwrap().unwrap();
+        assert_eq!(login.command.as_str(), "LOGINLIST");
+        let mut reply = packet("LOGINLIST", doc! {"userId":42});
+        reply.id = login.id;
+        framed.send(reply).await.unwrap();
+        let mut count = 0_u64;
+        while let Some(Ok(ping)) = framed.next().await {
+            assert_eq!(ping.command.as_str(), "PING");
+            count += 1;
+            framed.send(ping).await.unwrap();
+            ping_tx.send(count).await.unwrap();
+        }
+        count
+    });
+    session
+        .authenticate_with(
+            token(86_401),
+            Duration::from_secs(2),
+            cancel,
+            |client, secret| async move {
+                let mut grant = provider(client, secret).await?;
+                grant.valid_for = Duration::from_secs(86_400);
+                Ok(grant)
+            },
+        )
+        .await
+        .unwrap();
+    let start = Instant::now();
+    for count in 1..2880 {
+        tokio::time::advance(Duration::from_secs(30)).await;
+        assert_eq!(pings.recv().await, Some(count));
+        if matches!(count, 20 | 120 | 2879) {
+            assert_eq!(session.state(), State::Authenticated);
+            assert_eq!(start.elapsed().as_secs(), count * 30);
+        }
+    }
+    tokio::time::advance(Duration::from_secs(30)).await;
+    assert_eq!(session.state(), State::Failed(AuthError::Expired));
+    assert_eq!(peer.await.unwrap(), 2879);
+    assert!(pings.recv().await.is_none());
+}
+
+#[tokio::test]
+async fn half_open_peer_disconnects_after_one_unanswered_heartbeat() {
+    let (settings, acceptor) = support::tls_pair();
+    let (client, peer) = duplex(8192);
+    let (_stop, cancel) = watch::channel(false);
+    let (session, peer) = tokio::join!(
+        Session::establish(
+            client,
+            "localhost",
+            &settings,
+            Duration::from_secs(2),
+            Config::default(),
+            cancel.clone()
+        ),
+        acceptor.accept(peer),
+    );
+    let mut session = session.unwrap();
+    session.set_heartbeat(Duration::from_secs(30)).unwrap();
+    tokio::time::pause();
+    let mut peer = Framed::new(peer.unwrap(), LocoCodec::default());
+    let (login, ()) = tokio::join!(
+        session.authenticate_with(
+            token(500),
+            Duration::from_secs(2),
+            cancel,
+            |client, secret| async move {
+                let mut grant = provider(client, secret).await?;
+                grant.valid_for = Duration::from_secs(500);
+                Ok(grant)
+            }
+        ),
+        async {
+            let login = peer.next().await.unwrap().unwrap();
+            assert_eq!(login.command.as_str(), "LOGINLIST");
+            let mut reply = packet("LOGINLIST", doc! {"userId":42});
+            reply.id = login.id;
+            peer.send(reply).await.unwrap();
+        }
+    );
+    login.unwrap();
+    let mut state = session.subscribe();
+    let ping = peer.next().await.unwrap().unwrap();
+    assert_eq!(ping.command.as_str(), "PING");
+    assert_eq!(session.state(), State::Authenticated);
+    assert!(peer.next().await.is_none_or(|frame| frame.is_err()));
+    assert_eq!(
+        *state.borrow_and_update(),
+        State::Failed(AuthError::HeartbeatTimeout)
+    );
+}
+
+#[tokio::test]
+async fn revocation_wakes_pending_requests_and_terminates_the_actor() {
+    let (settings, acceptor) = support::tls_pair();
+    let (client, peer) = duplex(8192);
+    let (_stop, cancel) = watch::channel(false);
+    let (session, peer) = tokio::join!(
+        Session::establish(
+            client,
+            "localhost",
+            &settings,
+            Duration::from_secs(2),
+            Config::default(),
+            cancel.clone()
+        ),
+        acceptor.accept(peer),
+    );
+    let mut session = session.unwrap();
+    let mut peer = Framed::new(peer.unwrap(), LocoCodec::default());
+    let (result, ()) = tokio::join!(
+        session.authenticate_with(token(90), Duration::from_secs(2), cancel, provider),
+        async {
+            let login = peer.next().await.unwrap().unwrap();
+            let mut reply = packet("LOGINLIST", doc! {"userId":42});
+            reply.id = login.id;
+            peer.send(reply).await.unwrap();
+        }
+    );
+    result.unwrap();
+    let (result, ()) = tokio::join!(session.request(packet("PING", doc! {})), async {
+        assert_eq!(peer.next().await.unwrap().unwrap().command.as_str(), "PING");
+        peer.send(packet("KICKOUT", doc! {})).await.unwrap();
+        assert!(peer.next().await.is_none_or(|frame| frame.is_err()));
+    });
+    assert!(matches!(
+        result,
+        Err(RequestError::Transport(sculk_client::Error::Closed))
+    ));
+    assert_eq!(session.state(), State::Failed(AuthError::Revoked));
 }

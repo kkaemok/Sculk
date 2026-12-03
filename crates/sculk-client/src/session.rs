@@ -126,6 +126,15 @@ pub enum AuthError {
     /// Transport or framing failed; no replay is attempted.
     #[error("authentication connection interrupted")]
     Interrupted,
+    /// A session-level revocation signal was received.
+    #[error("session authorization revoked")]
+    Revoked,
+    /// A heartbeat was not answered within the bounded request deadline.
+    #[error("session heartbeat timed out")]
+    HeartbeatTimeout,
+    /// Unrecognized or invalid protocol traffic or heartbeat response.
+    #[error("unexpected session protocol response")]
+    Protocol,
     /// Session is terminal or authentication is already in progress.
     #[error("authentication requires a fresh secure session")]
     State,
@@ -151,6 +160,7 @@ pub struct Session {
     state: watch::Sender<State>,
     monitor: Option<tokio::task::JoinHandle<()>>,
     deadline: Option<Instant>,
+    heartbeat: Option<Duration>,
     #[cfg(feature = "protocol-connect")]
     profile: Option<crate::profile::Profile>,
     #[cfg(feature = "protocol-connect")]
@@ -199,6 +209,7 @@ impl Session {
             state,
             monitor: None,
             deadline: None,
+            heartbeat: None,
             #[cfg(feature = "protocol-connect")]
             profile: None,
             #[cfg(feature = "protocol-connect")]
@@ -207,6 +218,19 @@ impl Session {
             write_mode: crate::messaging::WriteMode::Legacy,
         }
     }
+    /// Configure one heartbeat for the authenticated connection, before login.
+    /// It uses the existing session monitor and request deadline. SDK callers
+    /// may leave it disabled when managing liveness themselves.
+    pub fn set_heartbeat(&mut self, interval: Duration) -> Result<(), AuthError> {
+        if self.state() != State::SecureTransport
+            || !(Duration::from_secs(1)..=Duration::from_secs(300)).contains(&interval)
+        {
+            return Err(AuthError::State);
+        }
+        self.heartbeat = Some(interval);
+        Ok(())
+    }
+
     /// Named profile when established through a profile connector.
     #[cfg(feature = "protocol-connect")]
     pub fn profile(&self) -> Option<crate::profile::Profile> {
@@ -234,18 +258,28 @@ impl Session {
     pub fn state(&self) -> State {
         let current = self.state.borrow().clone();
         if current == State::Authenticated {
-            let error = if self
+            let transport = self.client.state();
+            let error = if self.client.transport_failure().is_some() {
+                Some(connection_failure(&self.client))
+            } else if self
                 .deadline
                 .is_some_and(|deadline| deadline <= Instant::now())
             {
                 Some(AuthError::Expired)
-            } else if self.client.state() != ConnectionState::Connected {
+            } else if transport != ConnectionState::Connected {
                 Some(AuthError::Interrupted)
             } else {
                 None
             };
             if let Some(error) = error {
-                self.state.send_replace(State::Failed(error));
+                self.state.send_if_modified(|state| {
+                    if *state == State::Authenticated {
+                        *state = State::Failed(error);
+                        true
+                    } else {
+                        false
+                    }
+                });
                 self.client.abort();
             }
         }
@@ -283,7 +317,7 @@ impl Session {
         let result = tokio::select! { biased;
             _ = crate::recovery::cancelled(&mut cancel) => Err(AuthError::Cancelled),
             _ = tokio::time::sleep_until(expires) => Err(AuthError::Expired),
-            _ = connection_ended(&mut connection) => Err(AuthError::Interrupted),
+            end = connection_ended(&self.client, &mut connection) => Err(end),
             result = tokio::time::timeout(timeout, async { provider(self.client.clone(), token).await }) => result.unwrap_or(Err(AuthError::Timeout)),
         };
         let result = result.and_then(|grant| {
@@ -305,19 +339,29 @@ impl Session {
                 self.state.send_replace(State::Authenticated);
                 let state = self.state.clone();
                 let client = self.client.clone();
+                let heartbeat = self.heartbeat;
+                let connected_at = Instant::now();
                 self.monitor = Some(tokio::spawn(async move {
                     let reason = tokio::select! { biased;
-                        _ = connection_ended(&mut connection) => AuthError::Interrupted,
+                        reason = connection_ended(&client, &mut connection) => reason,
                         _ = tokio::time::sleep_until(deadline) => AuthError::Expired,
+                        reason = keepalive(&client, heartbeat, connected_at) => reason,
                     };
                     state.send_if_modified(|state| {
                         if *state == State::Authenticated {
-                            *state = State::Failed(reason);
+                            *state = State::Failed(reason.clone());
                             true
                         } else {
                             false
                         }
                     });
+                    if heartbeat.is_some() {
+                        session_diagnostic(
+                            "disconnected",
+                            reason.category(),
+                            connected_at.elapsed(),
+                        );
+                    }
                     client.abort();
                 }));
                 Ok(())
@@ -447,14 +491,82 @@ impl Drop for Session {
         self.client.abort();
     }
 }
-async fn connection_ended(connection: &mut watch::Receiver<ConnectionState>) {
+fn connection_failure(client: &Client) -> AuthError {
+    match client.transport_failure() {
+        Some(crate::TransportFailure::Revoked) => AuthError::Revoked,
+        Some(crate::TransportFailure::Protocol) => AuthError::Protocol,
+        _ => AuthError::Interrupted,
+    }
+}
+
+async fn connection_ended(
+    client: &Client,
+    connection: &mut watch::Receiver<ConnectionState>,
+) -> AuthError {
     loop {
-        if *connection.borrow_and_update() != ConnectionState::Connected
-            || connection.changed().await.is_err()
-        {
-            return;
+        let current = connection.borrow_and_update().clone();
+        if current != ConnectionState::Connected || connection.changed().await.is_err() {
+            return connection_failure(client);
         }
     }
+}
+
+impl AuthError {
+    /// Fixed safe diagnostic category for a credential or session failure.
+    pub fn category(&self) -> &'static str {
+        match self {
+            Self::Expired => "lease-expired",
+            Self::Interrupted => "transport-interrupted",
+            Self::Revoked => "revoked",
+            Self::HeartbeatTimeout => "heartbeat-timeout",
+            Self::Protocol | Self::InvalidResponse => "protocol-error",
+            Self::Rejected(_) => "rejected",
+            Self::Cancelled => "cancelled",
+            Self::Timeout => "authentication-timeout",
+            _ => "authentication-error",
+        }
+    }
+}
+
+async fn keepalive(client: &Client, interval: Option<Duration>, connected: Instant) -> AuthError {
+    let Some(interval) = interval else {
+        return std::future::pending().await;
+    };
+    let mut tick = tokio::time::interval_at(connected + interval, interval);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut report_at = connected;
+    loop {
+        tick.tick().await;
+        let packet = sculk_protocol::Packet::from_document(
+            0,
+            sculk_protocol::Command::new("PING").expect("constant command"),
+            &bson::doc! {},
+        )
+        .expect("constant packet");
+        let now = Instant::now();
+        match client.request(packet).await {
+            Ok(_) => {
+                if now >= report_at {
+                    session_diagnostic("heartbeat", "acknowledged", connected.elapsed());
+                    report_at = now + Duration::from_secs(3600);
+                }
+            }
+            Err(crate::Error::Timeout) => return AuthError::HeartbeatTimeout,
+            Err(crate::Error::Closed) => return connection_failure(client),
+            Err(_) => return AuthError::Protocol,
+        }
+    }
+}
+
+fn session_diagnostic(event: &str, outcome: &str, uptime: Duration) {
+    let timestamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    eprintln!(
+        "session timestamp_ms={} event={event} outcome={outcome} uptime_ms={}",
+        timestamp.as_millis(),
+        uptime.as_millis()
+    );
 }
 /// Failure before any account authentication can be attempted.
 #[derive(Debug, thiserror::Error)]

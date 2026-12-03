@@ -413,6 +413,7 @@ pub struct Provider {
     logins: u8,
     refreshed: bool,
     credential_deadline: Option<Instant>,
+    server_age_limit: Option<Duration>,
 }
 impl Provider {
     /// Use native TLS roots (including supported system CA configuration) and
@@ -476,12 +477,26 @@ impl Provider {
             logins: 0,
             refreshed: false,
             credential_deadline: None,
+            server_age_limit: None,
         })
     }
     /// Stable identity used for both HTTP authorization and LOCO.
     pub fn device_uuid(&self) -> &str {
         self.identity.expose_uuid()
     }
+    /// Permit a different cap when the provider explicitly reports expires_in.
+    /// Missing expiration metadata still uses Limits::token_age. This policy
+    /// must be chosen before the first authentication request.
+    pub fn server_age_limit(&mut self, limit: Duration) -> Result<(), Error> {
+        if self.state() != State::Ready
+            || !(Duration::from_secs(1)..=Duration::from_secs(86400)).contains(&limit)
+        {
+            return Err(Error::Config);
+        }
+        self.server_age_limit = Some(limit);
+        Ok(())
+    }
+
     /// Profile for the same sub-device session.
     pub fn loco_profile(&self) -> DeviceProfile {
         self.profile.loco_profile()
@@ -777,11 +792,9 @@ impl Provider {
                 .and_then(|c| c.refresh.as_ref())
                 .map(|s| Zeroizing::new(s.to_string())),
         };
-        let age = reply
-            .expires_in
-            .map(Duration::from_secs)
-            .unwrap_or(self.limits.token_age)
-            .min(self.limits.token_age);
+        let age = reply.expires_in.map_or(self.limits.token_age, |seconds| {
+            Duration::from_secs(seconds).min(self.server_age_limit.unwrap_or(self.limits.token_age))
+        });
         if age.is_zero() {
             return Err(Error::Expired);
         }

@@ -16,23 +16,12 @@ use tokio::sync::watch;
 /// authentication, verification, rejection and policy errors are permanent.
 /// Only pre-login transport interruptions are safely retryable by this adapter.
 pub fn classify(error: connect::Error) -> AttemptError<connect::Error> {
-    match error {
-        connect::Error::Cancelled => AttemptError::Cancelled,
-        connect::Error::DialIo(
-            _,
-            std::io::ErrorKind::ConnectionRefused
-            | std::io::ErrorKind::ConnectionReset
-            | std::io::ErrorKind::ConnectionAborted
-            | std::io::ErrorKind::NotConnected
-            | std::io::ErrorKind::TimedOut
-            | std::io::ErrorKind::UnexpectedEof
-            | std::io::ErrorKind::BrokenPipe,
-        ) => AttemptError::Transient(error),
-        connect::Error::Transport(
-            connect::Stage::Booking | connect::Stage::Checkin,
-            crate::Error::Closed | crate::Error::Timeout | crate::Error::Overloaded,
-        ) => AttemptError::Transient(error),
-        _ => AttemptError::Permanent(error),
+    if matches!(error, connect::Error::Cancelled) {
+        AttemptError::Cancelled
+    } else if error.is_retryable() {
+        AttemptError::Transient(error)
+    } else {
+        AttemptError::Permanent(error)
     }
 }
 /// Lifecycle failure with redacted diagnostics.
@@ -132,6 +121,15 @@ impl Room {
         self.session.as_ref().or(self.shared_session.as_deref())
     }
 
+    /// Subscribe this one-room processor to an account-owned session. The
+    /// account keeps ownership even if attachment fails or the room stops.
+    pub fn subscribe_shared(&mut self, session: Arc<Session>) -> Result<(), Error> {
+        let events = session.message_events()?;
+        self.attach_shared(session)?;
+        self.events = Some(events);
+        Ok(())
+    }
+
     /// Attach a verified account session owned by an external multi-room driver.
     /// The driver must subscribe once before attaching rooms, verify each room
     /// watermark before dispatch, and detach every room before closing the peer.
@@ -156,6 +154,7 @@ impl Room {
     /// Detach without closing the account connection owned by the driver.
     pub fn detach_shared(&mut self) {
         if self.shared_session.take().is_some() {
+            self.events = None;
             self.tracker.abandon_page();
             self.tracker.suspect_gap();
         }

@@ -409,7 +409,7 @@ async fn run(fault: Fault) -> Result<sculk_client::session::Session, connect::Er
                 .unwrap()
         );
         let mut reply = if matches!(fault, Fault::Login) {
-            packet("LOGINLIST", doc! {"status":-950})
+            packet("LOGINLIST", doc! {"status":-329})
         } else {
             fixture(include_bytes!(
                 "../../../tests/fixtures/agent-loginlist-response.bin"
@@ -492,10 +492,15 @@ async fn rejected_checkin_stops_before_login() {
 }
 #[tokio::test]
 async fn rejected_login_is_terminal() {
+    let error = match run(Fault::Login).await {
+        Err(error) => error,
+        Ok(_) => panic!("synthetic LOGINLIST rejection was ignored"),
+    };
     assert!(matches!(
-        run(Fault::Login).await,
-        Err(connect::Error::Auth(AuthError::Rejected(-950)))
+        error,
+        connect::Error::Auth(AuthError::Rejected(-329))
     ));
+    assert!(!error.is_retryable());
 }
 #[tokio::test]
 async fn unexpected_command_and_interrupted_connection_fail_closed() {
@@ -573,6 +578,45 @@ async fn cancellation_during_dial_and_total_timeout_do_not_retry() {
         assert_eq!(called.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }
+#[tokio::test]
+async fn cancelling_an_owned_connection_releases_the_only_attempt() {
+    let (tls, _) = support::tls_pair();
+    let connector = Connector::new(
+        Profile::AndroidTablet,
+        tablet_device(),
+        key(),
+        settings(tls),
+    )
+    .unwrap();
+    let (stop, cancel) = watch::channel(false);
+    let (notify, waiting) = tokio::sync::oneshot::channel();
+    let mut notify = Some(notify);
+    let (result, ()) = tokio::join!(
+        connector.connect(token(), "synthetic-device", cancel, |stage, _| {
+            assert_eq!(stage, Stage::Booking);
+            notify.take().expect("one dial").send(()).unwrap();
+            std::future::pending::<std::io::Result<DuplexStream>>()
+        }),
+        async {
+            waiting.await.unwrap();
+            let duplicate = connector
+                .connect(
+                    token(),
+                    "synthetic-device",
+                    stop.subscribe(),
+                    |_, _| -> std::future::Ready<std::io::Result<DuplexStream>> {
+                        panic!("a concurrent attempt must never dial")
+                    },
+                )
+                .await;
+            assert!(matches!(duplicate, Err(connect::Error::SessionOwned)));
+            stop.send_replace(true);
+        }
+    );
+    assert!(matches!(result, Err(connect::Error::Cancelled)));
+    assert!(!connector.is_owned());
+}
+
 #[tokio::test]
 async fn expired_token_blocks_all_dials() {
     let (tls, _) = support::tls_pair();

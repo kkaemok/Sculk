@@ -571,25 +571,36 @@ async fn interrupted_http_and_stalled_body_never_report_success() {
     for stalled in [false, true] {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut p = provider(format!("http://{}/", listener.local_addr().unwrap()));
-        p.limits.request_timeout = Duration::from_millis(20);
+        let deadline = Duration::from_secs(5);
+        p.limits.request_timeout = deadline;
+        let (finished, release) = tokio::sync::oneshot::channel();
         let task = tokio::spawn(async move {
-            let (mut s, _) = listener.accept().await.unwrap();
+            let (mut socket, _) = listener.accept().await.unwrap();
             let mut buffer = [0; 4096];
-            assert!(s.read(&mut buffer).await.unwrap() > 0);
+            assert!(socket.read(&mut buffer).await.unwrap() > 0);
             if stalled {
-                s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{\"status\":")
+                socket
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{\"status\":")
                     .await
                     .unwrap();
-                tokio::time::sleep(Duration::from_millis(100)).await;
+                // Only begin simulated timing after the local request arrived.
+                tokio::time::pause();
+                tokio::time::advance(deadline).await;
+                release.await.unwrap();
+                tokio::time::resume();
             }
         });
         let (_tx, cancel) = watch::channel(false);
-        let e = p
+        let error = p
             .login("owner@example.invalid", "synthetic-password", cancel)
             .await
-            .err()
-            .unwrap();
-        assert!(matches!(e, Error::Transport | Error::Timeout));
+            .unwrap_err();
+        if stalled {
+            assert_eq!(error, Error::Timeout);
+            finished.send(()).unwrap();
+        } else {
+            assert_eq!(error, Error::Transport);
+        }
         task.await.unwrap();
     }
 }
@@ -896,4 +907,33 @@ async fn persistent_renewal_rotates_only_expired_current_credentials() {
     );
     assert_eq!(p.renew_expired(&c, cancel).await.err(), Some(Error::State));
     assert_eq!(task.await.unwrap().len(), 4);
+}
+
+#[tokio::test]
+async fn provider_reported_expiration_and_unreported_local_cap_are_independent() {
+    for expires_in in [Some(3600), None] {
+        let mut fields =
+            serde_json::json!({"status":0,"userId":USER,"access_token":"synthetic-only"});
+        if let Some(seconds) = expires_in {
+            fields["expires_in"] = seconds.into();
+        }
+        let (base, peer) = server(vec![fields.to_string()]).await;
+        let mut provider = provider(base);
+        provider
+            .server_age_limit(Duration::from_secs(86400))
+            .unwrap();
+        let (_cancel, rx) = watch::channel(false);
+        let credentials = provider
+            .login("test@example.invalid", "synthetic-password", rx)
+            .await
+            .unwrap()
+            .unwrap();
+        let remaining = credentials
+            .expires_at()
+            .saturating_duration_since(Instant::now());
+        let expected = Duration::from_secs(expires_in.unwrap_or(900));
+        assert!(remaining <= expected && remaining > expected - Duration::from_secs(2));
+        assert_eq!(credentials.has_server_expiration(), expires_in.is_some());
+        peer.await.unwrap();
+    }
 }

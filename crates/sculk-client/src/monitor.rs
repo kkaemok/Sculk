@@ -139,6 +139,7 @@ impl Observer {
             "CHECKIN" => "CHECKIN",
             "LOGINLIST" => "LOGINLIST",
             "PING" => "PING",
+            "KICKOUT" => "KICKOUT",
             "WRITE" => "WRITE",
             "MSG" => "MSG",
             "LCHATLIST" => "LCHATLIST",
