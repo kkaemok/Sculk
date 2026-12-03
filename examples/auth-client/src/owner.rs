@@ -10,7 +10,7 @@ use sculk_client::{
     profile::{Connector, Profile, Settings},
     read_only::RoomId,
     recovery::{connect_with_retry, AttemptError, RetryPolicy},
-    session::{AuthError, Session},
+    session::{AuthError, Session, State as SessionState},
     tls::{TlsSettings, TrustStore},
     Config,
 };
@@ -279,6 +279,7 @@ pub enum AccountState {
 pub struct Authorized {
     user_id: u64,
     authorization: tokio::sync::Mutex<(Provider, Credentials)>,
+    implicit_token_age: bool,
     device: Zeroizing<String>,
     connector: Connector,
     route: Route,
@@ -670,10 +671,10 @@ impl Prepared {
             .then(|| lock_account(self.config.expected_user_id.to_be_bytes()))
             .transpose()?;
         let mut admission = Admission::open(&self.config.device_file)?;
-        let limits = Limits {
-            token_age: Duration::from_secs(self.config.credential_age_seconds.unwrap_or(900)),
-            ..Limits::default()
-        };
+        let mut limits = Limits::default();
+        if let Some(seconds) = self.config.credential_age_seconds {
+            limits.token_age = Duration::from_secs(seconds);
+        }
         let mut provider = if self.config.expected_user_id == 0 {
             Provider::new_discovery(self.profile, identity, limits)?
         } else {
@@ -773,6 +774,7 @@ impl Prepared {
         Ok(Authorized {
             user_id: credentials.user_id(),
             authorization: tokio::sync::Mutex::new((provider, credentials)),
+            implicit_token_age: self.config.credential_age_seconds.is_none(),
             device,
             connector: self.connector,
             route: self.route,
@@ -868,6 +870,18 @@ impl Authorized {
         Ok(retry)
     }
 
+    /// Record a terminal outcome observed during one-shot validation or cleanup.
+    pub fn record_session_failure(
+        &self,
+        session: &Session,
+    ) -> Result<Option<AuthError>, connect::Error> {
+        let SessionState::Failed(reason) = session.state() else {
+            return Ok(None);
+        };
+        self.record_loss(&reason)?;
+        Ok(Some(reason))
+    }
+
     /// Open one verified session with the exact approved route and credential.
     /// The probe never refreshes implicitly.
     pub async fn connect(
@@ -905,7 +919,7 @@ impl Authorized {
             .admission
             .lock()
             .map_err(|_| connect::Error::RecoveryStorage)?
-            .admit(false);
+            .check_connection();
         if let Err(error) = admission {
             self.transition(AccountState::InterventionRequired, "admission-denied");
             return Err(error);
@@ -916,23 +930,42 @@ impl Authorized {
             if renew && credentials.expires_at() <= tokio::time::Instant::now() {
                 progress.stage.set(Stage::ExplicitRefresh);
                 if !credentials.has_server_expiration() {
-                    self.block(Intervention::Credential)?;
+                    self.transition(
+                        AccountState::InterventionRequired,
+                        "local-admission-expired",
+                    );
                     return Err(connect::Error::Expired);
                 }
                 match provider.renew_expired(credentials, cancel.clone()).await {
                     Ok(rotated) => *credentials = rotated,
                     Err(auth::Error::Cancelled) => return Err(connect::Error::Cancelled),
+                    Err(auth::Error::RefreshUnavailable) => {
+                        self.transition(AccountState::InterventionRequired, "refresh-unavailable");
+                        return Err(connect::Error::Renewal(auth::Error::RefreshUnavailable));
+                    }
                     Err(error) => {
                         self.block(Intervention::Credential)?;
                         return Err(connect::Error::Renewal(error));
                     }
                 }
             }
-            credentials.protocol_token().map_err(|error| match error {
+            let token = if self.implicit_token_age {
+                credentials.protocol_login_token()
+            } else {
+                credentials.protocol_token()
+            };
+            token.map_err(|error| match error {
                 auth::Error::Expired => connect::Error::Expired,
                 _ => connect::Error::Config,
             })?
         };
+        if *cancel.borrow() || cancel.has_changed().is_err() {
+            return Err(connect::Error::Cancelled);
+        }
+        self.admission
+            .lock()
+            .map_err(|_| connect::Error::RecoveryStorage)?
+            .admit(false)?;
         let result = self
             .connector
             .connect(token, &self.device, cancel.clone(), |stage, endpoint| {
@@ -949,7 +982,11 @@ impl Authorized {
                         })
                 }
             })
-            .await;
+            .await
+            .and_then(|session| match session.state() {
+                SessionState::Failed(reason) => Err(connect::Error::Auth(reason)),
+                _ => Ok(session),
+            });
         match &result {
             Ok(_) => {
                 progress.completed(Stage::Loginlist);

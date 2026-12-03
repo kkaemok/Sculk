@@ -60,9 +60,15 @@ pub(crate) enum TransportFailure {
     Protocol,
 }
 
+#[derive(Default)]
+struct SessionSignals {
+    control_enabled: std::sync::atomic::AtomicBool,
+    reason: std::sync::OnceLock<TransportFailure>,
+}
+
 struct DriverState {
     status: watch::Sender<ConnectionState>,
-    reason: std::sync::Arc<std::sync::OnceLock<TransportFailure>>,
+    session: std::sync::Arc<SessionSignals>,
 }
 
 /// Bounded resource and timing settings.
@@ -161,7 +167,7 @@ pub struct Client {
     events: broadcast::Sender<Event>,
     state: watch::Receiver<ConnectionState>,
     #[cfg(feature = "secure-session")]
-    reason: std::sync::Arc<std::sync::OnceLock<TransportFailure>>,
+    session: std::sync::Arc<SessionSignals>,
     timeout: Duration,
     #[allow(dead_code)] // Sender lifetime also signals final Client drop.
     stop: watch::Sender<bool>,
@@ -211,14 +217,14 @@ impl Client {
         let (events, _) = broadcast::channel(config.events);
         let (state_tx, state) = watch::channel(ConnectionState::Connected);
         let (stop, stopped) = watch::channel(false);
-        let reason = std::sync::Arc::new(std::sync::OnceLock::new());
+        let session = std::sync::Arc::new(SessionSignals::default());
         tokio::spawn(drive(
             stream,
             rx,
             events.clone(),
             DriverState {
                 status: state_tx,
-                reason: reason.clone(),
+                session: session.clone(),
             },
             config.clone(),
             stopped,
@@ -229,7 +235,7 @@ impl Client {
             events,
             state,
             #[cfg(feature = "secure-session")]
-            reason,
+            session,
             timeout: config.request_timeout,
             stop,
         })
@@ -240,7 +246,13 @@ impl Client {
     }
     #[cfg(feature = "secure-session")]
     pub(crate) fn transport_failure(&self) -> Option<TransportFailure> {
-        self.reason.get().copied()
+        self.session.reason.get().copied()
+    }
+    #[cfg(feature = "secure-session")]
+    pub(crate) fn enable_session_control(&self) {
+        self.session
+            .control_enabled
+            .store(true, std::sync::atomic::Ordering::Release);
     }
     /// Reliable latest-state channel, separate from optional packet diagnostics.
     pub fn connection_state(&self) -> watch::Receiver<ConnectionState> {
@@ -389,16 +401,18 @@ async fn drive<S>(
                                 monitor::Status::Event, None, (pending.len(), rx.len()));
                         }
                         // A push revokes this connection, never a room membership.
-                        if packet.command.as_str() == "KICKOUT" {
-                            let _ = state.reason.set(TransportFailure::Revoked);
+                        if packet.command.as_str() == "KICKOUT"
+                            && state.session.control_enabled.load(std::sync::atomic::Ordering::Acquire)
+                        {
+                            let _ = state.session.reason.set(TransportFailure::Revoked);
                             break ConnectionState::Lost;
                         }
                         let _ = events.send(Event::UnmatchedPacket(packet));
                     }
                 }
-                Some(Err(sculk_protocol::Error::Io(error))) if error.kind() == std::io::ErrorKind::InvalidData => { let _ = state.reason.set(TransportFailure::Protocol); break ConnectionState::Lost; },
+                Some(Err(sculk_protocol::Error::Io(error))) if error.kind() == std::io::ErrorKind::InvalidData => { let _ = state.session.reason.set(TransportFailure::Protocol); break ConnectionState::Lost; },
                 None | Some(Err(sculk_protocol::Error::Io(_) | sculk_protocol::Error::Truncated)) => break ConnectionState::Lost,
-                Some(Err(_)) => { let _ = state.reason.set(TransportFailure::Protocol); break ConnectionState::Lost; },
+                Some(Err(_)) => { let _ = state.session.reason.set(TransportFailure::Protocol); break ConnectionState::Lost; },
             },
             _ = time::sleep_until(deadline) => {
                 expire_requests(&mut pending, monitor.as_ref(), rx.len());

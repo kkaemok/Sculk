@@ -1,5 +1,18 @@
 # Verification record
 
+## Pre-merge session review — 2026-12-03
+
+| Offline check | Result |
+| --- | --- |
+| Locked workspace default and all-feature tests | 176 and 294 passed, including doc tests |
+| Undated credential | One local HTTP login and one TLS/GCM LOGINLIST. After 901 simulated seconds a fresh token was refused, the current transport still exposed receive/send handles, and a correlated PING completed |
+| Terminal and SDK paths | Session revocation survived checked cleanup, raw KICKOUT was preserved, and SDK Room accepted one replacement generation after a timed-out heartbeat. Pre-admission checks recorded no connection attempt |
+| Handler scheduling | Compiled `.sculk` wait yielded to PING before its acknowledged WRITE. The separate cooperative handler fixture, reload and bounded recovery regressions also passed. |
+
+The compiled wait and cooperative handler tests do not establish liveness when a
+trusted synchronous addon blocks the runtime. No real account or production
+endpoint was used. [Entry points and timing policy](recovery.md#entry-points-and-timing-policy)
+
 ## Authentication and session stabilization — 2026-12-03
 
 Baseline `e1d7656b408236f213108f30a99637ad959a89a1`, x86-64 Linux, Rust 1.100.0.

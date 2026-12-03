@@ -199,7 +199,8 @@ impl Room {
         if let Some(session) = &self.session {
             match session.state() {
                 State::Authenticated => return Err(Error::AlreadyActive),
-                State::Failed(AuthError::Interrupted) | State::Closed => {}
+                State::Failed(AuthError::Interrupted | AuthError::HeartbeatTimeout)
+                | State::Closed => {}
                 _ => return Err(Error::Intervention),
             }
         }
@@ -255,16 +256,10 @@ impl Room {
     /// on an application timer; no idle polling or heartbeat task is spawned.
     /// Failure marks a suspected gap. It never retries a previous WRITE.
     pub async fn heartbeat(&mut self, mut cancel: watch::Receiver<bool>) -> Result<(), Error> {
-        let packet = sculk_protocol::Packet::from_document(
-            0,
-            sculk_protocol::Command::new("PING").expect("constant command"),
-            &bson::doc! {},
-        )
-        .map_err(|_| synchronization::Error::InvalidRequest)?;
         let session = self.current_session().ok_or(ReceiveError::Inactive)?;
         let result = tokio::select! { biased;
             _ = crate::recovery::cancelled(&mut cancel) => Err(synchronization::Error::Cancelled),
-            reply = session.request(packet) => reply.map(|_| ()).map_err(synchronization::Error::from),
+            reply = session.request(crate::session::ping_packet()) => reply.map(|_| ()).map_err(synchronization::Error::from),
         };
         if result.is_err() {
             self.tracker.suspect_gap();
@@ -289,7 +284,9 @@ impl Room {
         if let Some(mut session) = self.session.take() {
             if !matches!(
                 session.state(),
-                State::Authenticated | State::Failed(AuthError::Interrupted) | State::Closed
+                State::Authenticated
+                    | State::Failed(AuthError::Interrupted | AuthError::HeartbeatTimeout)
+                    | State::Closed
             ) {
                 self.blocked = true;
             }

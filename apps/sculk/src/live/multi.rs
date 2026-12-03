@@ -218,8 +218,9 @@ pub(crate) async fn run(
             *slot = Some(session);
             return result;
         };
+        let (_, final_loss) = close_session(&mut session, group.control.progress).await;
+        let reason = final_loss.unwrap_or(reason);
         let retry = authorized.record_loss(&reason)?;
-        close_session(&mut session, group.control.progress).await;
         if result.as_ref().err().is_some_and(uncertain_write) {
             return result;
         }

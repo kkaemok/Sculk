@@ -284,3 +284,16 @@ async fn expired_request_is_not_acknowledged_by_a_late_response() {
     assert_eq!(pending.await.unwrap(), Err(Error::Timeout));
     client.disconnect().await;
 }
+
+#[tokio::test]
+async fn raw_client_preserves_kickout_as_an_unmatched_packet() {
+    let (local, peer) = duplex(1024);
+    let client = Client::from_stream(local, Config::default()).unwrap();
+    let mut peer = Framed::new(peer, LocoCodec::default());
+    let mut events = client.subscribe();
+    peer.send(packet("KICKOUT")).await.unwrap();
+    let Event::UnmatchedPacket(received) = events.recv().await.unwrap();
+    assert_eq!(received.command.as_str(), "KICKOUT");
+    assert_eq!(client.state(), ConnectionState::Connected);
+    client.disconnect_checked().await.unwrap();
+}

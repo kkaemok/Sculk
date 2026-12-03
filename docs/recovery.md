@@ -8,11 +8,13 @@ features and the raw/typed Phase 6 receive APIs remain available unchanged.
 
 ## Native account lifecycle
 
-The first web implementation discarded a verified account job after 600 seconds
-unless the bot had already been activated. Commit [`8062eb3`](https://github.com/kkaemok/Sculk/commit/8062eb3f7bdfe7eb737f37695729be316a3c588a)
-removed that fixed deadline. Credential age was independently capped at 900
-seconds by default. A recent disconnect therefore cannot be attributed to the
-original timer by elapsed time alone. Commit [`f4de081`](https://github.com/kkaemok/Sculk/commit/f4de081eee9094f24727128bb47c412bbd9ee14e)
+The first web owner watcher applied its 600-second timer whenever the bot was
+inactive, including before activation. A running bot was exempt. The same
+watcher also checked the management session while inactive. Commit [`8062eb3`](https://github.com/kkaemok/Sculk/commit/8062eb3f7bdfe7eb737f37695729be316a3c588a)
+removed the fixed deadline and introduced a web probe heartbeat in the same
+change. Credential age was independently capped at 900 seconds by default.
+This explains an inactive-job cutoff. It cannot establish the cause of a
+reported disconnect during an active bot run. Commit [`f4de081`](https://github.com/kkaemok/Sculk/commit/f4de081eee9094f24727128bb47c412bbd9ee14e)
 removed the multi-room retry exit and wrapped a three-attempt connector in an
 outer loop. The web probe also retried indefinitely, and stopping a healthy
 bot surrendered its socket and opened another. These paths could generate new
@@ -34,7 +36,12 @@ from a KICKOUT body or treat it as a room event. [Agent Messenger session handli
 An authenticated native transport schedules one PING every 30 seconds using
 its existing session monitor and bounded five-second request deadline. The
 heartbeat runs while a script is awaiting work and during room synchronization.
-A missing ACK retires the socket. Revocation, an invalid frame, an unexpected
+The script VM yields between groups of top-level instructions. Synchronous
+function evaluation and trusted Rust addon code still share the native Tokio
+worker. A blocking poll can delay heartbeat scheduling, and cancellation
+cannot preempt a native callback. The application does not claim hard liveness
+isolation for blocking addons. A missing ACK retires the socket. A full local
+request queue skips that sample without treating it as a peer protocol failure. Revocation, an invalid frame, an unexpected
 heartbeat ACK, and an ambiguous or rejected LOGINLIST require intervention.
 Known typed transport interruptions may use the same authorized credential
 through one bounded recovery policy, beginning after two seconds with capped
@@ -75,6 +82,26 @@ repetitive successful heartbeats between its hourly samples. Packet tracing
 uses the existing bounded metadata ring. Packet generation numbers count
 connection sequences, including rejected or incomplete ones. Room generations
 track attached subscriptions. Neither counter is a count of password logins.
+
+### Entry points and timing policy
+
+`sculk run --live`, `run --live-service`, the web account job, and the native
+`sculk-auth-client` probe all use the same account owner and admission ledger.
+The probe remains one-shot and records terminal causes before returning. The
+web account hands its existing session between the probe and room runners,
+including the multi-room case. SDK `Session`, `Connector` and managed `Room`
+reuse the transport lifecycle. `Options::connect` and the raw `Client` remain
+caller-owned building blocks. They do not acquire account credentials or use
+the executable's persistent ledger. In the raw client KICKOUT is delivered as
+an unmatched packet. An authenticated session interprets the control signal.
+
+The 30-second cadence, five-second request bound, and 15/60-second stage and
+sequence limits are existing client policy. The two-second initial recovery
+wait, jitter cap of 16 seconds, and rolling attempt limits are local backoff
+and operator controls. None of these values is a verified provider limit.
+The historical 900-second fallback is an admission bound only. Reaching it
+while already connected does not consume the attempt budget. The ledger only
+charges a connection after the credential decision and before the dial stage.
 
 ## The processing boundary
 
@@ -279,10 +306,7 @@ is acknowledged and the next is ambiguous, both remain suppressed during history
 reconciliation. Restore the ordinal subdirectories with the parent checkpoint.
 [Configuration and limits](runtime.md).
 
-The runner uses conservative pre-login retry classification, verified in-memory
-credentials and bounded exponential backoff. Flapping sessions stop after five
-recovery incidents in a sequence of unstable sessions. Credential expiry ends
-the run and requires a new owner-authorized start. At most one startup refresh
-can be explicitly requested through --refresh. SIGINT and SIGTERM cancel
+The runner uses the shared account recovery policy above. A startup refresh
+can be explicitly requested through `--refresh`. SIGINT and SIGTERM cancel
 receives and handlers, finish any ongoing local commit and request a bounded
 clean close. The journal records if the close could not be confirmed.

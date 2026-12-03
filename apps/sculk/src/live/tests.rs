@@ -1062,3 +1062,55 @@ async fn heartbeat_remains_independent_of_a_blocked_room_handler() {
     );
     result.unwrap();
 }
+
+#[tokio::test]
+async fn compiled_script_wait_does_not_delay_heartbeat() {
+    let (stop, cancel) = watch::channel(false);
+    let (mut session, mut peer) = connect_pair_with_heartbeat(
+        cancel.clone(),
+        Duration::from_secs(30),
+        Some(Duration::from_secs(1)),
+    )
+    .await;
+    tokio::time::pause();
+    let room_id = RoomId::new(ROOM).unwrap();
+    let state = State::probe(room_id);
+    let room = Room::new(room_id, 32, managed::Budget::default(), &state.staged).unwrap();
+    let bot = Compiler::new(Limits { handler_time: Duration::from_secs(3), ..Limits::default() })
+        .compile(&[Source { filename: "wait.sculk", text: "command ping:\n    trigger:\n        wait 1500 milliseconds\n        reply \"Finished\"\n" }])
+        .unwrap().install(Bot::new(Default::default()).unwrap()).unwrap();
+    let progress = Progress::default();
+    let mut runner = Runner::new(
+        bot,
+        room,
+        state,
+        &progress,
+        cancel,
+        Some("!ping"),
+        Some(Duration::from_millis(1)),
+    );
+    let (result, ()) = {
+        let shared = Arc::new(session);
+        let result = tokio::join!(runner.run_on(&shared), async {
+            watermark(&mut peer, 0).await;
+            push(&mut peer, 1, 0).await;
+            let ping = receive(&mut peer, "PING").await;
+            peer.send(packet(ping.id, "PING", doc! {})).await.unwrap();
+            let write = receive(&mut peer, "WRITE").await;
+            assert_eq!(write.document().unwrap().get_str("msg"), Ok("Finished"));
+            peer.send(packet(
+                write.id,
+                "WRITE",
+                doc! {"chatId":ROOM,"logId":2_i64,"sendAt":11_i64},
+            ))
+            .await
+            .unwrap();
+        });
+        session = Arc::try_unwrap(shared).ok().unwrap();
+        result
+    };
+    result.unwrap();
+    assert_eq!(runner.health.writes, 1);
+    stop.send_replace(true);
+    session.disconnect_checked().await.unwrap();
+}

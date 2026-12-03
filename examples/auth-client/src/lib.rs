@@ -557,12 +557,16 @@ fn attempt(args: &Arguments, progress: &Progress) -> Result<(), Failure> {
             let failed_stage = progress.stage.get();
             progress.stage.set(Stage::Shutdown);
             let closed = session.disconnect_checked().await;
+            let loss = authorized.record_session_failure(&session)?;
             if closed.is_ok() {
                 progress.completed(Stage::Shutdown);
             }
             if let Err(error) = result {
                 progress.stage.set(failed_stage);
                 return Err(error);
+            }
+            if let Some(reason) = loss {
+                return Err(reason.into());
             }
             closed?;
             progress.stage.set(Stage::Complete);

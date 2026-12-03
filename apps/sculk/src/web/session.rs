@@ -712,8 +712,8 @@ impl Job {
         self.phase("connecting");
         let mut session = authorized.connect(&self.progress, cancel.clone()).await?;
         if let Err(error) = self.pin_verified_account(&state, authorized.user_id(), &cancel) {
-            let _ =
-                tokio::time::timeout(Duration::from_secs(6), session.disconnect_checked()).await;
+            crate::live::close_session(&mut session, &self.progress).await;
+            authorized.record_session_failure(&session)?;
             return Err(error);
         }
         self.verified.store(true, Ordering::Release);
@@ -883,12 +883,11 @@ impl Job {
             let (writes, trigger, rooms) = match outcome {
                 Ok(Some(action)) => action,
                 other => {
-                    let loss = crate::live::session_loss(&session);
+                    let (_, loss) = crate::live::close_session(&mut session, &self.progress).await;
                     let retry = loss
                         .as_ref()
                         .map(|reason| authorized.record_loss(reason))
                         .transpose()?;
-                    crate::live::close_session(&mut session, &self.progress).await;
                     if let Some(reason) = loss {
                         if retry == Some(false) {
                             return Err(reason.into());
@@ -960,8 +959,8 @@ impl Job {
                 }
             };
             if *cancel.borrow() {
-                let _ = tokio::time::timeout(Duration::from_secs(6), session.disconnect_checked())
-                    .await;
+                crate::live::close_session(&mut session, &self.progress).await;
+                authorized.record_session_failure(&session)?;
                 return Ok(());
             }
             self.runtime_stop.send_replace(false);
@@ -1028,13 +1027,12 @@ impl Job {
             let Some(mut returned) = slot else {
                 return result;
             };
-            let loss = crate::live::session_loss(&returned);
-            let retry = loss
-                .as_ref()
-                .map(|reason| authorized.record_loss(reason))
-                .transpose()?;
-            if *cancel.borrow() || loss.is_some() {
-                crate::live::close_session(&mut returned, &self.progress).await;
+            if *cancel.borrow() || crate::live::session_loss(&returned).is_some() {
+                let (_, loss) = crate::live::close_session(&mut returned, &self.progress).await;
+                let retry = loss
+                    .as_ref()
+                    .map(|reason| authorized.record_loss(reason))
+                    .transpose()?;
                 if *cancel.borrow()
                     || result
                         .as_ref()

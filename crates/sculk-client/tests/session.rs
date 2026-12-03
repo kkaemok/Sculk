@@ -579,4 +579,6 @@ async fn revocation_wakes_pending_requests_and_terminates_the_actor() {
         Err(RequestError::Transport(sculk_client::Error::Closed))
     ));
     assert_eq!(session.state(), State::Failed(AuthError::Revoked));
+    let _ = session.disconnect_checked().await;
+    assert_eq!(session.state(), State::Failed(AuthError::Revoked));
 }

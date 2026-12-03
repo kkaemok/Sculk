@@ -5,7 +5,7 @@
 - Keep the authenticated transport independent of room activation, scripts and the web administrator cookie.
 - Run one bounded transport heartbeat and classify half-open, revoked, malformed, expired and rejected sessions separately.
 - Share recovery admission between CLI and web, with a private persistent circuit, account ownership locks and bounded backoff.
-- Prefer reported credential lifetimes within the configured cap. Preserve one verified renewal per eligible in-memory credential generation.
+- Prefer reported credential lifetimes within the configured cap. The fallback age limits new LOGINLIST admission and leaves a verified connection active. Preserve one verified renewal per eligible in-memory credential generation.
 
 ## Unreleased
 

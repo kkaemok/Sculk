@@ -660,10 +660,9 @@ impl<'a> Runner<'a> {
             let session = Arc::new(session);
             let result = self.run_on(&session).await;
             let mut session = Arc::try_unwrap(session).map_err(|_| RuntimeError::Shutdown)?;
-            let loss = session_loss(&session);
-            let retry = loss.as_ref().map(&record_loss).transpose()?;
             let failed_stage = self.progress.stage.get();
-            let closed = close_session(&mut session, self.progress).await;
+            let (closed, loss) = close_session(&mut session, self.progress).await;
+            let retry = loss.as_ref().map(&record_loss).transpose()?;
             if let Some(reason) = loss {
                 // A failed WRITE still reports its actual result and never replays.
                 if result.as_ref().err().is_some_and(uncertain_write) {
@@ -1213,16 +1212,26 @@ pub(super) fn uncertain_write(error: &sculk_auth_client::Failure) -> bool {
     )
 }
 
-pub(super) async fn close_session(session: &mut Session, progress: &Progress) -> bool {
-    if matches!(
+pub(super) async fn close_session(
+    session: &mut Session,
+    progress: &Progress,
+) -> (bool, Option<AuthError>) {
+    let before = session_loss(session);
+    let closed = matches!(
         tokio::time::timeout(Duration::from_secs(6), session.disconnect_checked()).await,
         Ok(Ok(()))
-    ) {
+    );
+    if closed {
         progress.completed(Stage::Shutdown);
-        true
-    } else {
-        false
     }
+    // A late, explicit terminal signal wins over incidental loss while closing.
+    let loss = match session.state() {
+        TransportSessionState::Failed(
+            reason @ (AuthError::Revoked | AuthError::Protocol | AuthError::Rejected(_)),
+        ) => Some(reason),
+        _ => before,
+    };
+    (closed, loss)
 }
 
 fn recoverable(error: &managed::Error) -> bool {

@@ -543,7 +543,7 @@ impl Options {
             let user = token.user_id();
             let lease = self.session_lease;
             session
-                .authenticate_with(
+                .authenticate_loginlist(
                     token,
                     self.stage_timeout,
                     cancellation,

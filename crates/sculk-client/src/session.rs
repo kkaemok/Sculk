@@ -45,6 +45,8 @@ pub struct AccessToken {
     secret: Zeroizing<String>,
     user_id: u64,
     expires: Instant,
+    #[cfg(feature = "protocol-connect")]
+    admission_only: bool,
 }
 impl fmt::Debug for AccessToken {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -66,7 +68,13 @@ impl AccessToken {
             secret,
             user_id,
             expires,
+            #[cfg(feature = "protocol-connect")]
+            admission_only: false,
         })
+    }
+    #[cfg(feature = "android-auth")]
+    pub(crate) fn set_admission_only(&mut self) {
+        self.admission_only = true;
     }
     /// Account identity to which the caller bound this credential.
     pub fn user_id(&self) -> u64 {
@@ -292,7 +300,42 @@ impl Session {
         &mut self,
         token: AccessToken,
         timeout: Duration,
+        cancel: watch::Receiver<bool>,
+        provider: F,
+    ) -> Result<(), AuthError>
+    where
+        F: FnOnce(Client, AccessToken) -> Fut,
+        Fut: Future<Output = Result<Grant, AuthError>>,
+    {
+        self.authenticate(token, timeout, cancel, true, provider)
+            .await
+    }
+
+    /// LOGINLIST consumes the credential at admission. For an undated native
+    /// credential, the fallback token-age policy is not a session lease.
+    #[cfg(feature = "protocol-connect")]
+    pub(crate) async fn authenticate_loginlist<F, Fut>(
+        &mut self,
+        token: AccessToken,
+        timeout: Duration,
+        cancel: watch::Receiver<bool>,
+        provider: F,
+    ) -> Result<(), AuthError>
+    where
+        F: FnOnce(Client, AccessToken) -> Fut,
+        Fut: Future<Output = Result<Grant, AuthError>>,
+    {
+        let apply_session_lease = !token.admission_only;
+        self.authenticate(token, timeout, cancel, apply_session_lease, provider)
+            .await
+    }
+
+    async fn authenticate<F, Fut>(
+        &mut self,
+        token: AccessToken,
+        timeout: Duration,
         mut cancel: watch::Receiver<bool>,
+        apply_session_lease: bool,
         provider: F,
     ) -> Result<(), AuthError>
     where
@@ -307,6 +350,7 @@ impl Session {
         }
         let user_id = token.user_id;
         let expires = token.expires;
+        self.client.enable_session_control();
         self.state.send_replace(State::Authenticating);
         let mut guard = AttemptGuard {
             client: self.client.clone(),
@@ -330,12 +374,12 @@ impl Session {
             if expires <= Instant::now() {
                 return Err(AuthError::Expired);
             }
-            Ok((Instant::now() + grant.valid_for).min(expires))
+            Ok(apply_session_lease.then(|| (Instant::now() + grant.valid_for).min(expires)))
         });
         guard.armed = false;
         match result {
             Ok(deadline) => {
-                self.deadline = Some(deadline);
+                self.deadline = deadline;
                 self.state.send_replace(State::Authenticated);
                 let state = self.state.clone();
                 let client = self.client.clone();
@@ -344,7 +388,7 @@ impl Session {
                 self.monitor = Some(tokio::spawn(async move {
                     let reason = tokio::select! { biased;
                         reason = connection_ended(&client, &mut connection) => reason,
-                        _ = tokio::time::sleep_until(deadline) => AuthError::Expired,
+                        _ = wait_for_deadline(deadline) => AuthError::Expired,
                         reason = keepalive(&client, heartbeat, connected_at) => reason,
                     };
                     state.send_if_modified(|state| {
@@ -384,13 +428,15 @@ impl Session {
             State::Failed(AuthError::Expired) => return Err(RequestError::Expired),
             _ => return Err(RequestError::Unauthenticated),
         }
-        let deadline = self.deadline.ok_or(RequestError::Unauthenticated)?;
-        match tokio::time::timeout_at(deadline, self.client.request(packet)).await {
+        match within_deadline(self.deadline, self.client.request(packet)).await {
             Ok(result) => Ok(result?),
             Err(_) => {
-                self.state.send_replace(State::Failed(AuthError::Expired));
-                self.client.abort();
-                Err(RequestError::Expired)
+                // Resolve the state through the same terminal-cause priority as
+                // the monitor, even when expiry races with server revocation.
+                match self.state() {
+                    State::Failed(AuthError::Expired) => Err(RequestError::Expired),
+                    _ => Err(RequestError::Unauthenticated),
+                }
             }
         }
     }
@@ -426,7 +472,7 @@ impl Session {
         Ok(MessageSender::new(
             self.client.clone(),
             self.subscribe(),
-            self.deadline.ok_or(SendError::NotSent)?,
+            self.deadline,
             self.write_mode.clone(),
         ))
     }
@@ -445,14 +491,16 @@ impl Session {
             self.client.subscribe(),
             self.subscribe(),
             self.client.connection_state(),
-            self.deadline
-                .ok_or(crate::messaging::ReceiveError::Inactive)?,
+            self.deadline,
         ))
     }
     /// Stop monitoring and report the local graceful-close result separately from
-    /// authentication/reception. On failure the session remains terminal.
+    /// authentication/reception. A terminal authentication reason survives cleanup.
     pub async fn disconnect_checked(&mut self) -> Result<(), crate::ShutdownError> {
-        self.state.send_replace(State::Closed);
+        let previous = self.state();
+        if !matches!(previous, State::Failed(_)) {
+            self.state.send_replace(State::Closed);
+        }
         if let Some(task) = self.monitor.take() {
             task.abort();
             let _ = task.await;
@@ -460,24 +508,21 @@ impl Session {
         let result = self.client.disconnect_checked().await;
         #[cfg(feature = "protocol-connect")]
         self.owner.take();
-        self.state.send_replace(if result.is_ok() {
+        let state = if self.client.transport_failure().is_some() {
+            State::Failed(connection_failure(&self.client))
+        } else if matches!(previous, State::Failed(_)) {
+            previous
+        } else if result.is_ok() {
             State::Closed
         } else {
             State::Failed(AuthError::Interrupted)
-        });
+        };
+        self.state.send_replace(state);
         result
     }
     /// Stop expiry monitoring and gracefully close the connection.
     pub async fn disconnect(&mut self) {
-        self.state.send_replace(State::Closed);
-        if let Some(task) = self.monitor.take() {
-            task.abort();
-            let _ = task.await;
-        }
-        self.client.disconnect().await;
-        #[cfg(feature = "protocol-connect")]
-        self.owner.take();
-        self.state.send_replace(State::Closed);
+        let _ = self.disconnect_checked().await;
     }
 }
 impl Drop for Session {
@@ -491,6 +536,32 @@ impl Drop for Session {
         self.client.abort();
     }
 }
+pub(crate) async fn wait_for_deadline(deadline: Option<Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline).await,
+        None => std::future::pending().await,
+    }
+}
+
+pub(crate) async fn within_deadline<F: Future>(
+    deadline: Option<Instant>,
+    future: F,
+) -> Result<F::Output, tokio::time::error::Elapsed> {
+    match deadline {
+        Some(deadline) => tokio::time::timeout_at(deadline, future).await,
+        None => Ok(future.await),
+    }
+}
+
+pub(crate) fn ping_packet() -> sculk_protocol::Packet {
+    sculk_protocol::Packet::from_document(
+        0,
+        sculk_protocol::Command::new("PING").expect("constant command"),
+        &bson::doc! {},
+    )
+    .expect("constant packet")
+}
+
 fn connection_failure(client: &Client) -> AuthError {
     match client.transport_failure() {
         Some(crate::TransportFailure::Revoked) => AuthError::Revoked,
@@ -537,23 +608,17 @@ async fn keepalive(client: &Client, interval: Option<Duration>, connected: Insta
     let mut report_at = connected;
     loop {
         tick.tick().await;
-        let packet = sculk_protocol::Packet::from_document(
-            0,
-            sculk_protocol::Command::new("PING").expect("constant command"),
-            &bson::doc! {},
-        )
-        .expect("constant packet");
         let now = Instant::now();
-        match client.request(packet).await {
-            Ok(_) => {
-                if now >= report_at {
-                    session_diagnostic("heartbeat", "acknowledged", connected.elapsed());
-                    report_at = now + Duration::from_secs(3600);
-                }
-            }
+        let outcome = match client.request(ping_packet()).await {
+            Ok(_) => "acknowledged",
+            Err(crate::Error::Overloaded) => "local-admission-busy",
             Err(crate::Error::Timeout) => return AuthError::HeartbeatTimeout,
             Err(crate::Error::Closed) => return connection_failure(client),
             Err(_) => return AuthError::Protocol,
+        };
+        if now >= report_at {
+            session_diagnostic("heartbeat", outcome, connected.elapsed());
+            report_at = now + Duration::from_secs(3600);
         }
     }
 }

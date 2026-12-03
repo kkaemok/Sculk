@@ -57,15 +57,22 @@ impl Admission {
         Ok(Self { path, record })
     }
 
-    pub(crate) fn admit(&mut self, password: bool) -> Result<usize, Error> {
-        let now = SystemTime::now()
+    fn now() -> Result<u64, Error> {
+        Ok(SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|_| Error::RecoveryStorage)?
-            .as_secs();
-        self.admit_at(password, now)
+            .as_secs())
     }
 
-    fn admit_at(&mut self, password: bool, now: u64) -> Result<usize, Error> {
+    pub(crate) fn admit(&mut self, password: bool) -> Result<usize, Error> {
+        self.admit_at(password, Self::now()?)
+    }
+
+    pub(crate) fn check_connection(&mut self) -> Result<(), Error> {
+        self.check_at(false, Self::now()?)
+    }
+
+    fn check_at(&mut self, password: bool, now: u64) -> Result<(), Error> {
         if self.record.intervention.is_some() {
             return Err(Error::RecoveryRequired);
         }
@@ -78,6 +85,11 @@ impl Admission {
             self.block(Intervention::Budget)?;
             return Err(Error::RecoveryRequired);
         }
+        Ok(())
+    }
+
+    fn admit_at(&mut self, password: bool, now: u64) -> Result<usize, Error> {
+        self.check_at(password, now)?;
         let entries = if password {
             &mut self.record.passwords
         } else {
@@ -90,11 +102,8 @@ impl Admission {
     }
 
     pub(crate) fn block(&mut self, reason: Intervention) -> Result<(), Error> {
-        if self.record.intervention.is_none() {
-            self.record.intervention = Some(reason);
-            self.persist()?;
-        }
-        Ok(())
+        self.record.intervention.get_or_insert(reason);
+        self.persist()
     }
 
     fn persist(&self) -> Result<(), Error> {
@@ -203,6 +212,31 @@ mod tests {
         assert!(matches!(
             Admission::open(&other).unwrap().admit_at(false, 200),
             Err(Error::RecoveryRequired)
+        ));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn checking_admission_before_a_credential_decision_does_not_record_a_connection() {
+        let dir =
+            std::env::temp_dir().join(format!("sculk-admission-check-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("device");
+        let mut admission = Admission::open(&path).unwrap();
+        for _ in 0..8 {
+            admission.check_connection().unwrap();
+        }
+        assert!(Admission::open(&path)
+            .unwrap()
+            .record
+            .connections
+            .is_empty());
+        admission.block(Intervention::Credential).unwrap();
+        let restored = Admission::open(&path).unwrap();
+        assert!(restored.record.connections.is_empty());
+        assert!(matches!(
+            restored.record.intervention,
+            Some(Intervention::Credential)
         ));
         fs::remove_dir_all(dir).unwrap();
     }

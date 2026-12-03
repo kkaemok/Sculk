@@ -44,17 +44,38 @@ Refresh stays bound to the previously validated account/device and checks any
 returned userId. A refresh response without userId does not independently confirm
 the new token's account: subsequent LOGINLIST still validates it exactly.
 
-Credentials are zeroizing in-memory values with redacted Debug. The valid
-access and refresh tokens are kept for the process lifetime, scoped to the
-approved account and device. Sculk persists the device identity and a private
-recovery ledger, without tokens or passwords. For a reported `expires_in`, the
-native account owner uses the lesser of the provider lifetime and the 24-hour
-local maximum. An explicit `credential_age_seconds` applies a stricter operator
-limit if configured. When expiry is absent, the default 15-minute cap is local
-policy. Automatic renewal requires reported expiry and an available refresh
-token. Explicit probe refresh still requires operator approval. Each renewed
-credential is rechecked in a new LOGINLIST after the previous socket is retired.
-Ambiguous or rejected renewal requires intervention. [Recovery](recovery.md)
+Credentials are zeroizing in-memory values with redacted Debug. The native
+account owner retains the access and refresh tokens for the process lifetime,
+scoped to the approved account and device. A reported `expires_in` is bounded
+by the native 24-hour local maximum or an explicit `credential_age_seconds`.
+A provider-reported deadline or an explicit operator age limit still bounds
+the authenticated session. The generic SDK provider and explicit SDK lease
+settings retain their bounded expiration contracts.
+
+When the native provider omits `expires_in` and the operator did not set an
+age limit, the existing 15-minute policy only limits credential admission to
+another LOGINLIST. The 900-second value came from Sculk's original provider
+configuration. There is no source-backed KakaoTalk lifetime for this case.
+An exact identity-verified LOGINLIST keeps its existing transport until liveness
+fails, the peer revokes it, or the owner closes it. The admission deadline
+neither starts another authentication attempt nor stops heartbeat, reads or
+writes on that transport. After a real disconnect past the admission window,
+reauthorization is required. A local admission expiry or unavailable refresh
+token permits fresh explicit approval through the existing safeguards. Automatic
+renewal requires a provider-reported expiry and an available refresh token. The operator can still explicitly
+request a probe refresh. Renewal is checked in a new LOGINLIST after the
+previous socket is retired. Ambiguous or rejected renewal requires intervention.
+
+Sculk persists the device identity and the recovery ledger. Ordinary process or
+host restart discards in-memory tokens and requires owner approval. The Ubuntu
+launcher hands systemd a temporary password input under `/run` for that start.
+That input is not a persistent credential store. A supported opt-in vault
+would need host- or operator-controlled key protection, stable account, profile
+and device binding, trusted expiration information, durable atomic token
+rotation, and a fail-closed ledger check before restoring or refreshing any
+secret. No common vault has been enrolled for Ubuntu and hosting-panel installs.
+Backups preserve the intervention record even when no reusable secret exists.
+[Recovery](recovery.md)
 
 DeviceIdentity::load_or_create uses OS randomness, exclusive 0600 creation,
 owner/permission checks, a private real parent directory, bounded reads and final

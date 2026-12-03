@@ -346,6 +346,17 @@ impl Credentials {
             }
         })
     }
+    /// Use the local deadline only for admission when the provider did not
+    /// report expiration. Named LOCO connectors honor this distinction; generic
+    /// session providers still enforce their credential and grant deadlines.
+    pub fn protocol_login_token(&self) -> Result<AccessToken, Error> {
+        let mut token = self.protocol_token()?;
+        if !self.has_server_expiration() {
+            token.set_admission_only();
+        }
+        Ok(token)
+    }
+
     /// Exact account ID, preserved beyond JavaScript's safe integer range.
     pub fn user_id(&self) -> u64 {
         self.user
