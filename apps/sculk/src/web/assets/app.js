@@ -4,6 +4,7 @@ const all = selector => [...document.querySelectorAll(selector)];
 const ko = {
   administration:"관리 콘솔", setupToken:"비공개 콘솔의 설정 토큰", adminPassword:"Sculk 관리자 비밀번호",
   overview:"개요", authentication:"인증", rooms:"채팅방", scripts:"스크립트", configuration:"설정", diagnostics:"진단", logout:"로그아웃",
+  passwordRecovery:"관리자 비밀번호 재설정 토큰 사용", changeAdminPassword:"관리자 비밀번호", currentAdminPassword:"현재 관리자 비밀번호", newAdminPassword:"새 관리자 비밀번호", changePassword:"비밀번호 변경 후 로그아웃",
   validation:"호환성 검증 단계", account:"카카오톡 계정 연결",
   advancedConnection:"고급 연결 설정", connectionSettings:"연결 설정", connectionLocation:"인증 화면에서 계정과 고급 연결 설정을 함께 관리합니다.",
   trustHelp:"선택적인 수동 설정입니다. 일반 로그인에서는 별도 동의를 받아 공개 소스의 고정 키와 기본 프로필을 사용합니다. 현재 서버 호환성은 미검증 상태입니다.",
@@ -120,6 +121,7 @@ async function showGate() {
   dropReview();
   clearTimeout(timer);
   q("login").reset();
+  q("change-password").reset();
   q("account").reset();
   q("settings").reset();
   q("source").value = "";
@@ -132,6 +134,7 @@ async function showGate() {
   q("gate").hidden = false;
   const response = await api("/api/bootstrap",undefined,true);
   setupRequired = response.setup_required;
+  q("password-recovery").hidden = setupRequired || !response.recovery_available;
   q("setup-row").hidden = !setupRequired;
   q("login").elements.setup.required = setupRequired;
   q("login").elements.password.autocomplete = setupRequired ? "new-password" : "current-password";
@@ -525,6 +528,23 @@ on("login",async () => {
   form.reset();
   await api("/api/login",{password,setup},true);
   await enter();
+},"submit");
+on("password-recovery",() => {
+  setupRequired = true;
+  q("password-recovery").hidden = true;
+  q("setup-row").hidden = false;
+  q("login").elements.setup.required = true;
+  q("login").elements.password.autocomplete = "new-password";
+  q("login").reset();
+  q("login").elements.setup.focus();
+  updateLanguage();
+});
+on("change-password",async () => {
+  const form = q("change-password");
+  const body = {current:form.elements.current.value,password:form.elements.password.value};
+  form.reset();
+  await api("/api/password/change",body);
+  await showGate();
 },"submit");
 on("logout",async () => { await api("/api/logout",{confirm:true}); await showGate(); });
 on("account",async () => {

@@ -51,6 +51,17 @@ pub enum Request {
     },
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Controller {
+    Browser(u64),
+    Console,
+}
+
+struct Queued {
+    controller: Controller,
+    request: Request,
+}
+
 struct Review {
     room: RoomId,
     token: Zeroizing<String>,
@@ -130,12 +141,13 @@ pub struct Job {
     stop: watch::Sender<bool>,
     runtime_stop: watch::Sender<bool>,
     reload: watch::Sender<u64>,
-    requests: mpsc::Sender<Request>,
+    requests: mpsc::Sender<Queued>,
     details: Mutex<Details>,
     progress: Progress,
     monitor: Monitor,
     runtime: Arc<Mutex<RuntimeStatus>>,
     room_control: Mutex<Option<multi::Rooms>>,
+    restart: Mutex<Option<Vec<RoomId>>>,
 }
 
 pub struct Start {
@@ -209,6 +221,7 @@ impl Coordinator {
             monitor,
             runtime: Arc::new(Mutex::new(RuntimeStatus::default())),
             room_control: Mutex::new(None),
+            restart: Mutex::new(None),
         });
         *slot = Some(job.clone());
         tokio::spawn(async move {
@@ -319,10 +332,40 @@ impl Job {
     }
 
     pub fn stop_runtime(&self, epoch: u64) -> std::result::Result<(), ApiError> {
-        self.check_owner(epoch)?;
+        self.stop(Controller::Browser(epoch))
+    }
+
+    pub(super) fn stop(&self, controller: Controller) -> std::result::Result<(), ApiError> {
+        self.check_controller(controller)?;
+        let mut restart = self.restart.lock().map_err(|_| ApiError::internal())?;
         if !self.running() {
             return Err(ApiError::conflict("runtime-is-not-active"));
         }
+        restart.take();
+        self.runtime_stop.send_replace(true);
+        Ok(())
+    }
+
+    pub(super) fn restart_read_only(&self) -> std::result::Result<(), ApiError> {
+        self.check_controller(Controller::Console)?;
+        if !self.running() || *self.runtime_stop.borrow() {
+            return Err(ApiError::conflict("runtime-is-not-active-or-stopping"));
+        }
+        let rooms = self
+            .room_control
+            .lock()
+            .map_err(|_| ApiError::internal())?
+            .as_ref()
+            .ok_or_else(|| ApiError::conflict("controlled-test-cannot-be-restarted"))?
+            .enabled();
+        if rooms.is_empty() {
+            return Err(ApiError::conflict("no-enabled-rooms-to-restart"));
+        }
+        let mut restart = self.restart.lock().map_err(|_| ApiError::internal())?;
+        if !self.running() || *self.runtime_stop.borrow() {
+            return Err(ApiError::conflict("runtime-is-not-active-or-stopping"));
+        }
+        *restart = Some(rooms);
         self.runtime_stop.send_replace(true);
         Ok(())
     }
@@ -359,7 +402,34 @@ impl Job {
     }
 
     pub fn enqueue(&self, epoch: u64, request: Request) -> std::result::Result<(), ApiError> {
-        self.check_owner(epoch)?;
+        self.enqueue_as(Controller::Browser(epoch), request)
+    }
+
+    pub(super) fn check_controller(
+        &self,
+        controller: Controller,
+    ) -> std::result::Result<(), ApiError> {
+        match controller {
+            Controller::Browser(epoch) => self.check_owner(epoch),
+            Controller::Console
+                if self.verified.load(Ordering::Acquire)
+                    && !self.done.load(Ordering::Acquire)
+                    && !*self.stop.borrow() =>
+            {
+                Ok(())
+            }
+            Controller::Console => Err(ApiError::conflict(
+                "establish-an-owner-authorized-account-in-the-browser",
+            )),
+        }
+    }
+
+    pub(super) fn enqueue_as(
+        &self,
+        controller: Controller,
+        request: Request,
+    ) -> std::result::Result<(), ApiError> {
+        self.check_controller(controller)?;
         let mut details = self.details.lock().map_err(|_| ApiError::internal())?;
         let allowed = match &request {
             Request::Rooms => matches!(details.phase, "ready" | "awaiting-room-selection"),
@@ -420,7 +490,10 @@ impl Job {
         }
         let member_lookup = matches!(&request, Request::MemberList(_));
         self.requests
-            .try_send(request)
+            .try_send(Queued {
+                controller,
+                request,
+            })
             .map_err(|_| ApiError::conflict("operation-unavailable"))?;
         if member_lookup {
             details.member_list = None;
@@ -534,7 +607,10 @@ impl Job {
             });
         } else {
             self.requests
-                .try_send(Request::Send(review.room, review.text))
+                .try_send(Queued {
+                    controller: Controller::Browser(epoch),
+                    request: Request::Send(review.room, review.text),
+                })
                 .map_err(|_| ApiError::conflict("operation-unavailable"))?;
         }
         details.busy = true;
@@ -584,6 +660,33 @@ impl Job {
             "room_id": self.room().map(|room| room.get().to_string()),
             "runtime_rooms": self.room_control.lock().map_err(|_| ApiError::internal())?.as_ref().map(multi::Rooms::status),
         }))
+    }
+
+    pub(super) fn console_rooms(
+        &self,
+        room: Option<RoomId>,
+    ) -> std::result::Result<Value, ApiError> {
+        self.check_controller(Controller::Console)?;
+        let details = self.details.lock().map_err(|_| ApiError::internal())?;
+        if let Some(room) = room {
+            if Some(room) == self.room() {
+                if let Some(selected) = &details.selected {
+                    return Ok(selected.clone());
+                }
+            }
+            let id = room.get().to_string();
+            return details
+                .rooms
+                .as_ref()
+                .and_then(|listing| listing["rooms"].as_array())
+                .and_then(|rooms| rooms.iter().find(|row| row["id"].as_str() == Some(&id)))
+                .cloned()
+                .ok_or_else(|| ApiError::conflict("room-is-not-in-the-verified-listing"));
+        }
+        details
+            .rooms
+            .clone()
+            .ok_or_else(|| ApiError::conflict("room-list-not-available"))
     }
 
     pub fn diagnostics(&self, filter: Option<&str>) -> Value {
@@ -699,7 +802,7 @@ impl Job {
         state: Arc<State>,
         prepared: Prepared,
         approval: Approved,
-        receiver: mpsc::Receiver<Request>,
+        receiver: mpsc::Receiver<Queued>,
         cancel: watch::Receiver<bool>,
     ) -> Result<()> {
         if !state.admin.active(self.owner.load(Ordering::Acquire)) {
@@ -759,14 +862,18 @@ impl Job {
         state: Arc<State>,
         authorized: sculk_auth_client::Authorized,
         mut session: Session,
-        mut requests: mpsc::Receiver<Request>,
+        mut requests: mpsc::Receiver<Queued>,
         mut cancel: watch::Receiver<bool>,
     ) -> Result<()> {
+        let mut restart = None;
         loop {
             let mut session_state = session.subscribe();
             let outcome: Result<_> = async {
                 if let Some(reason) = crate::live::session_loss(&session) {
                     return Err(reason.into());
+                }
+                if let Some(rooms) = restart.take() {
+                    return Ok(Some((false, None, rooms)));
                 }
                 if let Some(room) = self.room() {
                     self.verify_selected(&session, room, cancel.clone()).await?;
@@ -801,11 +908,18 @@ impl Job {
                         },
                         request = requests.recv() => match request { Some(value) => value, None => return Ok(None) },
                     };
-                    if !state.admin.active(self.owner.load(Ordering::Acquire)) {
+                    if self.check_controller(request.controller).is_err()
+                        || matches!(request.controller, Controller::Browser(epoch) if !state.admin.active(epoch))
+                    {
+                        if matches!(request.request, Request::Send(..)) {
+                            if let Ok(mut details) = self.details.lock() {
+                                details.test_write_used = false;
+                            }
+                        }
                         self.complete_action("management", "administrator-session-required");
                         continue;
                     }
-                    match request {
+                    match request.request {
                         Request::Rooms => {
                             self.list_rooms(&session, cancel.clone()).await;
                             let needs_verification = self.details.lock().map_err(|_| "room status unavailable")?.selected.is_none();
@@ -1019,7 +1133,14 @@ impl Job {
                     }
                 }
             };
-            self.active.store(false, Ordering::Release);
+            let requested_restart = {
+                let mut restart = self
+                    .restart
+                    .lock()
+                    .map_err(|_| "restart state unavailable")?;
+                self.active.store(false, Ordering::Release);
+                restart.take()
+            };
             *self
                 .room_control
                 .lock()
@@ -1057,6 +1178,9 @@ impl Job {
             self.complete_action("bot-stop", reason);
             // Transfer the very same connection back to the account probe.
             session = returned;
+            if result.is_ok() {
+                restart = requested_restart;
+            }
         }
     }
 

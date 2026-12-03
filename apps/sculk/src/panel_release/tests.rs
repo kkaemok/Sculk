@@ -350,3 +350,30 @@ fn only_one_launcher_can_own_a_volume() {
     drop(lock);
     assert!(second.lock().is_ok());
 }
+
+#[tokio::test]
+async fn console_stages_without_switching_the_running_release() {
+    let install = Installation::new();
+    let root = install.root();
+    let store = Store::open(&root).unwrap();
+    let _running = store.lock().unwrap();
+    let peer = Fixture::start(Mode::Healthy).await;
+    stage_update(&store, &peer.github, false).await.unwrap();
+    assert_eq!(peer.peer.downloads.load(Ordering::Relaxed), 0);
+    stage_update(&store, &peer.github, true).await.unwrap();
+    assert_eq!(store.current().unwrap(), OLD);
+    assert_eq!(peer.peer.downloads.load(Ordering::Relaxed), 1);
+    let policy = Policy {
+        auto: false,
+        ..automatic()
+    };
+    startup(&store, OLD, &policy, || {
+        panic!("staged update should not connect at restart")
+    })
+    .await
+    .unwrap();
+    assert_eq!(store.current().unwrap(), NEW);
+    assert_eq!(store.link("previous").unwrap(), OLD);
+    assert!(!root.join("staged.json").exists());
+    install.check_untouched();
+}

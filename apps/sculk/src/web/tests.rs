@@ -132,6 +132,147 @@ struct Http {
 }
 
 #[tokio::test]
+async fn browser_rotation_revokes_cookie_and_pending_console_recovery() {
+    let fixture = Fixture::open().await;
+    let (cookie, csrf, origin) = fixture.setup().await;
+    let ticket = fixture.state.admin.issue_setup().unwrap();
+    assert_eq!(
+        fixture.http("/api/bootstrap", None, &[]).await.value["recovery_available"],
+        true
+    );
+    let body = json!({"current":"fixture-admin-password","password":"새 관리자 암호 fixture"});
+    assert_eq!(
+        fixture
+            .http(
+                "/api/password/change",
+                Some(body.clone()),
+                &[("Origin", &origin), ("Cookie", &cookie)]
+            )
+            .await
+            .code,
+        403
+    );
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let result = fixture
+        .http(
+            "/api/password/change",
+            Some(body),
+            &[
+                ("Origin", &origin),
+                ("Cookie", &cookie),
+                ("X-Sculk-Csrf", &csrf),
+            ],
+        )
+        .await;
+    assert_eq!(result.code, 200);
+    assert!(result.headers.contains("Max-Age=0"));
+    assert_eq!(
+        fixture
+            .http("/api/session", None, &[("Cookie", &cookie)])
+            .await
+            .code,
+        401
+    );
+    assert_eq!(
+        fixture.http("/api/bootstrap", None, &[]).await.value["recovery_available"],
+        false
+    );
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(
+        fixture
+            .http(
+                "/api/login",
+                Some(json!({"password":"replacement without consent","setup":&*ticket})),
+                &[("Origin", &origin)]
+            )
+            .await
+            .code,
+        403
+    );
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(
+        fixture
+            .http(
+                "/api/login",
+                Some(json!({"password":"fixture-admin-password"})),
+                &[("Origin", &origin)]
+            )
+            .await
+            .code,
+        403
+    );
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(
+        fixture
+            .http(
+                "/api/login",
+                Some(json!({"password":"새 관리자 암호 fixture"})),
+                &[("Origin", &origin)]
+            )
+            .await
+            .code,
+        200
+    );
+    assert!(!fixture.state.coordinator.pending());
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn console_recovery_is_single_use_and_serialized_against_browser_mutations() {
+    let fixture = Fixture::open().await;
+    let (cookie, _, origin) = fixture.setup().await;
+    let lock = fixture.state.changes.lock().await;
+    let handle = tokio::runtime::Handle::current();
+    assert!(
+        console::execute(&fixture.state, "sculk password reset", &handle)
+            .await
+            .is_err()
+    );
+    assert!(console::execute(&fixture.state, "sculk bot start", &handle)
+        .await
+        .is_err());
+    drop(lock);
+    let token = fixture.state.admin.issue_setup().unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let first = fixture
+        .http(
+            "/api/login",
+            Some(json!({"password":"replacement admin password","setup":&*token})),
+            &[("Origin", &origin)],
+        )
+        .await;
+    assert_eq!(first.code, 200);
+    assert_eq!(
+        fixture
+            .http("/api/session", None, &[("Cookie", &cookie)])
+            .await
+            .code,
+        401
+    );
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let replay = fixture
+        .http(
+            "/api/login",
+            Some(json!({"password":"attempted repeated change","setup":&*token})),
+            &[("Origin", &origin)],
+        )
+        .await;
+    assert_eq!(replay.code, 403);
+    for command in [
+        "sculk bot start",
+        "sculk bot restart",
+        "sculk script reload",
+        "sculk auth login account.json",
+    ] {
+        assert!(console::execute(&fixture.state, command, &handle)
+            .await
+            .is_err());
+    }
+    assert!(!fixture.state.coordinator.pending());
+    fixture.finish().await;
+}
+
+#[tokio::test]
 async fn loopback_bootstrap_requires_origin_single_use_csrf_and_revokes_logout() {
     let fixture = Fixture::open().await;
     assert_eq!(fixture.http("/api/status", None, &[]).await.code, 401);

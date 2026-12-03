@@ -7,7 +7,7 @@ license.workspace = true
 repository.workspace = true
 
 [features]
-live-validation = ["dep:sculk-auth-client", "dep:sculk-client", "sculk-client/session-recovery", "sculk-client/checkpoint-file"]
+live-validation = ["dep:sculk-auth-client", "dep:sculk-client", "sculk-client/session-recovery", "sculk-client/checkpoint-file", "rustix/event"]
 
 web = ["live-validation", "dep:axum", "dep:base64", "dep:hyper", "dep:hyper-util", "dep:ring", "dep:rpassword", "dep:subtle", "dep:tempfile", "dep:toml_edit", "dep:zeroize", "rustix/termios"]
 

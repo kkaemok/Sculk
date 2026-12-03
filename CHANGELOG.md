@@ -22,6 +22,9 @@ future improvements. [Account recovery and upgrade notes](docs/recovery.md)
 
 ### Platform and tooling
 
+- Share the CLI command registry with terminal and hosting-panel stdin.
+  Support read-only bot lifecycle controls, script reload, authenticated
+  browser password rotation, one-use console recovery and staged updates.
 - Add verified Linux x86-64 and AArch64 distributions for successful `main`
   builds, with optional startup updates and code-only rollback for Hydrodactyl
   and Pterodactyl deployments.

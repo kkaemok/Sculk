@@ -49,6 +49,61 @@ An unconfigured web panel prints a single-use setup token to the private host
 console. Its ten-minute lifetime is process local. You can also configure the
 administrator from the CLI before the first web start.
 
+## Administrative console
+
+Enter `sculk help` in the **running** process's stdin. The Egg uses its
+server console for stdin. Start the bundled Docker image with `-i` and use
+the attached terminal or `docker attach`. The leading `sculk` identifies an
+administrative line. Quote arguments that contain spaces. The parser accepts
+Unicode and passes no commands through a shell. Stdin EOF leaves web and live
+services running. In offline mode EOF still ends the interactive simulation.
+
+```text
+sculk status
+sculk version
+sculk syntax search "member nickname"
+sculk script check --json
+sculk script reload
+sculk account status
+sculk rooms list
+sculk bot stop
+sculk bot restart
+```
+
+| Command group | Running console behavior |
+| --- | --- |
+| `help`, `version`, `status`, `doctor`, `syntax` | Shared help and read-only diagnostics. |
+| `script list/check/commands/reload` | Inspects the configured scripts and reloads the active program. A failed reload preserves the active program. |
+| `account status/disconnect`, `auth status` | Inspects or disconnects the current account. A terminal-owned live run ends after disconnection. |
+| `auth check/preflight` | The web console uses the saved profile. Network preflight requires `sculk auth preflight --confirm`. |
+| `rooms list/info`, `protocol status/monitor/stats` | Reads verified room information and sanitized protocol diagnostics for the existing process. Web room data comes from the current verified listing. |
+| `bot start [ROOM_ID ...]`, `bot stop/restart` | Controls the web runtime on its existing verified connection. Console starts and restarts are read-only. Restart retains the enabled room scope. |
+| `password status/set/reset` | Reports panel password state and directs setup or changes to the browser. |
+| `update check/apply` | For managed native Linux deployments. Checks for an update or stages a verified release for the next restart without switching the running executable. |
+| `init`, `run ...`, `web`, `panel-release launch/rollback/resume` | Use the native CLI or hosting panel for these process and release boundaries. The internal release probe remains packaging-only. |
+
+A fresh KakaoTalk login, device registration, live test writes and write
+approval still use the owner-authorized browser or dedicated native CLI flow.
+The running console operates on one already verified account. Standalone
+terminal invocations do not attach to a separate running process. Use its
+stdin for runtime-scoped operations. Treat access to the hosting console as
+administrative access.
+
+### Change the administrator password while running
+
+In the browser, open **Configuration → Administrator password** and enter
+the current and new administrator passwords. Successful changes replace the
+verifier atomically and expire the administrator browser session and any
+outstanding setup token. Sign in with the new password. The existing verified
+KakaoTalk account is separate.
+
+If locked out, enter `sculk password reset` in the private server console.
+It prints a five-minute, single-use **setup token**. Reload the sign-in page,
+select **Use an administrator reset token**, and enter the token and a new
+administrator password. With no configured administrator, `sculk password set`
+issues a fresh token for the initial setup screen. Keep console logs private
+while the token is valid. Keep all passwords in the browser password fields.
+
 ### Manage the administrator password locally
 
 Run these commands as the same OS user that runs the web panel. They resolve
@@ -88,7 +143,7 @@ docker run --rm -it --log-driver=none \
 
 For a managed Docker deployment, use `-i` and `panel password set --stdin`
 with input piped from the secret provider. Keep the panel stopped until the
-helper exits. [한국어 Hydrodactyl 안내](../deploy/hydrodactyl/README.md#cli에서-관리자-비밀번호-설정)
+helper exits. [한국어 Hydrodactyl 안내](../deploy/hydrodactyl/README.md#중지-상태에서-cli로-관리자-비밀번호-설정)
 
 The browser uses an expiring SameSite=Strict, HttpOnly cookie. HTTPS uses the
 `__Host-sculk` name and Secure flag. A new login rotates the cookie and revokes

@@ -96,6 +96,22 @@ async function run() {
       }
       return (performance.now() - start) / 20;
     });
+    await page.locator('[data-view="configuration"]').click();
+    await page.locator('details:has(#change-password) summary').click();
+    const replacement = crypto.randomBytes(24).toString("hex");
+    const changePassword = page.locator("#change-password");
+    await changePassword.locator('[name="current"]').fill(password);
+    await changePassword.locator('[name="password"]').fill(replacement);
+    // Administrator authentication has a shared one-second attempt interval.
+    await page.waitForTimeout(1050);
+    await changePassword.locator('button[type="submit"]').click();
+    await page.locator("#gate").waitFor({ state: "visible" });
+    assert.equal((await context.cookies()).filter(cookie => cookie.name === "sculk-local").length, 0);
+    assert.equal(await changePassword.locator('[name="password"]').inputValue(), "");
+    await page.waitForTimeout(1050);
+    await page.locator('#login [name="password"]').fill(replacement);
+    await page.locator("#login-button").click();
+    await page.locator("#shell").waitFor({ state: "visible" });
     await page.locator("#logout").click();
     await page.locator("#gate").waitFor({ state: "visible" });
     assert.equal((await context.cookies()).filter(cookie => cookie.name === "sculk-local").length, 0);

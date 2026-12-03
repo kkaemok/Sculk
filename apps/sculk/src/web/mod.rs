@@ -1,4 +1,5 @@
 //! Same-origin, optional native administration. No bot work is driven by HTTP polling.
+mod console;
 mod files;
 pub(crate) use files::Folder;
 pub(super) mod password;
@@ -11,7 +12,7 @@ mod tests;
 use self::{
     files::{script_name, Files},
     security::{Admin, Denial, Origin},
-    session::{Coordinator, Request as Operation, PROFILE},
+    session::{Controller, Coordinator, Request as Operation, PROFILE},
 };
 use crate::{config::Configuration, Host, Result};
 use axum::{
@@ -157,7 +158,14 @@ pub(super) fn launch(path: &Path) -> Result<ExitCode> {
                     *setup
                 );
             }
-            serve(listener, state, cancel).await?;
+            let console_state = state.clone();
+            let server = tokio::runtime::Handle::current();
+            let console = crate::admin_command::spawn(move |input| {
+                console::run(console_state, input, server)
+            })?;
+            let result = serve(listener, state, cancel).await;
+            console.send_replace(true);
+            result?;
             Ok(ExitCode::SUCCESS)
         })
 }
@@ -244,6 +252,13 @@ async fn dispatch(
 struct LoginBody {
     password: Zeroizing<String>,
     setup: Option<Zeroizing<String>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PasswordChange {
+    current: Zeroizing<String>,
+    password: Zeroizing<String>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -401,7 +416,7 @@ async fn route(state: Arc<State>, request: Request) -> Api<Response> {
             "/app.js" => return Ok(asset("text/javascript; charset=utf-8", SCRIPT)),
             "/api/bootstrap" => {
                 return Ok(
-                    Json(json!({"setup_required":state.admin.bootstrap_required()}))
+                    Json(json!({"setup_required":state.admin.bootstrap_required(),"recovery_available":state.admin.recovery_available()}))
                         .into_response(),
                 )
             }
@@ -422,11 +437,7 @@ async fn route(state: Arc<State>, request: Request) -> Api<Response> {
         })
         .await
         .map_err(|_| ApiError::internal())?
-        .map_err(|error| match error {
-            Denial::Invalid => ApiError::denied(),
-            Denial::Busy | Denial::Limited => ApiError::limited(),
-            Denial::Storage => ApiError::internal(),
-        })?;
+        .map_err(admin_error)?;
         if let Some(principal) = state.admin.check(&login.token, None) {
             if let Some(job) = state.coordinator.get() {
                 job.claim_verified(principal.epoch);
@@ -485,6 +496,29 @@ async fn route(state: Arc<State>, request: Request) -> Api<Response> {
         .try_lock()
         .map_err(|_| ApiError::conflict("another-management-change-is-in-progress"))?;
     let result = match path.as_str() {
+        "/api/password/change" => {
+            let input: PasswordChange = parse(request).await?;
+            let worker = state.clone();
+            tokio::task::spawn_blocking(move || {
+                worker.admin.change_password(
+                    &worker.files.private,
+                    user.epoch,
+                    &input.current,
+                    &input.password,
+                )
+            })
+            .await
+            .map_err(|_| ApiError::internal())?
+            .map_err(admin_error)?;
+            if let Some(job) = state.coordinator.get() {
+                job.cancel_untransferred(user.epoch);
+            }
+            return Ok((
+                [(header::SET_COOKIE, state.origin.cookie("", 0))],
+                Json(json!({"ok":true})),
+            )
+                .into_response());
+        }
         "/api/logout" => {
             let _: Confirm = parse(request).await?;
             state.admin.revoke(user.epoch);
@@ -702,46 +736,7 @@ async fn route(state: Arc<State>, request: Request) -> Api<Response> {
         }
         "/api/runtime/start" => {
             let input: Activate = parse(request).await?;
-            if !input.confirm || (input.trigger.is_some() && !input.writes) {
-                return Err(ApiError::bad("explicit-runtime-consent-required"));
-            }
-            if input.trigger.as_ref().is_some_and(|text| {
-                text.trim().is_empty() || text.len() > 4096 || text.contains(['\n', '\r', '\0'])
-            }) {
-                return Err(ApiError::bad("invalid-controlled-command"));
-            }
-            let job = job(&state)?;
-            if input.writes
-                && (!state
-                    .runtime_config()
-                    .is_ok_and(|config| config.live.enable_write)
-                    || session::pending_test(&state.files).unwrap_or(true))
-            {
-                return Err(ApiError::conflict("operator-write-policy-denied"));
-            }
-            let rooms = match input.rooms {
-                Some(rooms) if (1..=16).contains(&rooms.len()) => rooms
-                    .iter()
-                    .map(|id| {
-                        id.parse::<i64>()
-                            .ok()
-                            .and_then(|id| RoomId::new(id).ok())
-                            .ok_or_else(|| ApiError::bad("invalid-room-scope"))
-                    })
-                    .collect::<Api<Vec<_>>>()?,
-                Some(_) => return Err(ApiError::bad("invalid-room-scope")),
-                None => vec![job
-                    .room()
-                    .ok_or_else(|| ApiError::conflict("configure-a-selected-room-first"))?],
-            };
-            job.enqueue(
-                user.epoch,
-                Operation::Activate {
-                    writes: input.writes,
-                    trigger: input.trigger,
-                    rooms,
-                },
-            )?;
+            activate_runtime(&state, Controller::Browser(user.epoch), input)?;
             json!({"started":true})
         }
         "/api/runtime/room" => {
@@ -876,11 +871,63 @@ fn runtime_failure(error: &sculk_auth_client::Failure) -> &'static str {
     }
 }
 
+fn activate_runtime(state: &State, controller: Controller, input: Activate) -> Api<()> {
+    if !input.confirm || (input.trigger.is_some() && !input.writes) {
+        return Err(ApiError::bad("explicit-runtime-consent-required"));
+    }
+    if input.trigger.as_ref().is_some_and(|text| {
+        text.trim().is_empty() || text.len() > 4096 || text.contains(['\n', '\r', '\0'])
+    }) {
+        return Err(ApiError::bad("invalid-controlled-command"));
+    }
+    let job = job(state)?;
+    if input.writes
+        && (!state
+            .runtime_config()
+            .is_ok_and(|config| config.live.enable_write)
+            || session::pending_test(&state.files).unwrap_or(true))
+    {
+        return Err(ApiError::conflict("operator-write-policy-denied"));
+    }
+    let rooms = match input.rooms {
+        Some(rooms) if (1..=16).contains(&rooms.len()) => rooms
+            .iter()
+            .map(|id| {
+                id.parse::<i64>()
+                    .ok()
+                    .and_then(|id| RoomId::new(id).ok())
+                    .ok_or_else(|| ApiError::bad("invalid-room-scope"))
+            })
+            .collect::<Api<Vec<_>>>()?,
+        Some(_) => return Err(ApiError::bad("invalid-room-scope")),
+        None => vec![job
+            .room()
+            .ok_or_else(|| ApiError::conflict("configure-a-selected-room-first"))?],
+    };
+    job.enqueue_as(
+        controller,
+        Operation::Activate {
+            writes: input.writes,
+            trigger: input.trigger,
+            rooms,
+        },
+    )?;
+    Ok(())
+}
+
 fn job(state: &State) -> Api<Arc<session::Job>> {
     state
         .coordinator
         .get()
         .ok_or_else(|| ApiError::conflict("no-account-operation"))
+}
+
+fn admin_error(error: Denial) -> ApiError {
+    match error {
+        Denial::Invalid => ApiError::denied(),
+        Denial::Busy | Denial::Limited => ApiError::limited(),
+        Denial::Storage => ApiError::internal(),
+    }
 }
 
 fn confirm(value: Confirm) -> Api<()> {

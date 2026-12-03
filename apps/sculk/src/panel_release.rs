@@ -2,7 +2,7 @@
 use crate::Result;
 use reqwest::{redirect, Client, Response};
 use ring::digest::{Context, SHA256};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{
     env,
     fs::{self, File, OpenOptions},
@@ -69,6 +69,59 @@ pub(super) fn run(args: &[&str]) -> Result<ExitCode> {
     }
 }
 
+pub(super) async fn console_update(apply: bool) -> Result<()> {
+    // Filesystem hashing and executable probes are isolated from the bot's
+    // heartbeat scheduler, including when the panel uses a one-thread runtime.
+    tokio::task::spawn_blocking(move || {
+        if rustix::process::geteuid().is_root() {
+            return Err("run update commands as the non-root panel user".into());
+        }
+        let store = Store::open(Path::new(".sculk"))?;
+        let policy = Policy::from_env();
+        if !policy.official || policy.channel != "main" || !policy.pin.is_empty() {
+            return Err("updates require the official main channel without a commit pin".into());
+        }
+        if apply && store.held()? {
+            return Err("resume updates while stopped before staging another release".into());
+        }
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        runtime.block_on(async {
+            tokio::time::timeout(NETWORK_BUDGET, stage_update(&store, &GitHub::new()?, apply))
+                .await
+                .map_err(|_| "update check timed out")?
+        })
+    })
+    .await?
+}
+
+async fn stage_update(store: &Store<'_>, github: &GitHub, apply: bool) -> Result<()> {
+    let _stage = apply.then(|| store.lock_named("stage.lock")).transpose()?;
+    let current = store.current()?;
+    let arch = host_arch()?;
+    let Some(candidate) = github.candidate(&current, None, arch).await? else {
+        println!("Sculk is current at {current}.");
+        return Ok(());
+    };
+    if apply {
+        github.install(store, &current, arch, &candidate).await?;
+        let commit = candidate.commit.clone();
+        store.save_stage(&Staged {
+            from: current,
+            commit: candidate.commit,
+            artifact: candidate.artifact,
+        })?;
+        println!("Verified {commit} staged for the next restart.");
+    } else {
+        println!(
+            "Verified update available: {} (installed {current}).",
+            candidate.commit
+        );
+    }
+    Ok(())
+}
+
 #[derive(Default)]
 struct Policy {
     auto: bool,
@@ -112,10 +165,16 @@ async fn startup(
         )
         .await
         .map_err(|_| "pinned release download timed out")??;
-    } else if policy.auto && policy.official && policy.channel == "main" {
+    } else if policy.official && policy.channel == "main" {
         // A single bounded attempt. No retry or runtime restart is triggered here.
         let update = async {
-            if !store.held()? {
+            if store.held()? {
+                return Ok(());
+            }
+            if store.activate_staged(current)? {
+                return Ok(());
+            }
+            if policy.auto {
                 connect()?
                     .update(store, current, None, host_arch()?)
                     .await?;
@@ -146,6 +205,10 @@ impl<'a> Store<'a> {
     }
 
     fn lock(&self) -> Result<File> {
+        self.lock_named("startup.lock")
+    }
+
+    fn lock_named(&self, name: &str) -> Result<File> {
         let lock = OpenOptions::new()
             .read(true)
             .write(true)
@@ -154,7 +217,7 @@ impl<'a> Store<'a> {
             .custom_flags(
                 (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32,
             )
-            .open(self.root.join("startup.lock"))?;
+            .open(self.root.join(name))?;
         if !lock.metadata()?.is_file() {
             return Err("invalid panel startup lock".into());
         }
@@ -248,13 +311,66 @@ impl<'a> Store<'a> {
         Ok(())
     }
 
+    fn save_stage(&self, stage: &Staged) -> Result<()> {
+        let mut file = tempfile::NamedTempFile::new_in(self.root)?;
+        serde_json::to_writer(file.as_file_mut(), stage)?;
+        file.as_file().sync_all()?;
+        file.persist(self.root.join("staged.json"))?;
+        File::open(self.root)?.sync_all()?;
+        Ok(())
+    }
+
+    fn activate_staged(&self, current: &str) -> Result<bool> {
+        if !self.root.join("staged.json").try_exists()? {
+            return Ok(false);
+        }
+        let _stage = self.lock_named("stage.lock")?;
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(
+                (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32,
+            )
+            .open(self.root.join("staged.json"))?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() || metadata.len() > 4096 {
+            return Err("invalid staged release metadata".into());
+        }
+        let staged: Staged = serde_json::from_reader(file.take(4096))?;
+        if staged.from != current {
+            self.clear_stage()?;
+            return Ok(false);
+        }
+        if !(64..=BINARY_LIMIT).contains(&staged.artifact.bytes)
+            || !hex(&staged.artifact.sha256, 64)
+        {
+            return Err("invalid staged artifact limits".into());
+        }
+        let binary = self.release(&staged.commit)?.join("sculk");
+        staged.artifact.verify(&binary)?;
+        host_arch()?.probe(&binary, &staged.commit)?;
+        self.activate(current, &staged.commit)?;
+        self.clear_stage()?;
+        Ok(true)
+    }
+
+    fn clear_stage(&self) -> Result<()> {
+        match fs::remove_file(self.root.join("staged.json")) {
+            Ok(()) => File::open(self.root)?.sync_all()?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        Ok(())
+    }
+
     fn rollback(&self) -> Result<String> {
+        let _stage = self.lock_named("stage.lock")?;
         let current = self.current()?;
         let previous = self.link("previous")?;
         if previous == current {
             return Err("no distinct previous release is installed".into());
         }
         self.hold(true)?;
+        self.clear_stage()?;
         self.activate(&current, &previous)?;
         Ok(previous)
     }
@@ -387,7 +503,21 @@ struct Manifest {
     aarch64: Artifact,
 }
 
-#[derive(Deserialize)]
+struct Candidate {
+    name: String,
+    commit: String,
+    artifact: Artifact,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Staged {
+    from: String,
+    commit: String,
+    artifact: Artifact,
+}
+
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Artifact {
     sha256: String,
@@ -460,6 +590,20 @@ impl GitHub {
         pin: Option<&str>,
         arch: Arch,
     ) -> Result<()> {
+        let _stage = store.lock_named("stage.lock")?;
+        if let Some(candidate) = self.candidate(current, pin, arch).await? {
+            self.install(store, current, arch, &candidate).await?;
+            store.activate(current, &candidate.commit)?;
+        }
+        Ok(())
+    }
+
+    async fn candidate(
+        &self,
+        current: &str,
+        pin: Option<&str>,
+        arch: Arch,
+    ) -> Result<Option<Candidate>> {
         let pin_filter = pin.map_or_else(String::new, |pin| format!("&head_sha={pin}"));
         let runs: Runs = self
             .metadata(&format!(
@@ -468,7 +612,8 @@ impl GitHub {
             .await?;
         let run = runs
             .workflow_runs
-            .first()
+            .into_iter()
+            .next()
             .ok_or("no verified main distribution was found")?;
         if run.path != WORKFLOW
             || run.event != "push"
@@ -484,7 +629,7 @@ impl GitHub {
             return Err("release workflow provenance did not match".into());
         }
         if run.head_sha == current {
-            return Ok(());
+            return Ok(None);
         }
         if pin.is_none() {
             // GitHub includes the changed files only on page 1. Only the
@@ -527,15 +672,34 @@ impl GitHub {
             return Err("invalid distribution artifact limits".into());
         }
 
+        Ok(Some(Candidate {
+            name,
+            commit: run.head_sha,
+            artifact,
+        }))
+    }
+
+    async fn install(
+        &self,
+        store: &Store<'_>,
+        current: &str,
+        arch: Arch,
+        candidate: &Candidate,
+    ) -> Result<()> {
+        let Candidate {
+            name,
+            commit,
+            artifact,
+        } = candidate;
         let releases = store.root.join("releases");
-        let target = releases.join(&run.head_sha);
+        let target = releases.join(commit);
         if target.symlink_metadata().is_ok() {
-            let binary = store.release(&run.head_sha)?.join("sculk");
+            let binary = store.release(commit)?.join("sculk");
             artifact.verify(&binary)?;
-            arch.probe(&binary, &run.head_sha)?;
-            return store.activate(current, &run.head_sha);
+            arch.probe(&binary, commit)?;
+            return Ok(());
         }
-        // Only the launcher holding startup.lock can stage a release. Bound
+        // The shared stage lock excludes another download. Bound
         // abandoned downloads to one staging area across abrupt termination.
         let pending = releases.join(".pending");
         match pending.symlink_metadata() {
@@ -547,10 +711,10 @@ impl GitHub {
         fs::DirBuilder::new().mode(0o700).create(&pending)?;
         let stage = tempfile::tempdir_in(&pending)?;
         let binary = stage.path().join("sculk");
-        self.download(&name, arch, &artifact, &binary).await?;
+        self.download(name, arch, artifact, &binary).await?;
         artifact.verify(&binary)?;
         fs::set_permissions(&binary, fs::Permissions::from_mode(0o700))?;
-        arch.probe(&binary, &run.head_sha)?;
+        arch.probe(&binary, commit)?;
         let launcher = stage.path().join("start");
         fs::copy(store.release(current)?.join("start"), &launcher)?;
         File::open(&binary)?.sync_all()?;
@@ -559,7 +723,7 @@ impl GitHub {
         fs::rename(stage.path(), target)?;
         File::open(&pending)?.sync_all()?;
         File::open(&releases)?.sync_all()?;
-        store.activate(current, &run.head_sha)
+        Ok(())
     }
 
     async fn download(
