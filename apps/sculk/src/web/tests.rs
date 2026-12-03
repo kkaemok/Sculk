@@ -487,7 +487,10 @@ fn panel_egg_matches_install_script_and_has_no_credential_variables() {
     ))
     .unwrap();
     assert_eq!(egg["meta"]["version"], "PTDL_v2");
-    assert_eq!(egg["startup"], "exec ./.sculk/current/start");
+    assert_eq!(
+        egg["startup"],
+        "if [ -x ./.sculk/launcher ]; then exec ./.sculk/launcher panel-release launch; fi; exec ./.sculk/current/start"
+    );
     assert_eq!(egg["config"]["stop"], "^C");
     assert_eq!(
         egg["scripts"]["installation"]["script"],
@@ -501,6 +504,14 @@ fn panel_egg_matches_install_script_and_has_no_credential_variables() {
         let name = variable["env_variable"].as_str().unwrap();
         !name.contains("PASSWORD") && !name.contains("SECRET") && !name.contains("TOKEN")
     }));
+    for (name, default) in [
+        ("SCULK_AUTO_UPDATE", "true"),
+        ("SCULK_UPDATE_CHANNEL", "main"),
+    ] {
+        assert!(egg["variables"].as_array().unwrap().iter().any(|variable| {
+            variable["env_variable"] == name && variable["default_value"] == default
+        }));
+    }
 }
 
 #[tokio::test]

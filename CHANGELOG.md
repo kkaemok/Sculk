@@ -22,6 +22,9 @@ future improvements. [Account recovery and upgrade notes](docs/recovery.md)
 
 ### Platform and tooling
 
+- Add verified Linux x86-64 and AArch64 distributions for successful `main`
+  builds, with optional startup updates and code-only rollback for Hydrodactyl
+  and Pterodactyl deployments.
 - Add local web administrator password setup, reset and status commands, with
   hidden terminal input and explicit stdin support. Changes use the existing
   verifier and ownership lock while the web panel is stopped.

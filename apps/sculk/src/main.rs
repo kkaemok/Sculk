@@ -4,6 +4,8 @@ mod http;
 #[cfg(all(unix, feature = "live-validation"))]
 mod live;
 mod offline_schedule;
+#[cfg(all(target_os = "linux", feature = "web"))]
+mod panel_release;
 mod storage;
 #[cfg(all(unix, feature = "web"))]
 mod web;
@@ -151,6 +153,8 @@ fn cli(args: Vec<String>) -> Result<ExitCode> {
             syntax(action, options)?;
         }
         ["script", "list"] => list(&Host::load(path)?.script_paths()?),
+        #[cfg(all(target_os = "linux", feature = "web"))]
+        ["panel-release", options @ ..] => return panel_release::run(options),
         ["panel", "password", "--help" | "-h"] => println!("{PANEL_PASSWORD_HELP}"),
         ["panel", "password", options @ ..] => {
             #[cfg(all(unix, feature = "web"))]
