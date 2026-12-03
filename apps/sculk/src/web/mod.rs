@@ -1,6 +1,7 @@
 //! Same-origin, optional native administration. No bot work is driven by HTTP polling.
 mod files;
 pub(crate) use files::Folder;
+pub(super) mod password;
 mod security;
 mod session;
 pub(crate) use session::send_runtime_test;

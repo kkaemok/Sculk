@@ -22,6 +22,9 @@ future improvements. [Account recovery and upgrade notes](docs/recovery.md)
 
 ### Platform and tooling
 
+- Add local web administrator password setup, reset and status commands, with
+  hidden terminal input and explicit stdin support. Changes use the existing
+  verifier and ownership lock while the web panel is stopped.
 - Add optional native web management with administrator bootstrap, signed-out
   startup, browser account and device approval, staged room and message tests,
   and shared runtime activation and recovery.

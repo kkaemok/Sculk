@@ -162,24 +162,38 @@ impl Folder {
     }
 }
 
-impl Files {
-    pub fn open(root: &Path, scripts: &Path) -> Result<Self> {
-        use std::os::unix::fs::DirBuilderExt;
-        let private_path = std::path::absolute(root.join("private"))?;
-        match std::fs::DirBuilder::new().mode(0o700).create(&private_path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(error.into()),
+impl Folder {
+    pub(super) fn private(root: &Path, create: bool) -> Result<Option<Self>> {
+        let root = Self::open(root)?;
+        if create {
+            match fs::mkdirat(&root.0, "private", Mode::RUSR | Mode::WUSR | Mode::XUSR) {
+                Ok(()) => root.0.sync_all()?,
+                Err(rustix::io::Errno::EXIST) => {}
+                Err(error) => return Err(error.into()),
+            }
         }
-        let private = Folder::open(&private_path)?;
+        let private = match fs::openat(
+            &root.0,
+            "private",
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(fd) => Self(fd.into()),
+            Err(rustix::io::Errno::NOENT) if !create => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
         let metadata = private.0.metadata()?;
         if metadata.uid() != rustix::process::geteuid().as_raw()
             || metadata.permissions().mode() & 0o077 != 0
         {
             return Err("web private directory must be owned by Sculk and mode 0700".into());
         }
+        Ok(Some(private))
+    }
+
+    pub(super) fn lock_web(&self) -> Result<File> {
         let lock: File = fs::openat(
-            &private.0,
+            &self.0,
             "web.lock",
             OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
             Mode::RUSR | Mode::WUSR,
@@ -193,7 +207,22 @@ impl Files {
         {
             return Err("unsafe web ownership lock".into());
         }
-        lock.try_lock().map_err(|_| "web state is already in use")?;
+        match lock.try_lock() {
+            Ok(()) => Ok(lock),
+            Err(std::fs::TryLockError::WouldBlock) => Err(
+                "web state is in use. Stop the web panel and finish any other password change first."
+                    .into(),
+            ),
+            Err(std::fs::TryLockError::Error(error)) => Err(error.into()),
+        }
+    }
+}
+
+impl Files {
+    pub fn open(root: &Path, scripts: &Path) -> Result<Self> {
+        let private_path = std::path::absolute(root.join("private"))?;
+        let private = Folder::private(root, true)?.ok_or("web private directory is unavailable")?;
+        let lock = private.lock_web()?;
         Ok(Self {
             scripts: Arc::new(Folder::open(&root.join(scripts))?),
             private,

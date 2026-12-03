@@ -18,6 +18,8 @@ use zeroize::Zeroizing;
 const ROUNDS: NonZeroU32 = NonZeroU32::new(600_000).unwrap();
 const BOOT_TTL: Duration = Duration::from_secs(600);
 const ADMIN_FILE: &str = "web-admin.json";
+const VERIFIER_LIMIT: usize = 1024;
+pub(super) const PASSWORD_MAX_BYTES: usize = 256;
 
 pub(super) fn token() -> Result<String> {
     let mut bytes = Zeroizing::new([0u8; 32]);
@@ -160,6 +162,23 @@ struct StoredPassword {
 }
 
 impl StoredPassword {
+    fn load(folder: &Folder) -> Result<Option<Self>> {
+        let bytes = match folder.read(ADMIN_FILE, VERIFIER_LIMIT) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let password: Self =
+            serde_json::from_slice(&bytes).map_err(|_| "invalid private administrator verifier")?;
+        if password.version != 1
+            || password.salt.len() != 64
+            || !password.salt.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            return Err("unsupported private administrator verifier".into());
+        }
+        Ok(Some(password))
+    }
+
     fn create(password: &str) -> Result<Self> {
         let salt = token()?;
         let mut verifier = [0u8; 32];
@@ -187,6 +206,38 @@ impl StoredPassword {
         )
         .is_ok()
     }
+
+    fn store(folder: &Folder, password: &str, replace: bool) -> Result<Self> {
+        if !valid_password(password) {
+            return Err(
+                "administrator password must be 14–256 UTF-8 bytes without control characters"
+                    .into(),
+            );
+        }
+        let stored = Self::create(password)?;
+        folder.atomic(ADMIN_FILE, &serde_json::to_vec(&stored)?, replace)?;
+        Ok(stored)
+    }
+}
+
+fn valid_password(password: &str) -> bool {
+    (14..=PASSWORD_MAX_BYTES).contains(&password.len()) && !password.chars().any(char::is_control)
+}
+
+pub(super) fn password_configured(folder: &Folder) -> Result<bool> {
+    Ok(StoredPassword::load(folder)?.is_some())
+}
+
+// The caller holds the same ownership lock as the web panel. Check existing
+// file safety before replacing it, including during recovery from invalid JSON.
+pub(super) fn replace_password(folder: &Folder, password: &str) -> Result<()> {
+    let replace = match folder.read(ADMIN_FILE, VERIFIER_LIMIT) {
+        Ok(_) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => return Err(error.into()),
+    };
+    StoredPassword::store(folder, password, replace)?;
+    Ok(())
 }
 
 struct Session {
@@ -229,14 +280,7 @@ pub(super) enum Denial {
 
 impl Admin {
     pub fn open(folder: &Folder, minutes: u64) -> Result<(Self, Option<Zeroizing<String>>)> {
-        let (password, setup, reveal) = if folder.exists(ADMIN_FILE)? {
-            let password: StoredPassword = serde_json::from_slice(&folder.read(ADMIN_FILE, 1024)?)?;
-            if password.version != 1
-                || password.salt.len() != 64
-                || !password.salt.bytes().all(|byte| byte.is_ascii_hexdigit())
-            {
-                return Err("unsupported private administrator verifier".into());
-            }
+        let (password, setup, reveal) = if let Some(password) = StoredPassword::load(folder)? {
             (Some(password), None, None)
         } else {
             let token = Zeroizing::new(token()?);
@@ -294,9 +338,7 @@ impl Admin {
             };
             (state.password.clone(), bootstrap)
         };
-        let acceptable =
-            (14..=256).contains(&password.len()) && !password.chars().any(char::is_control);
-        let result = if !acceptable {
+        let result = if !valid_password(password) {
             Err(Denial::Invalid)
         } else if let (Some(stored), None) = (&stored, setup) {
             if stored.matches(password) {
@@ -305,11 +347,8 @@ impl Admin {
                 Err(Denial::Invalid)
             }
         } else if bootstrap && stored.is_none() {
-            StoredPassword::create(password)
-                .and_then(|value| {
-                    folder.atomic(ADMIN_FILE, &serde_json::to_vec(&value)?, false)?;
-                    Ok(Some(value))
-                })
+            StoredPassword::store(folder, password, false)
+                .map(Some)
                 .map_err(|_| Denial::Storage)
         } else {
             Err(Denial::Invalid)
@@ -398,6 +437,73 @@ fn token_for_csrf() -> std::result::Result<String, Denial> {
 mod tests {
     use super::*;
     use crate::web::files::Files;
+
+    #[test]
+    fn existing_verifier_accepts_its_password_and_replacement_revokes_the_session() {
+        let root = tempfile::tempdir().unwrap();
+        let folder = Folder::private(root.path(), true).unwrap().unwrap();
+        let owner = folder.lock_web().unwrap();
+        let legacy = br#"{"version":1,"salt":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","verifier":[42,182,185,168,247,27,227,165,51,76,138,151,65,217,183,208,62,230,109,228,175,69,133,192,174,245,251,138,126,252,19,132]}"#;
+        folder.atomic(ADMIN_FILE, legacy, false).unwrap();
+        let (admin, setup) = Admin::open(&folder, 5).unwrap();
+        assert!(setup.is_none());
+        assert!(matches!(
+            admin.authenticate(&folder, "incorrect fixture password", None),
+            Err(Denial::Invalid)
+        ));
+        admin.state.lock().unwrap().next_attempt = Instant::now();
+        let session = admin
+            .authenticate(&folder, "legacy fixture password", None)
+            .ok()
+            .unwrap();
+        assert!(admin.check(&session.token, None).is_some());
+        drop(admin);
+        drop(owner);
+
+        let owner = folder.lock_web().unwrap();
+        replace_password(&folder, "replacement fixture password").unwrap();
+        drop(owner);
+        let _owner = folder.lock_web().unwrap();
+        let (admin, setup) = Admin::open(&folder, 5).unwrap();
+        assert!(setup.is_none());
+        assert!(admin.check(&session.token, None).is_none());
+        assert!(matches!(
+            admin.authenticate(&folder, "legacy fixture password", None),
+            Err(Denial::Invalid)
+        ));
+        admin.state.lock().unwrap().next_attempt = Instant::now();
+        assert!(admin
+            .authenticate(&folder, "replacement fixture password", None)
+            .is_ok());
+    }
+
+    #[test]
+    fn initial_password_from_disk_invalidates_an_outstanding_setup_token() {
+        let root = tempfile::tempdir().unwrap();
+        let folder = Folder::private(root.path(), true).unwrap().unwrap();
+        let owner = folder.lock_web().unwrap();
+        let (admin, token) = Admin::open(&folder, 5).unwrap();
+        assert!(admin.bootstrap_required());
+        let token = token.unwrap();
+        drop(admin);
+        drop(owner);
+
+        let owner = folder.lock_web().unwrap();
+        replace_password(&folder, "initial fixture password").unwrap();
+        drop(owner);
+        let _owner = folder.lock_web().unwrap();
+        let (admin, setup) = Admin::open(&folder, 5).unwrap();
+        assert!(setup.is_none());
+        assert!(!admin.bootstrap_required());
+        assert!(matches!(
+            admin.authenticate(&folder, "initial fixture password", Some(&token)),
+            Err(Denial::Invalid)
+        ));
+        admin.state.lock().unwrap().next_attempt = Instant::now();
+        assert!(admin
+            .authenticate(&folder, "initial fixture password", None)
+            .is_ok());
+    }
 
     #[test]
     fn only_exact_https_proxy_host_and_origin_are_admitted() {

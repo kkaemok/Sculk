@@ -1768,6 +1768,7 @@ dependencies = [
  "rcgen",
  "reqwest",
  "ring",
+ "rpassword",
  "rusqlite",
  "rustix",
  "sculk-auth-client",
