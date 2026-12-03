@@ -16,6 +16,27 @@ executable uses standard Linux system libraries and bundled SQLite. The owner
 probe needs a system CA store. Use a build host with the same architecture and
 a compatible Ubuntu release if compiling on a 1 GiB instance is impractical.
 
+## Upgrade the account-session release
+
+Build a verified `main` commit using the command above. Stop `sculk.service`
+before installing the replacement binary. Preserve `/etc/sculk`, the configured
+device identity and its adjacent `.recovery.json` ledger, and `/var/lib/sculk`
+with the room checkpoints and SQLite state. Use the configured paths if your
+installation places that state elsewhere. Keep owner and permission settings
+in the backup and leave current checkpoints in place during a code rollback.
+
+~~~sh
+sudo systemctl stop sculk.service
+sudo install -m 0755 target/release/sculk /usr/local/bin/sculk
+sudo -u sculk sculk --config /etc/sculk/sculk.toml doctor
+sudo -u sculk sculk auth check /etc/sculk/private/auth.json
+~~~
+
+These checks are local. For an authorized live restart, use `start-sculk` from
+an administrator terminal as described below. A new process needs fresh owner
+approval. A latched account rejection or revocation survives installation and
+requires investigation before another attempt. [Recovery](recovery.md)
+
 ## Private configuration
 
 For a first installation, build from the checkout and create the dedicated

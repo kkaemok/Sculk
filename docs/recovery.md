@@ -103,6 +103,15 @@ The historical 900-second fallback is an admission bound only. Reaching it
 while already connected does not consume the attempt budget. The ledger only
 charges a connection after the credential decision and before the dial stage.
 
+### Future work
+
+Secure credential persistence across process and host restarts requires an
+explicitly enrolled secret store and a separate restore policy. The native
+runtime currently keeps credentials in process memory and checks the durable
+intervention ledger on the next approved start. Isolation from synchronous
+addon code is a separate runtime change. Cooperative or asynchronous handlers
+can yield to the existing heartbeat task.
+
 ## The processing boundary
 
 A room cursor is a nonnegative exact BSON Int64; zero is an initial query. Log IDs
