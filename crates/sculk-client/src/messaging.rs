@@ -543,14 +543,14 @@ pub struct Events {
     packets: broadcast::Receiver<crate::Event>,
     state: watch::Receiver<State>,
     connection: watch::Receiver<crate::ConnectionState>,
-    deadline: Instant,
+    deadline: Option<Instant>,
 }
 impl Events {
     pub(crate) fn new(
         packets: broadcast::Receiver<crate::Event>,
         state: watch::Receiver<State>,
         connection: watch::Receiver<crate::ConnectionState>,
-        deadline: Instant,
+        deadline: Option<Instant>,
     ) -> Self {
         Self {
             packets,
@@ -564,7 +564,10 @@ impl Events {
     /// must decide how to reconcile the gap. No handler runs inside the driver.
     pub async fn recv(&mut self, mut cancel: watch::Receiver<bool>) -> Result<Event, ReceiveError> {
         loop {
-            if self.deadline <= Instant::now() {
+            if self
+                .deadline
+                .is_some_and(|deadline| deadline <= Instant::now())
+            {
                 return Err(ReceiveError::Expired);
             }
             match &*self.state.borrow_and_update() {
@@ -579,7 +582,7 @@ impl Events {
             }
             tokio::select! { biased;
                 _ = crate::recovery::cancelled(&mut cancel) => return Err(ReceiveError::Cancelled),
-                _ = tokio::time::sleep_until(self.deadline) => return Err(ReceiveError::Expired),
+                _ = crate::session::wait_for_deadline(self.deadline) => return Err(ReceiveError::Expired),
                 changed = self.state.changed() => { if changed.is_err() { return Err(ReceiveError::Inactive); } },
                 changed = self.connection.changed() => { if changed.is_err() { return Err(ReceiveError::Inactive); } },
                 result = self.packets.recv() => return match result {

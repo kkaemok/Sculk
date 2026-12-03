@@ -1,5 +1,26 @@
 # Performance record
 
+## Account lifecycle transport — 2026-12-03
+
+Compare `e1d7656` with the revised client using
+`cargo bench -p sculk-client --bench transport --locked --no-run` in separate
+build directories. On the same x86-64 Linux worker with Rust 1.100.0, the two
+executables alternated for 20 measured runs after one warm-up. Both used the
+same two allowed CPU cores. Each sample completes 16,000 synthetic in-memory
+request/response pairs.
+
+| Runtime | Baseline median pairs/s | Updated median pairs/s | Change |
+| --- | ---: | ---: | ---: |
+| Current thread | 782,131 | 756,961 | −3.2% |
+| Two Tokio worker threads | 546,673 | 555,190 | +1.6% |
+
+Individual sample ranges overlapped in both runtime modes. These measurements
+cover the raw request path. The account adds one heartbeat every 30 seconds
+inside the existing session monitor and durable state writes only on account
+operations or terminal decisions. This benchmark does not measure provider,
+production OpenChat, or deployment-specific latency.
+[Verification](verification.md)
+
 ## Optional web management — 2026-11-29
 
 Two locked x86-64 release builds used the same source and default release

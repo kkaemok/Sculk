@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+### Account session stabilization
+
+- Keep authenticated connections independent of room activation, script reload,
+  and the web administrator cookie. A healthy transport can move between the
+  web probe and the bot without logging in again.
+- Run one bounded heartbeat per authenticated transport. Distinguish half-open
+  connections, revocation, invalid protocol traffic, expiration, and rejection.
+- Share account ownership and bounded recovery across the native CLI and web,
+  including a private recovery circuit that survives process restarts.
+- Apply the fallback age for undated credentials to new LOGINLIST admission.
+  Existing verified connections remain active. Keep provider-reported expiry,
+  explicit age limits, and one eligible renewal per credential generation.
+- Preserve raw SDK event delivery and allow the managed SDK room to recover
+  after a heartbeat timeout. Preserve terminal revocation through cleanup.
+
+Restart-safe secret storage and synchronous addon isolation remain separate
+future improvements. [Account recovery and upgrade notes](docs/recovery.md)
+
+### Platform and tooling
+
 - Add optional native web management with administrator bootstrap, signed-out
   startup, browser account and device approval, staged room and message tests,
   and shared runtime activation and recovery.

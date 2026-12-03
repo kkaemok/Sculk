@@ -33,6 +33,13 @@ fn policy() -> RetryPolicy {
     }
 }
 async fn setup(capacity: usize, lease: Duration) -> (Session, Peer) {
+    setup_with_heartbeat(capacity, lease, None).await
+}
+async fn setup_with_heartbeat(
+    capacity: usize,
+    lease: Duration,
+    heartbeat: Option<Duration>,
+) -> (Session, Peer) {
     let (settings, acceptor) = support::tls_pair();
     let (a, b) = tokio::io::duplex(32768);
     let (_tx, cancel) = watch::channel(false);
@@ -51,6 +58,9 @@ async fn setup(capacity: usize, lease: Duration) -> (Session, Peer) {
         acceptor.accept(b)
     );
     let mut session = session.unwrap();
+    if let Some(interval) = heartbeat {
+        session.set_heartbeat(interval).unwrap();
+    }
     session
         .authenticate_with(
             AccessToken::new(
@@ -404,4 +414,33 @@ async fn expiry_requires_intervention_and_does_not_reauthenticate() {
         Err(managed::Error::Intervention)
     ));
     room.shutdown().await;
+}
+
+#[tokio::test]
+async fn sdk_managed_room_can_reconnect_after_an_unanswered_heartbeat() {
+    let (first, mut peer) =
+        setup_with_heartbeat(8, Duration::from_secs(60), Some(Duration::from_secs(1))).await;
+    let (second, mut next_peer) = setup(8, Duration::from_secs(60)).await;
+    tokio::time::pause();
+    let (_stop, cancel) = watch::channel(false);
+    let (mut room, _) = state(Budget::default());
+    let mut first = Some(first);
+    room.reconnect(policy(), Duration::from_secs(1), cancel.clone(), || {
+        std::future::ready(Ok(first.take().unwrap()))
+    })
+    .await
+    .unwrap();
+    let ping = peer.next().await.unwrap().unwrap();
+    assert_eq!(ping.command.as_str(), "PING");
+    assert!(peer.next().await.is_none_or(|frame| frame.is_err()));
+    room.retire().await.unwrap_err();
+    let mut second = Some(second);
+    room.reconnect(policy(), Duration::from_secs(1), cancel, || {
+        std::future::ready(Ok(second.take().expect("exactly one replacement")))
+    })
+    .await
+    .unwrap();
+    assert_eq!(room.generation(), 2);
+    room.shutdown_checked().await.unwrap();
+    assert!(next_peer.next().await.is_none());
 }

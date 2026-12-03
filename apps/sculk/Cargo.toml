@@ -38,6 +38,7 @@ rusqlite = { version = "0.41", features = ["bundled"] }
 rustix = { version = "1", features = ["fs", "process"] }
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 tempfile = "3"
 sculk-client = { workspace = true, features = ["messaging"] }
 futures-util.workspace = true

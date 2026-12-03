@@ -84,6 +84,7 @@ pub struct Connector {
     options: Options,
     owner: Arc<Semaphore>,
     monitor: Option<crate::monitor::Monitor>,
+    heartbeat: Option<Duration>,
     #[cfg(feature = "messaging")]
     sequence: std::sync::Arc<std::sync::atomic::AtomicI64>,
 }
@@ -136,6 +137,7 @@ impl Connector {
             options,
             owner: Arc::new(Semaphore::new(1)),
             monitor: None,
+            heartbeat: None,
             #[cfg(feature = "messaging")]
             sequence: std::sync::Arc::new(std::sync::atomic::AtomicI64::new(-1)),
         })
@@ -149,6 +151,20 @@ impl Connector {
     /// Collect bounded headers and transport statistics for future generations.
     pub fn monitor(&mut self, monitor: crate::monitor::Monitor) {
         self.monitor = Some(monitor);
+    }
+
+    /// Whether a connection attempt or session still owns the connector.
+    pub fn is_owned(&self) -> bool {
+        self.owner.available_permits() == 0
+    }
+
+    /// Configure a single transport heartbeat for future authenticated sessions.
+    pub fn heartbeat(&mut self, interval: Duration) -> Result<(), Error> {
+        if !(Duration::from_secs(1)..=Duration::from_secs(300)).contains(&interval) {
+            return Err(Error::Config);
+        }
+        self.heartbeat = Some(interval);
+        Ok(())
     }
 
     /// Use an already authorized credential for this profile and stable device.
@@ -181,6 +197,7 @@ impl Connector {
                 (
                     Some(self.profile),
                     self.monitor.as_ref().map(|monitor| monitor.next()),
+                    self.heartbeat,
                 ),
             )
             .await?;

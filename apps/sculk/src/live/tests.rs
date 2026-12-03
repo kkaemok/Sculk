@@ -29,6 +29,14 @@ pub(super) async fn connect_pair(
     cancel: watch::Receiver<bool>,
     lease: Duration,
 ) -> (Session, Peer) {
+    connect_pair_with_heartbeat(cancel, lease, None).await
+}
+
+async fn connect_pair_with_heartbeat(
+    cancel: watch::Receiver<bool>,
+    lease: Duration,
+    interval: Option<Duration>,
+) -> (Session, Peer) {
     let (settings, acceptor) = tls_support::tls_pair();
     let (left, right) = tokio::io::duplex(8192);
     let (guest, server) = tokio::join!(
@@ -46,6 +54,9 @@ pub(super) async fn connect_pair(
         acceptor.accept(right),
     );
     let mut guest = guest.unwrap();
+    if let Some(interval) = interval {
+        guest.set_heartbeat(interval).unwrap();
+    }
     let mut peer = Framed::new(server.unwrap(), LocoCodec::default());
     let (authorized, ()) = tokio::join!(
         guest.authenticate_with(
@@ -996,4 +1007,110 @@ fn new_room_directories_are_stable_and_independent() {
     drop(State::open(second, &b, true, 1, None).unwrap());
     assert_eq!(State::scoped_directory(first, &root).unwrap(), a);
     assert_eq!(State::scoped_directory(second, &root).unwrap(), b);
+}
+
+#[tokio::test]
+async fn heartbeat_remains_independent_of_a_blocked_room_handler() {
+    let (stop, cancel) = watch::channel(false);
+    let (session, mut peer) = connect_pair_with_heartbeat(
+        cancel.clone(),
+        Duration::from_secs(180),
+        Some(Duration::from_secs(30)),
+    )
+    .await;
+    tokio::time::pause();
+    let mut state_rx = session.subscribe();
+    let room_id = RoomId::new(ROOM).unwrap();
+    let state = State::probe(room_id);
+    let room = Room::new(room_id, 32, managed::Budget::default(), &state.staged).unwrap();
+    let mut bot = Bot::new(Default::default()).unwrap();
+    let working = Arc::new(Notify::new());
+    let ready = working.clone();
+    let release = Arc::new(Notify::new());
+    let wait = release.clone();
+    bot.on(EventKind::Message, move |_| {
+        let ready = ready.clone();
+        let wait = wait.clone();
+        async move {
+            ready.notify_one();
+            wait.notified().await;
+            Ok(())
+        }
+    })
+    .unwrap();
+    let progress = Progress::default();
+    let mut session = Some(session);
+    let runner = Runner::new(bot, room, state, &progress, cancel, None, None);
+    let (result, ()) = tokio::join!(
+        runner.run(|| std::future::ready(Ok(session.take().expect("one login only")))),
+        async {
+            watermark(&mut peer, 0).await;
+            push(&mut peer, 1, 0).await;
+            working.notified().await;
+            for _ in 0..2 {
+                let ping = receive(&mut peer, "PING").await;
+                peer.send(packet(ping.id, "PING", doc! {})).await.unwrap();
+                assert_eq!(
+                    *state_rx.borrow_and_update(),
+                    TransportSessionState::Authenticated
+                );
+            }
+            release.notify_one();
+            stop.send_replace(true);
+            assert!(peer.next().await.is_none());
+        }
+    );
+    result.unwrap();
+}
+
+#[tokio::test]
+async fn compiled_script_wait_does_not_delay_heartbeat() {
+    let (stop, cancel) = watch::channel(false);
+    let (mut session, mut peer) = connect_pair_with_heartbeat(
+        cancel.clone(),
+        Duration::from_secs(30),
+        Some(Duration::from_secs(1)),
+    )
+    .await;
+    tokio::time::pause();
+    let room_id = RoomId::new(ROOM).unwrap();
+    let state = State::probe(room_id);
+    let room = Room::new(room_id, 32, managed::Budget::default(), &state.staged).unwrap();
+    let bot = Compiler::new(Limits { handler_time: Duration::from_secs(3), ..Limits::default() })
+        .compile(&[Source { filename: "wait.sculk", text: "command ping:\n    trigger:\n        wait 1500 milliseconds\n        reply \"Finished\"\n" }])
+        .unwrap().install(Bot::new(Default::default()).unwrap()).unwrap();
+    let progress = Progress::default();
+    let mut runner = Runner::new(
+        bot,
+        room,
+        state,
+        &progress,
+        cancel,
+        Some("!ping"),
+        Some(Duration::from_millis(1)),
+    );
+    let (result, ()) = {
+        let shared = Arc::new(session);
+        let result = tokio::join!(runner.run_on(&shared), async {
+            watermark(&mut peer, 0).await;
+            push(&mut peer, 1, 0).await;
+            let ping = receive(&mut peer, "PING").await;
+            peer.send(packet(ping.id, "PING", doc! {})).await.unwrap();
+            let write = receive(&mut peer, "WRITE").await;
+            assert_eq!(write.document().unwrap().get_str("msg"), Ok("Finished"));
+            peer.send(packet(
+                write.id,
+                "WRITE",
+                doc! {"chatId":ROOM,"logId":2_i64,"sendAt":11_i64},
+            ))
+            .await
+            .unwrap();
+        });
+        session = Arc::try_unwrap(shared).ok().unwrap();
+        result
+    };
+    result.unwrap();
+    assert_eq!(runner.health.writes, 1);
+    stop.send_replace(true);
+    session.disconnect_checked().await.unwrap();
 }

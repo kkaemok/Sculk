@@ -167,7 +167,7 @@ pub(crate) fn prepare(
 pub(crate) async fn run(
     setups: Vec<RunSetup>,
     authorized: &Authorized,
-    initial: Session,
+    slot: &mut Option<Session>,
     control: RunControl<'_>,
     rooms: Rooms,
     test_dir: &crate::web::Folder,
@@ -203,113 +203,41 @@ pub(crate) async fn run(
         runner.best_effort_live = group.control.best_effort_live;
         group.runners.push(runner);
     }
-    let mut next = Some(initial);
-    let mut reconnects = 0;
     loop {
-        if group.stopping() {
-            return Ok(());
-        }
-        let session = if let Some(initial) = next.take() {
-            initial
-        } else {
-            let policy = RetryPolicy {
-                attempts: 3,
-                initial: Duration::from_secs(1),
-                maximum: Duration::from_secs(8),
-            };
-            let result = sculk_client::recovery::connect_with_retry(
-                policy,
-                group.control.cancel.clone(),
-                || async {
-                    match tokio::time::timeout(
-                        Duration::from_secs(65),
-                        authorized.connect_persistent(
-                            group.control.progress,
-                            group.control.cancel.clone(),
-                        ),
-                    )
-                    .await
-                    {
-                        Ok(Ok(session)) => Ok(session),
-                        Ok(Err(error)) => Err(managed::classify(error)),
-                        Err(_) => Err(AttemptError::Permanent(connect::Error::Timeout)),
-                    }
-                },
-            )
-            .await;
-            match result {
-                Ok(session) => session,
-                Err(AttemptError::Cancelled) => return Ok(()),
-                Err(AttemptError::Transient(_)) => {
-                    group.status("reconnecting");
-                    let mut cancel = group.control.cancel.clone();
-                    tokio::select! {
-                        _ = wait_cancel(&mut cancel) => return Ok(()),
-                        _ = tokio::time::sleep(Duration::from_secs(30)) => {}
-                    }
-                    continue;
-                }
-                Err(AttemptError::Permanent(error)) => return Err(error.into()),
-                Err(_) => return Err(RuntimeError::RecoveryLimit.into()),
-            }
-        };
-        let stable_since = Instant::now();
+        let session = slot.take().ok_or(RuntimeError::Shutdown)?;
         let shared = Arc::new(session);
         group.generation += 1;
         let result = group.drive(shared.clone()).await;
-        let failed_stage = group.control.progress.stage.get();
         group.rooms.set_active(Vec::new());
         for runner in &mut group.runners {
             runner.room.detach_shared();
         }
         let mut session = Arc::try_unwrap(shared).map_err(|_| RuntimeError::Shutdown)?;
-        let closed = matches!(
-            tokio::time::timeout(Duration::from_secs(6), session.disconnect_checked()).await,
-            Ok(Ok(()))
-        );
-        if closed {
-            group.control.progress.completed(Stage::Shutdown);
+        let Some(reason) = session_loss(&session) else {
+            group.status("stopped");
+            *slot = Some(session);
+            return result;
+        };
+        let (_, final_loss) = close_session(&mut session, group.control.progress).await;
+        let reason = final_loss.unwrap_or(reason);
+        let retry = authorized.record_loss(&reason)?;
+        if result.as_ref().err().is_some_and(uncertain_write) {
+            return result;
         }
-        match result {
-            Ok(()) if closed => {
-                group.status("closed");
-                group.control.progress.stage.set(Stage::Complete);
-                return Ok(());
-            }
-            Ok(()) => return Err(RuntimeError::Shutdown.into()),
-            Err(error) => {
-                let recover = error
-                    .downcast_ref::<managed::Error>()
-                    .is_some_and(recoverable)
-                    || error
-                        .downcast_ref::<ReceiveError>()
-                        .is_some_and(|error| matches!(error, ReceiveError::Expired))
-                    || error
-                        .downcast_ref::<RequestError>()
-                        .is_some_and(|error| matches!(error, RequestError::Expired));
-                if !recover {
-                    group.control.progress.stage.set(failed_stage);
-                    return Err(error);
-                }
-                if group.stopping() {
-                    return if closed {
-                        Ok(())
-                    } else {
-                        Err(RuntimeError::Shutdown.into())
-                    };
-                }
-            }
+        if !retry {
+            return Err(reason.into());
         }
-        if stable_since.elapsed() >= Duration::from_secs(60) {
-            reconnects = 0;
+        if group.stopping() {
+            return result;
         }
-        reconnects = (reconnects + 1).min(6);
-        group.control.progress.stage.set(Stage::Recovery);
         group.status("reconnecting");
-        let mut cancel = group.control.cancel.clone();
-        tokio::select! {
-            _ = wait_cancel(&mut cancel) => return Ok(()),
-            _ = tokio::time::sleep(Duration::from_secs((1_u64 << (reconnects - 1)).min(30))) => {}
+        match authorized
+            .recover(group.control.progress, group.control.cancel.clone())
+            .await
+        {
+            Ok(session) => *slot = Some(session),
+            Err(connect::Error::Cancelled) => return Ok(()),
+            Err(error) => return Err(error.into()),
         }
     }
 }
@@ -430,7 +358,6 @@ impl Group<'_> {
                     .await?;
             }
         }
-        let mut heartbeat = Instant::now() + HEARTBEAT;
         loop {
             self.control.progress.stage.set(Stage::MessageReception);
             let mut cancel = self.control.cancel.clone();
@@ -458,17 +385,6 @@ impl Group<'_> {
                     self.reload().await;
                     continue;
                 },
-                _ = tokio::time::sleep_until(heartbeat) => {
-                    self.runners[0].room.heartbeat(self.control.cancel.clone()).await?;
-                    for runner in &mut self.runners {
-                        if active.contains(&runner.room.room_id()) {
-                            runner.refresh_directory().await;
-                        }
-                    }
-                    heartbeat = Instant::now() + HEARTBEAT;
-                    self.status("healthy");
-                    continue;
-                },
                 item = events.recv(self.control.cancel.clone()) => item,
             };
             match event {
@@ -483,6 +399,7 @@ impl Group<'_> {
                     else {
                         continue;
                     };
+                    runner.refresh_directory().await;
                     let mut observed = runner.room.tracker().observe(&message)?;
                     if !runner.best_effort_live
                         && observed == Observation::New
@@ -604,7 +521,7 @@ mod tests {
     use super::*;
     use crate::live::tests::{connect_pair, program, receive, wait_boundary};
     use bson::doc;
-    use futures_util::SinkExt;
+    use futures_util::{SinkExt, StreamExt};
     use sculk_protocol::{Command, Packet};
 
     #[tokio::test]
@@ -746,5 +663,26 @@ mod tests {
         for runner in &mut group.runners {
             runner.room.detach_shared();
         }
+        // Stopping the last room returns the same socket to the account owner.
+        let mut session = Arc::try_unwrap(shared)
+            .ok()
+            .expect("room handles were detached");
+        assert_eq!(session.state(), TransportSessionState::Authenticated);
+        let (_alive, read_cancel) = watch::channel(false);
+        let (result, ()) = tokio::join!(session.room_watermark(first, read_cancel), async {
+            let request = receive(&mut peer, "CHATINFO").await;
+            peer.send(packet(
+                request.id,
+                "CHATINFO",
+                doc! {
+                    "chatInfo":{"chatId":first.get(),"lastLogId":1_i64}
+                },
+            ))
+            .await
+            .unwrap();
+        });
+        assert_eq!(result.unwrap().map(MessageId::get), Some(1));
+        session.disconnect_checked().await.unwrap();
+        assert!(peer.next().await.is_none());
     }
 }

@@ -54,6 +54,23 @@ pub enum ConnectionState {
     /// Peer, protocol or bounded-write failure terminated the stream.
     Lost,
 }
+#[derive(Clone, Copy)]
+pub(crate) enum TransportFailure {
+    Revoked,
+    Protocol,
+}
+
+#[derive(Default)]
+struct SessionSignals {
+    control_enabled: std::sync::atomic::AtomicBool,
+    reason: std::sync::OnceLock<TransportFailure>,
+}
+
+struct DriverState {
+    status: watch::Sender<ConnectionState>,
+    session: std::sync::Arc<SessionSignals>,
+}
+
 /// Bounded resource and timing settings.
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -149,6 +166,8 @@ pub struct Client {
     tx: mpsc::Sender<Control>,
     events: broadcast::Sender<Event>,
     state: watch::Receiver<ConnectionState>,
+    #[cfg(feature = "secure-session")]
+    session: std::sync::Arc<SessionSignals>,
     timeout: Duration,
     #[allow(dead_code)] // Sender lifetime also signals final Client drop.
     stop: watch::Sender<bool>,
@@ -198,11 +217,15 @@ impl Client {
         let (events, _) = broadcast::channel(config.events);
         let (state_tx, state) = watch::channel(ConnectionState::Connected);
         let (stop, stopped) = watch::channel(false);
+        let session = std::sync::Arc::new(SessionSignals::default());
         tokio::spawn(drive(
             stream,
             rx,
             events.clone(),
-            state_tx,
+            DriverState {
+                status: state_tx,
+                session: session.clone(),
+            },
             config.clone(),
             stopped,
             monitor,
@@ -211,6 +234,8 @@ impl Client {
             tx,
             events,
             state,
+            #[cfg(feature = "secure-session")]
+            session,
             timeout: config.request_timeout,
             stop,
         })
@@ -218,6 +243,16 @@ impl Client {
     /// Current transport state; separately observe changes with `connection_state`.
     pub fn state(&self) -> ConnectionState {
         self.state.borrow().clone()
+    }
+    #[cfg(feature = "secure-session")]
+    pub(crate) fn transport_failure(&self) -> Option<TransportFailure> {
+        self.session.reason.get().copied()
+    }
+    #[cfg(feature = "secure-session")]
+    pub(crate) fn enable_session_control(&self) {
+        self.session
+            .control_enabled
+            .store(true, std::sync::atomic::Ordering::Release);
     }
     /// Reliable latest-state channel, separate from optional packet diagnostics.
     pub fn connection_state(&self) -> watch::Receiver<ConnectionState> {
@@ -285,7 +320,7 @@ async fn drive<S>(
     stream: S,
     mut rx: mpsc::Receiver<Control>,
     events: broadcast::Sender<Event>,
-    state: watch::Sender<ConnectionState>,
+    state: DriverState,
     config: Config,
     mut stopped: watch::Receiver<bool>,
     monitor: Option<monitor::Observer>,
@@ -365,10 +400,19 @@ async fn drive<S>(
                             monitor.record(packet.command, (0, packet.body().len() + sculk_protocol::HEADER_LEN),
                                 monitor::Status::Event, None, (pending.len(), rx.len()));
                         }
+                        // A push revokes this connection, never a room membership.
+                        if packet.command.as_str() == "KICKOUT"
+                            && state.session.control_enabled.load(std::sync::atomic::Ordering::Acquire)
+                        {
+                            let _ = state.session.reason.set(TransportFailure::Revoked);
+                            break ConnectionState::Lost;
+                        }
                         let _ = events.send(Event::UnmatchedPacket(packet));
                     }
                 }
-                _ => break ConnectionState::Lost,
+                Some(Err(sculk_protocol::Error::Io(error))) if error.kind() == std::io::ErrorKind::InvalidData => { let _ = state.session.reason.set(TransportFailure::Protocol); break ConnectionState::Lost; },
+                None | Some(Err(sculk_protocol::Error::Io(_) | sculk_protocol::Error::Truncated)) => break ConnectionState::Lost,
+                Some(Err(_)) => { let _ = state.session.reason.set(TransportFailure::Protocol); break ConnectionState::Lost; },
             },
             _ = time::sleep_until(deadline) => {
                 expire_requests(&mut pending, monitor.as_ref(), rx.len());
@@ -390,6 +434,14 @@ async fn drive<S>(
         Err(ShutdownError::Closed)
     };
     drop(framed);
+    // Publish the terminal cause before waking pending requests with Closed.
+    state
+        .status
+        .send_replace(if shutdown.is_some() && close_result.is_err() {
+            ConnectionState::Lost
+        } else {
+            end
+        });
     rx.close();
     for (_, p) in pending {
         let _ = p.reply.send(Err(Error::Closed));
@@ -400,11 +452,6 @@ async fn drive<S>(
             let _ = r.reply.send(Err(Error::Closed));
         }
     }
-    state.send_replace(if shutdown.is_some() && close_result.is_err() {
-        ConnectionState::Lost
-    } else {
-        end
-    });
     if let Some(ack) = shutdown {
         let _ = ack.send(close_result);
     }

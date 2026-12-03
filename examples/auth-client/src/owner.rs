@@ -1,11 +1,16 @@
-use crate::{ask, fail, pin_matches, ui, Failure, Progress, Stage};
+use crate::{
+    ask, fail, pin_matches,
+    session_policy::{lock_account, session_intervention, Admission, Intervention},
+    ui, Failure, Progress, Stage,
+};
 use sculk_client::{
     auth::{self, AndroidProfile, Credentials, DeviceIdentity, Limits, Provider},
     connect::{self, Endpoint},
     dial::{ConnectProxy, DirectTcp},
     profile::{Connector, Profile, Settings},
     read_only::RoomId,
-    session::Session,
+    recovery::{connect_with_retry, AttemptError, RetryPolicy},
+    session::{AuthError, Session, State as SessionState},
     tls::{TlsSettings, TrustStore},
     Config,
 };
@@ -259,14 +264,87 @@ impl Drop for ClearChallenge<'_> {
     }
 }
 
+/// Account transport state, independent of web and room lifecycles.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AccountState {
+    Disconnected,
+    Connecting,
+    Authenticated,
+    Recovering,
+    InterventionRequired,
+    Stopped,
+}
+
 /// Owner-approved credentials and the exact route/profile bound to their UUID.
 pub struct Authorized {
     user_id: u64,
     authorization: tokio::sync::Mutex<(Provider, Credentials)>,
+    implicit_token_age: bool,
     device: Zeroizing<String>,
     connector: Connector,
     route: Route,
-    _device_lock: std::fs::File,
+    lease: std::sync::Arc<AccountLease>,
+    attempt: tokio::sync::Mutex<()>,
+    admission: std::sync::Mutex<Admission>,
+    state: watch::Sender<AccountState>,
+}
+
+struct AccountOperation<'a>(&'a Authorized);
+
+impl Drop for AccountOperation<'_> {
+    fn drop(&mut self) {
+        let state = *self.0.state.borrow();
+        if matches!(state, AccountState::Connecting | AccountState::Recovering) {
+            self.0.transition(AccountState::Stopped, "operation-ended");
+        }
+    }
+}
+
+struct AccountLease {
+    _device: std::fs::File,
+    _account: std::fs::File,
+    _email: std::fs::File,
+}
+
+// Retain the account lock until the driver drops the actual socket, including
+// cancellation paths and callers that drop Authorized before the Session.
+struct LeasedSocket {
+    stream: TcpStream,
+    _lease: std::sync::Arc<AccountLease>,
+}
+
+impl tokio::io::AsyncRead for LeasedSocket {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_read(cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for LeasedSocket {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        Pin::new(&mut self.stream).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
 }
 
 impl Prepared {
@@ -426,7 +504,8 @@ impl Prepared {
             total_timeout: Duration::from_secs(60),
             session_lease: Duration::from_secs(86400),
         };
-        let connector = Connector::new(selected, profile.loco_profile(), key, settings)?;
+        let mut connector = Connector::new(selected, profile.loco_profile(), key, settings)?;
+        connector.heartbeat(Duration::from_secs(30))?;
         let prepared = Self {
             config,
             profile,
@@ -586,66 +665,103 @@ impl Prepared {
             DeviceIdentity::load_or_create(&self.config.device_file)?
         };
         let device_lock = lock_device(&self.config.device_file)?;
-        let limits = Limits {
-            token_age: Duration::from_secs(self.config.credential_age_seconds.unwrap_or(900)),
-            ..Limits::default()
-        };
+        let email_key = Zeroizing::new(format!("email:{}", self.config.email.to_lowercase()));
+        let email_lock = lock_account(email_key.as_bytes())?;
+        let account_lock = (self.config.expected_user_id != 0)
+            .then(|| lock_account(self.config.expected_user_id.to_be_bytes()))
+            .transpose()?;
+        let mut admission = Admission::open(&self.config.device_file)?;
+        let mut limits = Limits::default();
+        if let Some(seconds) = self.config.credential_age_seconds {
+            limits.token_age = Duration::from_secs(seconds);
+        }
         let mut provider = if self.config.expected_user_id == 0 {
             Provider::new_discovery(self.profile, identity, limits)?
         } else {
             Provider::new(self.profile, identity, self.config.expected_user_id, limits)?
         };
+        if self.config.credential_age_seconds.is_none() {
+            provider.server_age_limit(Duration::from_secs(86400))?;
+        }
         let email = Zeroizing::new(self.config.email);
         progress.stage.set(Stage::HttpsAuthentication);
-        let mut credentials = match provider
-            .login(&email, &approval.password, cancel.clone())
-            .await?
-        {
-            Some(credentials) => credentials,
-            None if approval.registered_only => {
-                return Err(fail(
-                    "device approval required; use the interactive owner probe",
-                ));
-            }
-            None => {
-                progress.stage.set(Stage::DeviceRegistrationApproval);
-                if !frontend
-                    .approve(cancel.clone())
-                    .await
-                    .map_err(|_| fail("registration approval unavailable or cancelled"))?
-                {
-                    return Err(fail("device registration not approved"));
+        admission.admit(true)?;
+        let account_result: Result<Credentials, Failure> = async {
+            let mut credentials = match provider
+                .login(&email, &approval.password, cancel.clone())
+                .await?
+            {
+                Some(credentials) => credentials,
+                None if approval.registered_only => {
+                    return Err(fail(
+                        "device approval required; use the interactive owner probe",
+                    ));
                 }
-                provider.approve_device_registration()?;
-                progress.completed(Stage::DeviceRegistrationApproval);
-                progress.stage.set(Stage::DeviceChallenge);
-                let challenge = provider
-                    .request_challenge(&email, &approval.password, cancel.clone())
-                    .await?;
-                let clear = ClearChallenge(frontend);
-                frontend
-                    .challenge(challenge.expose_code())
-                    .map_err(|_| fail("cannot display approval code privately"))?;
-                drop(challenge);
-                progress.stage.set(Stage::DeviceConfirmation);
-                provider
-                    .confirm_device(&email, &approval.password, cancel.clone())
-                    .await?;
-                drop(clear);
-                progress.stage.set(Stage::PostRegistrationLogin);
-                provider
-                    .login(&email, &approval.password, cancel.clone())
-                    .await?
-                    .ok_or_else(|| fail("device approval incomplete"))?
+                None => {
+                    progress.stage.set(Stage::DeviceRegistrationApproval);
+                    if !frontend
+                        .approve(cancel.clone())
+                        .await
+                        .map_err(|_| fail("registration approval unavailable or cancelled"))?
+                    {
+                        return Err(fail("device registration not approved"));
+                    }
+                    provider.approve_device_registration()?;
+                    progress.completed(Stage::DeviceRegistrationApproval);
+                    progress.stage.set(Stage::DeviceChallenge);
+                    let challenge = provider
+                        .request_challenge(&email, &approval.password, cancel.clone())
+                        .await?;
+                    let clear = ClearChallenge(frontend);
+                    frontend
+                        .challenge(challenge.expose_code())
+                        .map_err(|_| fail("cannot display approval code privately"))?;
+                    drop(challenge);
+                    progress.stage.set(Stage::DeviceConfirmation);
+                    provider
+                        .confirm_device(&email, &approval.password, cancel.clone())
+                        .await?;
+                    drop(clear);
+                    progress.stage.set(Stage::PostRegistrationLogin);
+                    admission.admit(true)?;
+                    provider
+                        .login(&email, &approval.password, cancel.clone())
+                        .await?
+                        .ok_or_else(|| fail("device approval incomplete"))?
+                }
+            };
+            drop(approval);
+            drop(email);
+            progress.completed(Stage::HttpsAuthentication);
+            if refresh {
+                progress.stage.set(Stage::ExplicitRefresh);
+                credentials = provider.refresh(&credentials, cancel).await?;
+            }
+            Ok(credentials)
+        }
+        .await;
+        let credentials = match account_result {
+            Ok(credentials) => credentials,
+            Err(error) => {
+                if let Some(error) = error.downcast_ref::<auth::Error>() {
+                    use auth::Error::*;
+                    if matches!(
+                        error,
+                        InvalidCredentials(_)
+                            | Rejected(_)
+                            | Http(401 | 403 | 429)
+                            | AccountMismatch
+                    ) {
+                        admission.block(Intervention::Rejected)?;
+                    }
+                }
+                return Err(error);
             }
         };
-        drop(approval);
-        drop(email);
-        progress.completed(Stage::HttpsAuthentication);
-        if refresh {
-            progress.stage.set(Stage::ExplicitRefresh);
-            credentials = provider.refresh(&credentials, cancel).await?;
-        }
+        let account_lock = match account_lock {
+            Some(lock) => lock,
+            None => lock_account(credentials.user_id().to_be_bytes())?,
+        };
         println!(
             "credential-expiry={}",
             if credentials.has_server_expiration() {
@@ -658,10 +774,18 @@ impl Prepared {
         Ok(Authorized {
             user_id: credentials.user_id(),
             authorization: tokio::sync::Mutex::new((provider, credentials)),
+            implicit_token_age: self.config.credential_age_seconds.is_none(),
             device,
             connector: self.connector,
             route: self.route,
-            _device_lock: device_lock,
+            lease: std::sync::Arc::new(AccountLease {
+                _device: device_lock,
+                _account: account_lock,
+                _email: email_lock,
+            }),
+            attempt: tokio::sync::Mutex::new(()),
+            admission: std::sync::Mutex::new(admission),
+            state: watch::channel(AccountState::Disconnected).0,
         })
     }
 }
@@ -707,59 +831,240 @@ impl Authorized {
         self.user_id
     }
 
-    /// Open one verified session with the same in-memory credentials and exact route.
-    /// Reconnection does not call the HTTPS login or registration APIs.
+    /// Observe the latest account transport state, independent of the UI.
+    pub fn subscribe(&self) -> watch::Receiver<AccountState> {
+        self.state.subscribe()
+    }
+
+    fn transition(&self, state: AccountState, outcome: &str) {
+        self.state.send_replace(state);
+        let timestamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        eprintln!(
+            "session timestamp_ms={} state={state:?} outcome={outcome}",
+            timestamp.as_millis()
+        );
+    }
+
+    fn block(&self, intervention: Intervention) -> Result<(), connect::Error> {
+        self.transition(AccountState::InterventionRequired, "circuit-open");
+        self.admission
+            .lock()
+            .map_err(|_| connect::Error::RecoveryStorage)?
+            .block(intervention)
+    }
+
+    /// Account owners use the actual terminal session state, not a room request
+    /// error, to decide whether another connection is admissible.
+    pub fn record_loss(&self, reason: &AuthError) -> Result<bool, connect::Error> {
+        if let Some(intervention) = session_intervention(reason) {
+            self.block(intervention)?;
+            return Ok(false);
+        }
+        let retry = matches!(
+            reason,
+            AuthError::Interrupted | AuthError::HeartbeatTimeout | AuthError::Expired
+        );
+        self.transition(AccountState::Disconnected, reason.category());
+        Ok(retry)
+    }
+
+    /// Record a terminal outcome observed during one-shot validation or cleanup.
+    pub fn record_session_failure(
+        &self,
+        session: &Session,
+    ) -> Result<Option<AuthError>, connect::Error> {
+        let SessionState::Failed(reason) = session.state() else {
+            return Ok(None);
+        };
+        self.record_loss(&reason)?;
+        Ok(Some(reason))
+    }
+
+    /// Open one verified session with the exact approved route and credential.
+    /// The probe never refreshes implicitly.
     pub async fn connect(
         &self,
         progress: &Progress,
         cancel: watch::Receiver<bool>,
     ) -> Result<Session, connect::Error> {
-        let token =
-            self.authorization
-                .lock()
-                .await
-                .1
-                .protocol_token()
-                .map_err(|error| match error {
-                    auth::Error::Expired => connect::Error::Expired,
-                    _ => connect::Error::Config,
-                })?;
-        let session = self
-            .connector
-            .connect(token, &self.device, cancel.clone(), |stage, endpoint| {
-                progress.protocol_enter(stage);
-                println!(
-                    "protocol/{} port={}",
-                    progress.stage.get().label(),
-                    endpoint.port()
-                );
-                self.route.dial_protocol(stage, endpoint, cancel.clone())
-            })
-            .await?;
-        progress.completed(Stage::Loginlist);
-        println!("protocol/account-identity-verified");
-        Ok(session)
+        let _owner = self.claim_operation()?;
+        let _state = AccountOperation(self);
+        self.connect_once(progress, cancel, false).await
     }
 
-    /// Web account lifetime: renew only when the existing credential has
-    /// actually expired. Never save passwords or bypass rejected credentials.
-    pub async fn connect_persistent(
+    fn claim_operation(&self) -> Result<tokio::sync::MutexGuard<'_, ()>, connect::Error> {
+        let guard = self
+            .attempt
+            .try_lock()
+            .map_err(|_| connect::Error::SessionOwned)?;
+        if self.connector.is_owned() {
+            return Err(connect::Error::SessionOwned);
+        }
+        Ok(guard)
+    }
+
+    async fn connect_once(
         &self,
         progress: &Progress,
         cancel: watch::Receiver<bool>,
+        renew: bool,
     ) -> Result<Session, connect::Error> {
-        {
+        if *cancel.borrow() || cancel.has_changed().is_err() {
+            return Err(connect::Error::Cancelled);
+        }
+        self.transition(AccountState::Connecting, "admission");
+        let admission = self
+            .admission
+            .lock()
+            .map_err(|_| connect::Error::RecoveryStorage)?
+            .check_connection();
+        if let Err(error) = admission {
+            self.transition(AccountState::InterventionRequired, "admission-denied");
+            return Err(error);
+        }
+        let token = {
             let mut authorization = self.authorization.lock().await;
             let (provider, credentials) = &mut *authorization;
-            if credentials.expires_at() <= tokio::time::Instant::now() {
+            if renew && credentials.expires_at() <= tokio::time::Instant::now() {
                 progress.stage.set(Stage::ExplicitRefresh);
-                *credentials = provider
-                    .renew_expired(credentials, cancel.clone())
+                if !credentials.has_server_expiration() {
+                    self.transition(
+                        AccountState::InterventionRequired,
+                        "local-admission-expired",
+                    );
+                    return Err(connect::Error::Expired);
+                }
+                match provider.renew_expired(credentials, cancel.clone()).await {
+                    Ok(rotated) => *credentials = rotated,
+                    Err(auth::Error::Cancelled) => return Err(connect::Error::Cancelled),
+                    Err(auth::Error::RefreshUnavailable) => {
+                        self.transition(AccountState::InterventionRequired, "refresh-unavailable");
+                        return Err(connect::Error::Renewal(auth::Error::RefreshUnavailable));
+                    }
+                    Err(error) => {
+                        self.block(Intervention::Credential)?;
+                        return Err(connect::Error::Renewal(error));
+                    }
+                }
+            }
+            let token = if self.implicit_token_age {
+                credentials.protocol_login_token()
+            } else {
+                credentials.protocol_token()
+            };
+            token.map_err(|error| match error {
+                auth::Error::Expired => connect::Error::Expired,
+                _ => connect::Error::Config,
+            })?
+        };
+        if *cancel.borrow() || cancel.has_changed().is_err() {
+            return Err(connect::Error::Cancelled);
+        }
+        self.admission
+            .lock()
+            .map_err(|_| connect::Error::RecoveryStorage)?
+            .admit(false)?;
+        let result = self
+            .connector
+            .connect(token, &self.device, cancel.clone(), |stage, endpoint| {
+                progress.protocol_enter(stage);
+                let cancel = cancel.clone();
+                let lease = self.lease.clone();
+                async move {
+                    self.route
+                        .dial_protocol(stage, endpoint, cancel)
+                        .await
+                        .map(|stream| LeasedSocket {
+                            stream,
+                            _lease: lease,
+                        })
+                }
+            })
+            .await
+            .and_then(|session| match session.state() {
+                SessionState::Failed(reason) => Err(connect::Error::Auth(reason)),
+                _ => Ok(session),
+            });
+        match &result {
+            Ok(_) => {
+                progress.completed(Stage::Loginlist);
+                self.transition(AccountState::Authenticated, "identity-verified");
+            }
+            Err(connect::Error::Cancelled) => self.transition(AccountState::Stopped, "cancelled"),
+            Err(error) if error.is_retryable() => {
+                self.transition(AccountState::Disconnected, "retryable-transport")
+            }
+            Err(connect::Error::Auth(AuthError::Revoked)) => self.block(Intervention::Revoked)?,
+            Err(connect::Error::Rejected(..) | connect::Error::Auth(AuthError::Rejected(_))) => {
+                self.block(Intervention::Rejected)?
+            }
+            Err(
+                connect::Error::Timeout | connect::Error::Auth(_) | connect::Error::Response(_),
+            ) => self.block(Intervention::Protocol)?,
+            Err(_) => self.transition(AccountState::InterventionRequired, "connection-refused"),
+        }
+        result
+    }
+
+    /// Single bounded recovery policy shared by all native runtime frontends.
+    /// The durable account-operation ledger is charged per actual attempt.
+    pub async fn recover(
+        &self,
+        progress: &Progress,
+        mut cancel: watch::Receiver<bool>,
+    ) -> Result<Session, connect::Error> {
+        let _owner = self.claim_operation()?;
+        let _state = AccountOperation(self);
+        self.transition(AccountState::Recovering, "backoff");
+        progress.stage.set(Stage::Recovery);
+        tokio::select! { biased;
+            _ = ui::cancelled(&mut cancel) => return Err(connect::Error::Cancelled),
+            _ = tokio::time::sleep(Duration::from_secs(2)) => {},
+        }
+        match connect_with_retry(
+            RetryPolicy {
+                attempts: 5,
+                initial: Duration::from_secs(2),
+                maximum: Duration::from_secs(16),
+            },
+            cancel.clone(),
+            || async {
+                self.connect_once(progress, cancel.clone(), true)
                     .await
-                    .map_err(|_| connect::Error::Expired)?;
+                    .map_err(|error| {
+                        if matches!(error, connect::Error::Cancelled) {
+                            AttemptError::Cancelled
+                        } else if error.is_retryable() {
+                            AttemptError::Transient(error)
+                        } else {
+                            AttemptError::Permanent(error)
+                        }
+                    })
+            },
+        )
+        .await
+        {
+            Ok(session) => Ok(session),
+            Err(AttemptError::Cancelled) => {
+                self.transition(AccountState::Stopped, "cancelled");
+                Err(connect::Error::Cancelled)
+            }
+            Err(AttemptError::Permanent(error)) => Err(error),
+            Err(_) => {
+                self.block(Intervention::Budget)?;
+                Err(connect::Error::RecoveryRequired)
             }
         }
-        self.connect(progress, cancel).await
+    }
+}
+
+impl Drop for Authorized {
+    fn drop(&mut self) {
+        if *self.state.borrow() != AccountState::InterventionRequired {
+            self.transition(AccountState::Stopped, "owner-released");
+        }
     }
 }
 

@@ -423,6 +423,15 @@ fn persistent_identity_is_private_stable_and_symlink_safe() {
 
 #[tokio::test]
 async fn http_provider_to_tls_booking_gcm_checkin_and_login_exact_account() {
+    http_to_loco(false).await;
+}
+
+#[tokio::test]
+async fn undated_token_admission_expires_without_closing_the_authenticated_connection() {
+    http_to_loco(true).await;
+}
+
+async fn http_to_loco(undated: bool) {
     use crate::{
         connect::{BookingSchema, Endpoint, Options, Protection, Stage},
         records::SecureStream,
@@ -434,7 +443,11 @@ async fn http_provider_to_tls_booking_gcm_checkin_and_login_exact_account() {
     use sculk_protocol::{handshake::ServerKey, secure::GcmRecords, Command, LocoCodec, Packet};
     use std::sync::Arc;
     use tokio_util::codec::Framed;
-    let (base, http) = server(vec![response(0)]).await;
+    let mut response: serde_json::Value = serde_json::from_str(&response(0)).unwrap();
+    if undated {
+        response.as_object_mut().unwrap().remove("expires_in");
+    }
+    let (base, http) = server(vec![response.to_string()]).await;
     let mut provider = provider(base);
     let (_tx, cancel) = watch::channel(false);
     let credentials = provider
@@ -446,7 +459,7 @@ async fn http_provider_to_tls_booking_gcm_checkin_and_login_exact_account() {
         .await
         .unwrap()
         .unwrap();
-    http.await.unwrap();
+    assert_eq!(http.await.unwrap().len(), 1);
     let private = Arc::new(
         rsa::PrivateKey::from_pkcs8_pem(include_str!(
             "../../../../tests/fixtures/synthetic-rsa-private.pem"
@@ -523,7 +536,12 @@ async fn http_provider_to_tls_booking_gcm_checkin_and_login_exact_account() {
                 f.get_mut().write_all(part).await.unwrap();
                 f.get_mut().flush().await.unwrap();
             }
-            let _ = f.next().await;
+            if index == 1 && undated {
+                let ping = f.next().await.unwrap().unwrap();
+                assert_eq!(ping.command.as_str(), "PING");
+                f.send(ping).await.unwrap();
+            }
+            assert!(f.next().await.is_none());
         }));
     }
     let options = Options {
@@ -541,7 +559,11 @@ async fn http_provider_to_tls_booking_gcm_checkin_and_login_exact_account() {
     let mut session = options
         .connect(
             &provider.loco_profile(),
-            credentials.protocol_token().unwrap(),
+            if undated {
+                credentials.protocol_login_token().unwrap()
+            } else {
+                credentials.protocol_token().unwrap()
+            },
             provider.device_uuid(),
             cancel,
             |stage, endpoint| {
@@ -560,7 +582,24 @@ async fn http_provider_to_tls_booking_gcm_checkin_and_login_exact_account() {
         .await
         .unwrap();
     assert_eq!(session.state(), crate::session::State::Authenticated);
-    session.disconnect().await;
+    assert!(streams.is_empty(), "one booking, one checkin and one login");
+    if undated {
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(901)).await;
+        assert_eq!(
+            credentials.protocol_login_token().unwrap_err(),
+            Error::Expired
+        );
+        assert_eq!(session.state(), crate::session::State::Authenticated);
+        assert!(session.message_events().is_ok());
+        assert!(session.message_sender().is_ok());
+        let reply = session
+            .request(crate::session::ping_packet())
+            .await
+            .unwrap();
+        assert_eq!(reply.command.as_str(), "PING");
+    }
+    session.disconnect_checked().await.unwrap();
     booking.await.unwrap();
     for peer in peers {
         peer.await.unwrap();
@@ -571,25 +610,36 @@ async fn interrupted_http_and_stalled_body_never_report_success() {
     for stalled in [false, true] {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut p = provider(format!("http://{}/", listener.local_addr().unwrap()));
-        p.limits.request_timeout = Duration::from_millis(20);
+        let deadline = Duration::from_secs(5);
+        p.limits.request_timeout = deadline;
+        let (finished, release) = tokio::sync::oneshot::channel();
         let task = tokio::spawn(async move {
-            let (mut s, _) = listener.accept().await.unwrap();
+            let (mut socket, _) = listener.accept().await.unwrap();
             let mut buffer = [0; 4096];
-            assert!(s.read(&mut buffer).await.unwrap() > 0);
+            assert!(socket.read(&mut buffer).await.unwrap() > 0);
             if stalled {
-                s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{\"status\":")
+                socket
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{\"status\":")
                     .await
                     .unwrap();
-                tokio::time::sleep(Duration::from_millis(100)).await;
+                // Only begin simulated timing after the local request arrived.
+                tokio::time::pause();
+                tokio::time::advance(deadline).await;
+                release.await.unwrap();
+                tokio::time::resume();
             }
         });
         let (_tx, cancel) = watch::channel(false);
-        let e = p
+        let error = p
             .login("owner@example.invalid", "synthetic-password", cancel)
             .await
-            .err()
-            .unwrap();
-        assert!(matches!(e, Error::Transport | Error::Timeout));
+            .unwrap_err();
+        if stalled {
+            assert_eq!(error, Error::Timeout);
+            finished.send(()).unwrap();
+        } else {
+            assert_eq!(error, Error::Transport);
+        }
         task.await.unwrap();
     }
 }
@@ -896,4 +946,33 @@ async fn persistent_renewal_rotates_only_expired_current_credentials() {
     );
     assert_eq!(p.renew_expired(&c, cancel).await.err(), Some(Error::State));
     assert_eq!(task.await.unwrap().len(), 4);
+}
+
+#[tokio::test]
+async fn provider_reported_expiration_and_unreported_local_cap_are_independent() {
+    for expires_in in [Some(3600), None] {
+        let mut fields =
+            serde_json::json!({"status":0,"userId":USER,"access_token":"synthetic-only"});
+        if let Some(seconds) = expires_in {
+            fields["expires_in"] = seconds.into();
+        }
+        let (base, peer) = server(vec![fields.to_string()]).await;
+        let mut provider = provider(base);
+        provider
+            .server_age_limit(Duration::from_secs(86400))
+            .unwrap();
+        let (_cancel, rx) = watch::channel(false);
+        let credentials = provider
+            .login("test@example.invalid", "synthetic-password", rx)
+            .await
+            .unwrap()
+            .unwrap();
+        let remaining = credentials
+            .expires_at()
+            .saturating_duration_since(Instant::now());
+        let expected = Duration::from_secs(expires_in.unwrap_or(900));
+        assert!(remaining <= expected && remaining > expected - Duration::from_secs(2));
+        assert_eq!(credentials.has_server_expiration(), expires_in.is_some());
+        peer.await.unwrap();
+    }
 }

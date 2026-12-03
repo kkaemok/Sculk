@@ -145,7 +145,7 @@ impl std::fmt::Debug for TextRequest {
 pub struct MessageSender {
     client: crate::Client,
     state: watch::Receiver<State>,
-    deadline: Instant,
+    deadline: Option<Instant>,
     mode: WriteMode,
 }
 
@@ -261,7 +261,7 @@ impl MessageSender {
     pub(crate) fn new(
         client: crate::Client,
         state: watch::Receiver<State>,
-        deadline: Instant,
+        deadline: Option<Instant>,
         mode: WriteMode,
     ) -> Self {
         Self {
@@ -308,7 +308,9 @@ impl MessageSender {
             return Err(SendError::Cancelled);
         }
         if *self.state.borrow() != State::Authenticated
-            || self.deadline <= Instant::now()
+            || self
+                .deadline
+                .is_some_and(|deadline| deadline <= Instant::now())
             || self.client.state() != crate::ConnectionState::Connected
         {
             return Err(SendError::NotSent);
@@ -322,7 +324,7 @@ impl MessageSender {
         let response = tokio::select! {
             biased;
             _ = crate::recovery::cancelled(&mut cancel) => return Err(SendError::Cancelled),
-            result = tokio::time::timeout_at(self.deadline, self.client.request(query)) => result.map_err(|_| SendError::NotSent)?.map_err(|_| SendError::NotSent)?,
+            result = crate::session::within_deadline(self.deadline, self.client.request(query)) => result.map_err(|_| SendError::NotSent)?.map_err(|_| SendError::NotSent)?,
         };
         let link = kick_link(room, &response)?;
         let packet = Packet::from_document(
@@ -334,14 +336,18 @@ impl MessageSender {
         if *cancel.borrow() || cancel.has_changed().is_err() {
             return Err(SendError::Cancelled);
         }
-        if *self.state.borrow() != State::Authenticated || self.deadline <= Instant::now() {
+        if *self.state.borrow() != State::Authenticated
+            || self
+                .deadline
+                .is_some_and(|deadline| deadline <= Instant::now())
+        {
             return Err(SendError::NotSent);
         }
         let response = self.client.submit(packet).map_err(|_| SendError::NotSent)?;
         tokio::select! {
             biased;
             _ = crate::recovery::cancelled(&mut cancel) => Err(SendError::DeliveryUnknown),
-            result = tokio::time::timeout_at(self.deadline, response) => {
+            result = crate::session::within_deadline(self.deadline, response) => {
                 let packet = result.map_err(|_| SendError::TimeoutUnknown)?.map_err(|error| match error {
                     crate::Error::Rejected(n) => SendError::Rejected(i64::from(n as i16)),
                     crate::Error::Timeout => SendError::TimeoutUnknown,
@@ -364,7 +370,9 @@ impl MessageSender {
             return Err(SendError::Cancelled);
         }
         if *self.state.borrow() != State::Authenticated
-            || self.deadline <= Instant::now()
+            || self
+                .deadline
+                .is_some_and(|deadline| deadline <= Instant::now())
             || self.client.state() != crate::ConnectionState::Connected
         {
             return Err(SendError::NotSent);
@@ -377,7 +385,7 @@ impl MessageSender {
         let response = self.client.submit(packet).map_err(|_| SendError::NotSent)?;
         tokio::select! { biased;
             _ = crate::recovery::cancelled(&mut cancel) => Err(SendError::DeliveryUnknown),
-            result = tokio::time::timeout_at(self.deadline, response) => {
+            result = crate::session::within_deadline(self.deadline, response) => {
                 write_outcome(room, client_message_id,
                     result.unwrap_or(Err(crate::Error::Timeout))
                         .map_err(crate::session::RequestError::Transport),

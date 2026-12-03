@@ -274,3 +274,17 @@ preparation for the first real-world milestone, not completion of it.
 Version-2 checkpoint files add accidental-corruption detection. Unprotected version-1
 files now fail closed and require independently verified migration, as described
 in recovery.md; no silent compatibility claim or automatic state rewrite is made.
+
+## Official Channel chatbot transport
+
+Kakao's documented Talk Message API targets the logged-in user's own chat or
+consenting friends in the same service. It does not document access to existing
+OpenChat group streams. Kakao Business's official Channel chatbot Skills send
+HTTP requests to a registered endpoint when a configured block is triggered.
+A future Channel adapter could map the request and response to bounded Sculk
+text events and reply effects, and keep its request identity, permissions and
+credentials separate from LOCO. The official guides examined do not supply a
+Channel-to-OpenChat bridge, open-room member schema, or LOCO renewal contract.
+The Channel adapter remains a separate potential backend and is not implemented.
+[Talk Message REST API](https://developers.kakao.com/docs/en/kakaotalk-message/rest-api) ·
+[Channel chatbot Skills](https://kakaobusiness.gitbook.io/main/tool/chatbot/main_notions/skill)

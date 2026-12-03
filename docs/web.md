@@ -163,9 +163,14 @@ A fresh browser profile can use the bundled public-source RSA reference key, pin
 
 Connection failures are included in sanitized diagnostics and the overview, with typed route denial categories, denied port and numeric server/HTTP status when available. No peer body, address, password or token is exported. CHECKIN uses the actual verified Booking-advertised port (443/995 or unprivileged ports), not a guessed fixed port; the chat port remains 10009. Mixed DNS answers are filtered to eligible public IPv4 addresses before dialing.
 
-Before activation the authenticated probe sends PING immediately and every 20 seconds, including while awaiting room selection or running compatibility checks. The previous fixed ten-minute probe deadline is removed; the management session must still be valid, and actual credential expiration, explicit cancellation or terminal transport failures are honored. Continuous activation retains its existing heartbeat and bounded reconnect policy. The receive test ignores unrelated pushes and non-text messages while requiring a validated fresh text message in the selected room. No unknown write is automatically retried.
+A single account-session monitor sends bounded PINGs before and after bot
+activation. It continues during room selection, compatibility checks and
+asynchronous script work. The authenticated account and the management cookie
+have independent lifetimes. The receive test ignores unrelated pushes and
+non-text messages while requiring a validated fresh text message in the selected
+room. Unknown write outcomes remain fenced. [Recovery](recovery.md)
 
-The overview provides Start/Stop bot, selected-room reply consent, active script filenames and optional test sends. Web activation does not require a manual compatibility attestation; CLI validation policy is unchanged. A failed startup preparation returns to the connected probe. Stopping a runner or a runtime failure returns to the selected room using the existing in-memory authorized account, without a new password login when its credential remains valid. The durable write fence and unresolved test-send protections remain. The runner's TCP connection is closed before a new probe connection is opened; this is not a claim of permanent login or live-tested reconnection.
+The overview provides Start/Stop bot, selected-room reply consent, active script filenames and optional test sends. Web activation does not require a manual compatibility attestation; CLI validation policy is unchanged. A failed startup preparation returns to the connected probe. Stopping a runner or a runtime failure returns to the selected room using the existing in-memory authorized account, without a new password login when its credential remains valid. The durable write fence and unresolved test-send protections remain. The same verified connection returns to the probe when the runner stops while the transport is healthy.
 
 An explicit web Start begins at the selected room's current authenticated CHATINFO watermark if the durable write-attempt boundary is already covered by the committed cursor. Messages received while the bot was stopped are not replayed. Pending write attempts still require strict recovery, and reconnects within the running bot retain the existing history reconciliation. This policy is superseded by the live-only default described below. Failed SYNCMSG parsing reports only known BSON field types, without message text or identifiers.
 
@@ -181,4 +186,8 @@ The Rooms view presents listed account rooms equally, with name, exact ID, membe
 
 Once account identity is verified, closing the browser, signing out, or the administrator cookie expiring does not cancel the account job or the running bot. A fresh administrator login takes over the verified job; previous session review tickets are discarded. Stop bot suspends scripts without disconnecting the account. Disconnect account cancels both. Incomplete authentication and registration still require the original administrator session. Process shutdown and provider-enforced authentication failures can terminate the account connection; no account password is persisted.
 
-During web operation, a known credential expiry can use the provider's refresh token once for each expired credential generation. The renewed token remains account/device-bound; reconnect still verifies the account identity. Recoverable transport failures retry with capped delays while the operator has not stopped the bot. Missing refresh tokens, rejected/ambiguous refreshes, revoked account authorization, identity mismatches and unresolved writes still require intervention. The password and refresh token are not persisted to disk, so restarting the host requires authentication.
+The CLI and web runtimes share the same restart-resistant connection budget.
+Known credential expiry may use the validated provider refresh path once per
+credential generation. An open circuit, account rejection, revocation or a
+failed renewal requires operator intervention. The web job reports stage and
+category without exposing credentials or private server payloads. [Recovery](recovery.md)

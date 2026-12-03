@@ -16,8 +16,7 @@ use sculk_client::{
     auth, connect,
     managed::{self, Room},
     messaging::{Event as Incoming, ReceiveError},
-    recovery::{AttemptError, RetryPolicy},
-    session::{RequestError, Session},
+    session::{AuthError, RequestError, Session, State as TransportSessionState},
     synchronization::{self, Cursor, Observation},
 };
 use state::State;
@@ -35,7 +34,6 @@ use tokio::{
     time::Instant,
 };
 
-const HEARTBEAT: Duration = Duration::from_secs(30);
 const VALIDATION_WINDOW: Duration = Duration::from_secs(90);
 const PAGE_SIZE: u16 = 32;
 
@@ -168,7 +166,6 @@ fn execute(
             setup
                 .run(
                     &authorized,
-                    None,
                     RunControl {
                         progress,
                         cancel,
@@ -331,12 +328,7 @@ impl RunSetup {
         })
     }
 
-    pub async fn run(
-        self,
-        authorized: &Authorized,
-        initial: Option<Session>,
-        control: RunControl<'_>,
-    ) -> Result<()> {
+    fn runner(self, control: RunControl<'_>) -> Result<Runner<'_>> {
         let RunControl {
             progress,
             cancel,
@@ -368,20 +360,52 @@ impl RunSetup {
         runner.health.handlers = self.handlers;
         runner.health.commands = self.commands;
         runner.health.scripts = self.scripts;
-        let mut initial = initial;
+        Ok(runner)
+    }
+
+    pub async fn run(self, authorized: &Authorized, control: RunControl<'_>) -> Result<()> {
+        let progress = control.progress;
+        let cancel = control.cancel.clone();
+        let validation = control.trigger.is_some();
+        let mut runner = self.runner(control)?;
         runner
-            .run(|| {
-                let session = initial.take();
-                let cancel = cancel.clone();
-                async move {
-                    if let Some(session) = session {
-                        Ok(session)
-                    } else {
-                        authorized.connect(progress, cancel).await
+            .drive(
+                |recovery| {
+                    let cancel = cancel.clone();
+                    async move {
+                        if recovery {
+                            authorized.recover(progress, cancel).await
+                        } else {
+                            match authorized.connect(progress, cancel.clone()).await {
+                                Err(error) if !validation && error.is_retryable() => {
+                                    authorized.recover(progress, cancel).await
+                                }
+                                other => other,
+                            }
+                        }
                     }
-                }
-            })
+                },
+                |reason| authorized.record_loss(reason),
+            )
             .await
+    }
+
+    #[cfg(feature = "web")]
+    pub async fn run_attached(
+        self,
+        slot: &mut Option<Session>,
+        control: RunControl<'_>,
+    ) -> Result<()> {
+        let mut runner = self.runner(control)?;
+        let session = Arc::new(slot.take().ok_or(RuntimeError::Shutdown)?);
+        let result = runner.run_on(&session).await;
+        *slot = Some(Arc::try_unwrap(session).map_err(|_| RuntimeError::Shutdown)?);
+        match result {
+            Ok(()) if runner.health.dispatched == 0 => {
+                Err(RuntimeError::ValidationCancelled.into())
+            }
+            other => other,
+        }
     }
 }
 
@@ -418,8 +442,6 @@ pub(super) enum RuntimeError {
     HistoryUnavailable,
     #[error("room history did not cover the last recorded write attempt")]
     UnreconciledWrite,
-    #[error("the room connection repeatedly stopped during recovery")]
-    RecoveryLimit,
     #[error("script dispatch did not complete successfully")]
     Dispatch,
     #[error("the peer rejected the script WRITE with status {0}")]
@@ -447,7 +469,6 @@ impl RuntimeError {
             Self::Continuity => ("room-continuity-unverified", None),
             Self::HistoryUnavailable => ("history-unavailable", None),
             Self::UnreconciledWrite => ("unreconciled-write-boundary", None),
-            Self::RecoveryLimit => ("recovery-limit", None),
             Self::Dispatch => ("script-dispatch-failed", None),
             Self::Rejected(status) => ("write-rejected", Some(*status)),
             Self::UnknownDelivery => ("write-delivery-unknown", None),
@@ -599,160 +620,151 @@ impl<'a> Runner<'a> {
             self.room.generation(), self.health.dispatched, self.health.reconciled, self.health.suppressed, self.health.writes);
     }
 
-    async fn run<F, Fut>(mut self, connector: F) -> Result<()>
+    #[cfg(test)]
+    async fn run<F, Fut>(mut self, mut connector: F) -> Result<()>
     where
         F: FnMut() -> Fut,
         Fut: Future<Output = std::result::Result<Session, connect::Error>>,
     {
-        let result = self.drive(connector).await;
-        let result = if result.is_ok() && self.trigger.is_some() && self.health.dispatched == 0 {
-            Err(RuntimeError::ValidationCancelled.into())
-        } else {
-            result
-        };
-        let failed_stage = self.progress.stage.get();
-        self.progress.stage.set(Stage::Shutdown);
-        let closed =
-            tokio::time::timeout(Duration::from_secs(6), self.room.shutdown_checked()).await;
-        let closed = matches!(closed, Ok(Ok(())));
-        if closed {
-            self.progress.completed(Stage::Shutdown);
-        }
-        self.health(if closed {
-            "closed"
-        } else {
-            "close-unconfirmed"
-        });
-        if result.is_err() {
-            self.progress.stage.set(failed_stage);
-            return result;
-        }
-        if !closed {
-            return Err(RuntimeError::Shutdown.into());
-        }
-        self.progress.stage.set(Stage::Complete);
-        Ok(())
+        self.drive(
+            |_| connector(),
+            |reason| {
+                Ok(matches!(
+                    reason,
+                    AuthError::Interrupted | AuthError::HeartbeatTimeout
+                ))
+            },
+        )
+        .await
     }
 
-    async fn drive<F, Fut>(&mut self, mut connector: F) -> Result<()>
+    async fn drive<F, Fut>(
+        &mut self,
+        mut connect: F,
+        record_loss: impl Fn(&AuthError) -> std::result::Result<bool, connect::Error>,
+    ) -> Result<()>
     where
-        F: FnMut() -> Fut,
+        F: FnMut(bool) -> Fut,
         Fut: Future<Output = std::result::Result<Session, connect::Error>>,
     {
-        let mut reconnects = 0;
-        let mut stable_since = Instant::now();
+        let mut recovery = false;
         loop {
             if self.stopping() {
                 return Ok(());
             }
-            if self.room.generation() != 0 {
-                if self.trigger.is_some() {
-                    return Err(RuntimeError::ValidationInterrupted.into());
-                }
-                if stable_since.elapsed() >= Duration::from_secs(60) {
-                    reconnects = 0;
-                }
-                reconnects += 1;
-                if reconnects > 5 {
-                    return Err(RuntimeError::RecoveryLimit.into());
-                }
-                self.progress.stage.set(Stage::Recovery);
-                self.health("reconnecting");
-                // Drop any still-active peer before reconnecting. Expired
-                // sessions are latched by the manager even when retired.
-                if self.room.retire().await.is_err() {
-                    self.health("previous-close-unconfirmed");
-                }
-                let delay = Duration::from_secs((1 << (reconnects - 1)).min(8));
-                let mut cancel = self.cancel.clone();
-                tokio::select! { biased;
-                    _ = wait_cancel(&mut cancel) => return Ok(()),
-                    _ = tokio::time::sleep(delay) => {},
-                }
-            }
-            let policy = RetryPolicy {
-                attempts: 3,
-                initial: Duration::from_secs(1),
-                maximum: Duration::from_secs(8),
+            let session = match connect(recovery).await {
+                Ok(session) => session,
+                Err(connect::Error::Cancelled) => return Ok(()),
+                Err(error) => return Err(error.into()),
             };
-            if let Err(error) = self
-                .room
-                .reconnect(
-                    policy,
-                    Duration::from_secs(65),
-                    self.cancel.clone(),
-                    &mut connector,
-                )
-                .await
-            {
-                return match error {
-                    managed::Error::Connect(AttemptError::Cancelled) => Ok(()),
-                    managed::Error::Connect(
-                        AttemptError::Transient(error) | AttemptError::Permanent(error),
-                    ) => Err(error.into()),
-                    managed::Error::Intervention => Err(RuntimeError::Intervention.into()),
-                    other => Err(other.into()),
-                };
-            }
-            stable_since = Instant::now();
-            if let Err(error) = self.synchronize().await {
-                if self.stopping() {
-                    return Ok(());
+            let session = Arc::new(session);
+            let result = self.run_on(&session).await;
+            let mut session = Arc::try_unwrap(session).map_err(|_| RuntimeError::Shutdown)?;
+            let failed_stage = self.progress.stage.get();
+            let (closed, loss) = close_session(&mut session, self.progress).await;
+            let retry = loss.as_ref().map(&record_loss).transpose()?;
+            if let Some(reason) = loss {
+                // A failed WRITE still reports its actual result and never replays.
+                if result.as_ref().err().is_some_and(uncertain_write) {
+                    return result;
                 }
-                if error
-                    .downcast_ref::<managed::Error>()
-                    .is_some_and(recoverable)
-                {
+                if retry == Some(false) {
+                    return if reason == AuthError::Expired {
+                        Err(RuntimeError::Intervention.into())
+                    } else {
+                        Err(reason.into())
+                    };
+                }
+                if !self.stopping() {
+                    if self.trigger.is_some() {
+                        return Err(if reason == AuthError::Expired {
+                            RuntimeError::Intervention
+                        } else {
+                            RuntimeError::ValidationInterrupted
+                        }
+                        .into());
+                    }
+                    self.notify(Event::Connection(Connection::Lost {
+                        expired: reason == AuthError::Expired,
+                    }))
+                    .await?;
+                    self.health("reconnecting");
+                    recovery = true;
                     continue;
                 }
-                return Err(error);
             }
-            let adapter = if let Some(interval) = self.interval {
-                Some(Arc::new(SessionOutbound::new(
-                    self.room.text_sender()?,
-                    self.room.room_id(),
-                    interval,
-                )?))
+            if result.is_err() {
+                self.progress.stage.set(failed_stage);
+                return result;
+            }
+            if self.trigger.is_some() && self.health.dispatched == 0 {
+                return Err(RuntimeError::ValidationCancelled.into());
+            }
+            self.health(if closed {
+                "closed"
             } else {
-                None
+                "close-unconfirmed"
+            });
+            if !closed && !self.stopping() {
+                return Err(RuntimeError::Shutdown.into());
+            }
+            self.progress.stage.set(Stage::Complete);
+            return Ok(());
+        }
+    }
+
+    async fn run_on(&mut self, session: &Arc<Session>) -> Result<()> {
+        self.room.subscribe_shared(session.clone())?;
+        let result = self.run_generation().await;
+        self.room.detach_shared();
+        result
+    }
+
+    async fn run_generation(&mut self) -> Result<()> {
+        self.synchronize().await?;
+        let adapter = if let Some(interval) = self.interval {
+            Some(Arc::new(SessionOutbound::new(
+                self.room.text_sender()?,
+                self.room.room_id(),
+                interval,
+            )?))
+        } else {
+            None
+        };
+        self.directory_refresh = None;
+        self.refresh_directory().await;
+        if self.stopping() {
+            return Ok(());
+        }
+        self.health("ready");
+        self.notify(Event::Connection(Connection::State {
+            generation: self.room.generation(),
+            state: SessionState::Authenticated,
+        }))
+        .await?;
+        if self.trigger.is_some() {
+            println!("live/validation-ready: send the authorized command in the selected room");
+        }
+        let deadline = self.trigger.map(|_| Instant::now() + VALIDATION_WINDOW);
+        loop {
+            let message = match self.next(deadline).await? {
+                Next::Stop => return Ok(()),
+                Next::Reconnect => return Err(AuthError::Interrupted.into()),
+                Next::Message(message) => message,
             };
-            self.directory_refresh = None;
             self.refresh_directory().await;
-            if self.stopping() {
+            let echo = self.echoes.contains(&message.id);
+            let chosen = self
+                .trigger
+                .is_none_or(|trigger| message.text() == Some(trigger));
+            if echo || !chosen || message.id.get() <= self.state.attempted.get() {
+                self.acknowledge(&message, false).await?;
+                self.health.suppressed = self.health.suppressed.saturating_add(1);
+                continue;
+            }
+            if self.dispatch(&message, adapter.clone()).await? {
                 return Ok(());
             }
-            self.health("ready");
-            self.notify(Event::Connection(Connection::State {
-                generation: self.room.generation(),
-                state: SessionState::Authenticated,
-            }))
-            .await?;
-            if self.trigger.is_some() {
-                println!("live/validation-ready: send the authorized command in the selected room");
-            }
-            let deadline = self.trigger.map(|_| Instant::now() + VALIDATION_WINDOW);
-            let mut heartbeat = Instant::now() + HEARTBEAT;
-            loop {
-                let message = match self.next(&mut heartbeat, deadline).await? {
-                    Next::Stop => return Ok(()),
-                    Next::Reconnect => break,
-                    Next::Message(message) => message,
-                };
-                let echo = self.echoes.contains(&message.id);
-                let chosen = self
-                    .trigger
-                    .is_none_or(|trigger| message.text() == Some(trigger));
-                if echo || !chosen || message.id.get() <= self.state.attempted.get() {
-                    self.acknowledge(&message, false).await?;
-                    self.health.suppressed = self.health.suppressed.saturating_add(1);
-                    continue;
-                }
-                if self.dispatch(&message, adapter.clone()).await? {
-                    return Ok(());
-                }
-            }
-            self.notify(Event::Connection(Connection::Lost { expired: false }))
-                .await?;
         }
     }
 
@@ -868,7 +880,7 @@ impl<'a> Runner<'a> {
         }
     }
 
-    async fn next(&mut self, heartbeat: &mut Instant, deadline: Option<Instant>) -> Result<Next> {
+    async fn next(&mut self, deadline: Option<Instant>) -> Result<Next> {
         loop {
             self.progress.stage.set(Stage::MessageReception);
             let mut cancel = self.cancel.clone();
@@ -880,19 +892,6 @@ impl<'a> Runner<'a> {
                         self.reload_scripts(reload.config.clone(), reload.directory.clone()).await;
                     }
                     continue;
-                },
-                _ = tokio::time::sleep_until(*heartbeat) => {
-                    match self.room.heartbeat(self.cancel.clone()).await {
-                        Ok(()) => {
-                            *heartbeat = Instant::now() + HEARTBEAT;
-                            self.refresh_directory().await;
-                            self.health("healthy");
-                            continue;
-                        }
-                        Err(_) if self.stopping() => return Ok(Next::Stop),
-                        Err(error) if recoverable(&error) => return Ok(Next::Reconnect),
-                        Err(error) => return Err(error.into()),
-                    }
                 },
                 item = self.room.recv(self.cancel.clone()) => item,
             };
@@ -1194,6 +1193,45 @@ fn script_names(program: &sculk_script::CompiledScripts) -> Vec<String> {
     names.sort();
     names.dedup();
     names
+}
+
+pub(super) fn session_loss(session: &Session) -> Option<AuthError> {
+    match session.state() {
+        TransportSessionState::Failed(reason) => Some(reason),
+        TransportSessionState::Closed => Some(AuthError::Interrupted),
+        _ => None,
+    }
+}
+
+pub(super) fn uncertain_write(error: &sculk_auth_client::Failure) -> bool {
+    matches!(
+        error.downcast_ref::<RuntimeError>(),
+        Some(
+            RuntimeError::UnknownDelivery | RuntimeError::UnreconciledWrite | RuntimeError::Storage
+        )
+    )
+}
+
+pub(super) async fn close_session(
+    session: &mut Session,
+    progress: &Progress,
+) -> (bool, Option<AuthError>) {
+    let before = session_loss(session);
+    let closed = matches!(
+        tokio::time::timeout(Duration::from_secs(6), session.disconnect_checked()).await,
+        Ok(Ok(()))
+    );
+    if closed {
+        progress.completed(Stage::Shutdown);
+    }
+    // A late, explicit terminal signal wins over incidental loss while closing.
+    let loss = match session.state() {
+        TransportSessionState::Failed(
+            reason @ (AuthError::Revoked | AuthError::Protocol | AuthError::Rejected(_)),
+        ) => Some(reason),
+        _ => before,
+    };
+    (closed, loss)
 }
 
 fn recoverable(error: &managed::Error) -> bool {

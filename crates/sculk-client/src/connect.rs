@@ -37,6 +37,16 @@ pub enum Error {
     /// A connection or authenticated session already owns this connector.
     #[error("protocol connector already has a session owner")]
     SessionOwned,
+    /// Owner intervention is required before another account connection.
+    #[error("account recovery circuit is open; operator intervention required")]
+    RecoveryRequired,
+    /// The private recovery ledger could not be read or durably updated.
+    #[error("private account recovery state unavailable")]
+    RecoveryStorage,
+    /// Renewal was refused or could not be confirmed. Never retried automatically.
+    #[cfg(feature = "android-auth")]
+    #[error("credential renewal failed: {0}")]
+    Renewal(#[source] crate::auth::Error),
     /// Invalid caller configuration.
     #[error("invalid connection configuration")]
     Config,
@@ -78,6 +88,28 @@ pub enum Error {
     #[error(transparent)]
     Auth(#[from] AuthError),
 }
+impl Error {
+    /// Retry only transport failures known to occur before LOGINLIST submission.
+    pub fn is_retryable(&self) -> bool {
+        matches!(
+            self,
+            Self::DialIo(
+                _,
+                std::io::ErrorKind::ConnectionRefused
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+                    | std::io::ErrorKind::NotConnected
+                    | std::io::ErrorKind::TimedOut
+                    | std::io::ErrorKind::UnexpectedEof
+                    | std::io::ErrorKind::BrokenPipe
+            ) | Self::Transport(
+                Stage::Booking | Stage::Checkin,
+                crate::Error::Closed | crate::Error::Timeout
+            )
+        )
+    }
+}
+
 /// Validated DNS/IP endpoint. Dialer must additionally enforce its own allowlist.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Endpoint {
@@ -411,8 +443,15 @@ impl Options {
         F: FnMut(Stage, Endpoint) -> Fut,
         Fut: Future<Output = Result<S, std::io::Error>>,
     {
-        self.connect_selected(profile, token, device_uuid, cancel, dial, (None, None))
-            .await
+        self.connect_selected(
+            profile,
+            token,
+            device_uuid,
+            cancel,
+            dial,
+            (None, None, None),
+        )
+        .await
     }
 
     pub(crate) async fn connect_selected<S, F, Fut>(
@@ -422,7 +461,11 @@ impl Options {
         device_uuid: &str,
         mut cancel: watch::Receiver<bool>,
         mut dial: F,
-        selection: (Option<Profile>, Option<crate::monitor::Observer>),
+        selection: (
+            Option<Profile>,
+            Option<crate::monitor::Observer>,
+            Option<Duration>,
+        ),
     ) -> Result<Session, Error>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -430,7 +473,7 @@ impl Options {
         Fut: Future<Output = Result<S, std::io::Error>>,
     {
         self.validate()?;
-        let (profile, monitor) = selection;
+        let (profile, monitor, heartbeat) = selection;
         // Preflight all caller-controlled request fields before any connection.
         device.validate_login(&token, device_uuid)?;
         let expires = token.expires_at();
@@ -493,11 +536,14 @@ impl Options {
                 )
                 .await?;
             let mut session = Session::from_secure_client(chat.0.clone());
+            if let Some(interval) = heartbeat {
+                session.set_heartbeat(interval)?;
+            }
             let packet = device.login_request_for(&token, device_uuid, profile)?;
             let user = token.user_id();
             let lease = self.session_lease;
             session
-                .authenticate_with(
+                .authenticate_loginlist(
                     token,
                     self.stage_timeout,
                     cancellation,
@@ -526,9 +572,25 @@ impl Options {
     ) -> Result<Packet, Error> {
         tokio::time::timeout(self.stage_timeout, client.request(packet))
             .await
-            .map_err(|_| Error::Timeout)?
+            .map_err(|_| Error::Transport(stage, crate::Error::Timeout))?
             .map_err(|error| match error {
                 crate::Error::Rejected(status) => Error::Rejected(stage, i64::from(status as i16)),
+                crate::Error::Closed
+                    if matches!(
+                        client.transport_failure(),
+                        Some(crate::TransportFailure::Revoked)
+                    ) =>
+                {
+                    Error::Auth(AuthError::Revoked)
+                }
+                crate::Error::Closed
+                    if matches!(
+                        client.transport_failure(),
+                        Some(crate::TransportFailure::Protocol)
+                    ) =>
+                {
+                    Error::Response(stage)
+                }
                 other => Error::Transport(stage, other),
             })
     }

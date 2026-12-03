@@ -6,6 +6,112 @@ pages and processing state, `session-recovery` for the explicit reconnect coordi
 and optionally `checkpoint-file` for an owner-private Unix checkpoint. Default
 features and the raw/typed Phase 6 receive APIs remain available unchanged.
 
+## Native account lifecycle
+
+The first web owner watcher applied its 600-second timer whenever the bot was
+inactive, including before activation. A running bot was exempt. The same
+watcher also checked the management session while inactive. Commit [`8062eb3`](https://github.com/kkaemok/Sculk/commit/8062eb3f7bdfe7eb737f37695729be316a3c588a)
+removed the fixed deadline and introduced a web probe heartbeat in the same
+change. Credential age was independently capped at 900 seconds by default.
+This explains an inactive-job cutoff. It cannot establish the cause of a
+reported disconnect during an active bot run. Commit [`f4de081`](https://github.com/kkaemok/Sculk/commit/f4de081eee9094f24727128bb47c412bbd9ee14e)
+removed the multi-room retry exit and wrapped a three-attempt connector in an
+outer loop. The web probe also retried indefinitely, and stopping a healthy
+bot surrendered its socket and opened another. These paths could generate new
+GETCONF, CHECKIN and LOGINLIST sequences without another password submission.
+The logs supplied by the operator do not establish the meaning of `-329` or the
+cause of the account suspension. Sculk preserves `-329` as a numeric rejection.
+
+The CLI runner and web account job share one `Authorized` account owner. It
+serializes connection operations and owns its approved credential generation.
+Its typed states cover disconnected, connecting, authenticated, recovering,
+intervention required and stopped. Each room attaches to the transport through
+its existing checkpoint and event boundary. Starting, stopping and reloading
+scripts, selecting rooms, and closing an authenticated web console can all leave
+the same verified connection in place. Socket failure and credential expiry
+are distinct outcomes. The driver recognizes an unsolicited KICKOUT as session
+revocation and invalid frames as protocol failures. It does not infer a reason
+from a KICKOUT body or treat it as a room event. [Agent Messenger session handling](https://github.com/agent-messenger/agent-messenger/blob/c2e5368a0b3396aa4e29774d9c01f927f7aadc92/src/platforms/kakaotalk/client.ts#L1157)
+
+An authenticated native transport schedules one PING every 30 seconds using
+its existing session monitor and bounded five-second request deadline. The
+heartbeat runs while a script is awaiting work and during room synchronization.
+The script VM yields between groups of top-level instructions. Synchronous
+function evaluation and trusted Rust addon code still share the native Tokio
+worker. A blocking poll can delay heartbeat scheduling, and cancellation
+cannot preempt a native callback. The application does not claim hard liveness
+isolation for blocking addons. A missing ACK retires the socket. A full local
+request queue skips that sample without treating it as a peer protocol failure. Revocation, an invalid frame, an unexpected
+heartbeat ACK, and an ambiguous or rejected LOGINLIST require intervention.
+Known typed transport interruptions may use the same authorized credential
+through one bounded recovery policy, beginning after two seconds with capped
+jitter for subsequent attempts. A reported expiry can trigger one renewal per
+credential generation when the existing provider accepts a refresh token.
+Sculk does not automatically submit another password, enroll a device, or rotate
+a profile or endpoint policy during recovery. See [credential lifetime](authentication.md).
+
+### Operator intervention and restart
+
+The owner checks a private `<device_file>.recovery.json` before submitting a
+password or opening a LOCO sequence. For that configured device there can be at
+most three password submissions and five connection attempts in a rolling hour,
+including the first. The ledger records starts before network access. Hitting the
+limit opens the circuit on the next attempted admission. Provider rejection,
+explicit revocation, terminal protocol errors and rejected or ambiguous renewal
+also open it. No process restart clears a latched decision. The file holds
+attempt timestamps and a fixed reason category. Failed or unsafe writes stop
+admission. Systemd retains `Restart=no`. Hosting-panel restarts require explicit
+account approval, and neither supervisor should retry rejected authentication.
+
+After an intervention, stop Sculk, investigate the sanitized status, and resolve
+any provider restriction through the official account workflow. Keep the private
+ledger for diagnosis. Once the operator has verified that another attempt is
+appropriate, archive that ledger from beside the configured device file while
+Sculk is stopped and give a fresh approval. Leave room checkpoints and write
+fences in place. Restoring an older deployment must retain current private state.
+Account ownership locks coordinate one Unix user in a shared temporary-directory
+namespace and the device lock coordinates processes sharing the same device file,
+including the standard service installation. Cross-host replicas or separate
+namespace/device combinations require operational single-owner coordination.
+The ledger does not contain credentials. Account reauthorization after a host
+restart is explicit because the in-memory credentials are gone.
+
+The console emits timestamped fixed categories for account-state transitions,
+heartbeats and disconnects. The session monitor includes uptime and suppresses
+repetitive successful heartbeats between its hourly samples. Packet tracing
+uses the existing bounded metadata ring. Packet generation numbers count
+connection sequences, including rejected or incomplete ones. Room generations
+track attached subscriptions. Neither counter is a count of password logins.
+
+### Entry points and timing policy
+
+`sculk run --live`, `run --live-service`, the web account job, and the native
+`sculk-auth-client` probe all use the same account owner and admission ledger.
+The probe remains one-shot and records terminal causes before returning. The
+web account hands its existing session between the probe and room runners,
+including the multi-room case. SDK `Session`, `Connector` and managed `Room`
+reuse the transport lifecycle. `Options::connect` and the raw `Client` remain
+caller-owned building blocks. They do not acquire account credentials or use
+the executable's persistent ledger. In the raw client KICKOUT is delivered as
+an unmatched packet. An authenticated session interprets the control signal.
+
+The 30-second cadence, five-second request bound, and 15/60-second stage and
+sequence limits are existing client policy. The two-second initial recovery
+wait, jitter cap of 16 seconds, and rolling attempt limits are local backoff
+and operator controls. None of these values is a verified provider limit.
+The historical 900-second fallback is an admission bound only. Reaching it
+while already connected does not consume the attempt budget. The ledger only
+charges a connection after the credential decision and before the dial stage.
+
+### Future work
+
+Secure credential persistence across process and host restarts requires an
+explicitly enrolled secret store and a separate restore policy. The native
+runtime currently keeps credentials in process memory and checks the durable
+intervention ledger on the next approved start. Isolation from synchronous
+addon code is a separate runtime change. Cooperative or asynchronous handlers
+can yield to the existing heartbeat task.
+
 ## The processing boundary
 
 A room cursor is a nonnegative exact BSON Int64; zero is an initial query. Log IDs
@@ -100,10 +206,11 @@ constructed coordinator. Generic collapsed legacy Dial errors stay permanent.
 The connector must reuse approved credentials; it must not run an automatic HTTP
 password, device-registration or identity-rotation workflow.
 
-`heartbeat` performs one bounded source-backed PING on an application timer.
-It adds no idle polling/background timer; scheduling and reconnect decisions remain
-explicit. It never replays a WRITE. Applications must not schedule concurrent
-initializations or blindly wrap arbitrary operations in reconnect-and-retry.
+SDK applications can use `Room::heartbeat` for one bounded PING on a caller timer,
+or opt into a single `Connector::heartbeat` / `Session::set_heartbeat` schedule.
+Use one scheduling mechanism per session. `Room::reconnect` remains an explicit,
+bounded SDK operation, and SDK callers can bind a session acquired by their own
+account owner. A new transport never replays a WRITE.
 
 ## Memory, persistence and delivery limits
 
@@ -208,10 +315,7 @@ is acknowledged and the next is ambiguous, both remain suppressed during history
 reconciliation. Restore the ordinal subdirectories with the parent checkpoint.
 [Configuration and limits](runtime.md).
 
-The runner uses conservative pre-login retry classification, verified in-memory
-credentials and bounded exponential backoff. Flapping sessions stop after five
-recovery incidents in a sequence of unstable sessions. Credential expiry ends
-the run and requires a new owner-authorized start. At most one startup refresh
-can be explicitly requested through --refresh. SIGINT and SIGTERM cancel
+The runner uses the shared account recovery policy above. A startup refresh
+can be explicitly requested through `--refresh`. SIGINT and SIGTERM cancel
 receives and handlers, finish any ongoing local commit and request a bounded
 clean close. The journal records if the close could not be confirmed.
