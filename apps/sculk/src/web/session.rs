@@ -35,6 +35,7 @@ const AUTH_DELAY: Duration = Duration::from_secs(30);
 #[derive(Default)]
 pub struct Coordinator {
     current: Mutex<Option<Arc<Job>>>,
+    next_id: AtomicU64,
 }
 
 pub enum Request {
@@ -73,6 +74,8 @@ struct Details {
     phase: &'static str,
     action: &'static str,
     outcome: &'static str,
+    updated_at: Option<u64>,
+    finished_at: Option<u64>,
     server_status: Option<i64>,
     http_status: Option<u16>,
     denied_port: Option<u16>,
@@ -111,6 +114,8 @@ impl Default for Details {
             phase: "awaiting-authorization",
             action: "none",
             outcome: "not-run",
+            updated_at: super::timestamp(),
+            finished_at: None,
             server_status: None,
             http_status: None,
             denied_port: None,
@@ -128,10 +133,12 @@ impl Default for Details {
 }
 
 pub struct Job {
+    id: u64,
     owner: AtomicU64,
     verified: AtomicBool,
     room: OnceLock<RoomId>,
     started: Instant,
+    started_at: Option<u64>,
     pub profile_stamp: [u8; 32],
     account_profile_stamp: OnceLock<[u8; 32]>,
     selected_profile_stamp: OnceLock<[u8; 32]>,
@@ -175,7 +182,11 @@ impl Coordinator {
         }
     }
 
-    pub fn start(&self, state: Arc<State>, start: Start) -> std::result::Result<(), ApiError> {
+    pub fn cooldown(&self) -> Option<u64> {
+        self.get().and_then(|job| job.cooldown())
+    }
+
+    pub fn start(&self, state: Arc<State>, start: Start) -> std::result::Result<u64, ApiError> {
         let Start {
             owner,
             room,
@@ -189,8 +200,8 @@ impl Coordinator {
             if !current.done.load(Ordering::Acquire) {
                 return Err(ApiError::conflict("an-account-operation-is-already-active"));
             }
-            if current.started.elapsed() < AUTH_DELAY {
-                return Err(ApiError::limited());
+            if current.cooldown().is_some() {
+                return Err(ApiError::too_soon("local-account-start-cooldown"));
             }
         }
         let (stop, cancel) = watch::channel(false);
@@ -199,11 +210,14 @@ impl Coordinator {
         let (requests, receiver) = mpsc::channel(1);
         let monitor = Monitor::new(128).map_err(|_| ApiError::internal())?;
         prepared.monitor(monitor.clone());
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
         let job = Arc::new(Job {
+            id,
             owner: AtomicU64::new(owner),
             verified: AtomicBool::new(false),
             room: room.map_or_else(OnceLock::new, OnceLock::from),
             started: Instant::now(),
+            started_at: super::timestamp(),
             profile_stamp,
             account_profile_stamp: OnceLock::new(),
             selected_profile_stamp: OnceLock::new(),
@@ -237,19 +251,43 @@ impl Coordinator {
             };
             job.finish(outcome);
         });
-        Ok(())
+        Ok(id)
     }
 }
 
 struct Completion(Arc<Job>);
 impl Drop for Completion {
     fn drop(&mut self) {
-        self.0.clear_challenge();
+        let mut details = self
+            .0
+            .details
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        details.challenge.take();
+        if !matches!(
+            details.phase,
+            "failed" | "disconnected" | "reauthorization-required"
+        ) {
+            details.phase = "failed";
+            details.outcome = "account-worker-ended";
+            details.busy = false;
+            details.finished_at = super::timestamp();
+            details.updated_at = details.finished_at;
+        }
         self.0.done.store(true, Ordering::Release);
     }
 }
 
 impl Job {
+    fn cooldown(&self) -> Option<u64> {
+        if !self.done.load(Ordering::Acquire) {
+            return None;
+        }
+        AUTH_DELAY
+            .checked_sub(self.started.elapsed())
+            .filter(|duration| !duration.is_zero())
+            .map(|duration| duration.as_secs() + u64::from(duration.subsec_nanos() > 0))
+    }
     pub(super) fn room(&self) -> Option<RoomId> {
         self.room.get().copied()
     }
@@ -312,6 +350,7 @@ impl Job {
     fn phase(&self, phase: &'static str) {
         if let Ok(mut details) = self.details.lock() {
             details.phase = phase;
+            details.updated_at = super::timestamp();
         }
     }
 
@@ -321,6 +360,7 @@ impl Job {
             self.phase("controlled-command");
         } else if let Ok(mut details) = self.details.lock() {
             details.phase = "running";
+            details.updated_at = super::timestamp();
             details.busy = false;
             details.action = "bot-start";
             details.outcome = "passed";
@@ -432,7 +472,10 @@ impl Job {
         self.check_controller(controller)?;
         let mut details = self.details.lock().map_err(|_| ApiError::internal())?;
         let allowed = match &request {
-            Request::Rooms => matches!(details.phase, "ready" | "awaiting-room-selection"),
+            Request::Rooms => matches!(
+                details.phase,
+                "ready" | "awaiting-room-selection" | "room-verification-required"
+            ),
             Request::Select(room) => {
                 details.phase == "awaiting-room-selection"
                     && self.room().is_none()
@@ -637,8 +680,17 @@ impl Job {
     pub fn status(&self, epoch: u64) -> Value {
         let details = self.details.lock().unwrap_or_else(|err| err.into_inner());
         let runtime = self.runtime.lock().unwrap_or_else(|err| err.into_inner());
-        let stage = self.progress.stage.get();
+        let stage = if self.progress.stage.get() == Stage::ChatTransport
+            && self.progress.login_submission() != "not-submitted"
+        {
+            Stage::Loginlist
+        } else {
+            self.progress.stage.get()
+        };
         json!({
+            "attempt_id":self.id.to_string(), "pending":!self.done.load(Ordering::Acquire),
+            "started_at":self.started_at,"updated_at":details.updated_at,"finished_at":details.finished_at,
+            "loginlist_submission":self.progress.login_submission(),
             "phase": details.phase, "stage": stage, "milestones": self.progress.milestones(),
             "action": details.action, "outcome": details.outcome, "busy": details.busy,
             "server_status": details.server_status, "http_status": details.http_status,
@@ -721,6 +773,7 @@ impl Job {
             details.busy = false;
             details.action = action;
             details.outcome = outcome;
+            details.updated_at = super::timestamp();
         }
     }
 
@@ -730,6 +783,8 @@ impl Job {
         details.registration.take();
         details.review.take();
         details.busy = false;
+        details.finished_at = super::timestamp();
+        details.updated_at = details.finished_at;
         details.phase = match &result {
             Err(err)
                 if matches!(
@@ -741,6 +796,7 @@ impl Job {
                         sculk_client::auth::Error::Expired
                             | sculk_client::auth::Error::Rejected(_)
                             | sculk_client::auth::Error::InvalidCredentials(_)
+                            | sculk_client::auth::Error::Http(401 | 403 | 429)
                     )
                 ) || matches!(
                     err.downcast_ref::<sculk_client::session::AuthError>(),
@@ -755,7 +811,11 @@ impl Job {
                             | sculk_client::connect::Error::RecoveryRequired
                             | sculk_client::connect::Error::Renewal(_)
                             | sculk_client::connect::Error::Rejected(..)
-                            | sculk_client::connect::Error::Auth(_)
+                            | sculk_client::connect::Error::Auth(
+                                sculk_client::session::AuthError::Revoked
+                                    | sculk_client::session::AuthError::Rejected(_)
+                                    | sculk_client::session::AuthError::Expired
+                            )
                     )
                 ) =>
             {
@@ -794,6 +854,8 @@ impl Job {
                 details.server_status,
                 details.http_status
             );
+        } else {
+            details.outcome = "disconnected";
         }
     }
 
@@ -877,7 +939,10 @@ impl Job {
                 }
                 if let Some(room) = self.room() {
                     self.verify_selected(&session, room, cancel.clone()).await?;
-                    let list_missing = self.details.lock().map_err(|_| "room status unavailable")?.rooms.is_none();
+                    let list_missing = {
+                        let details = self.details.lock().map_err(|_| "room status unavailable")?;
+                        details.phase == "ready" && details.rooms.is_none()
+                    };
                     if list_missing {
                         self.list_rooms(&session, cancel.clone()).await;
                     }
@@ -1192,18 +1257,27 @@ impl Job {
     ) -> Result<()> {
         let selected = self.verify_room(session, room, cancel).await;
         let mut details = self.details.lock().map_err(|_| "room status unavailable")?;
+        details.updated_at = super::timestamp();
         match selected {
             Ok(room) => {
                 self.progress.completed(Stage::RoomSelection);
                 details.selected = Some(room);
+                if details.phase == "room-verification-required" {
+                    details.action = "room";
+                    details.outcome = "passed";
+                    details.server_status = None;
+                    details.http_status = None;
+                }
                 details.phase = "ready";
             }
-            Err(_) => {
+            Err(error) => {
                 details.selected = None;
                 details.snapshot = None;
-                details.phase = "awaiting-room-selection";
+                details.phase = "room-verification-required";
                 details.action = "room";
-                details.outcome = "room-verification-failed";
+                details.outcome = sculk_auth_client::failure_category(&error);
+                (details.server_status, details.http_status) =
+                    sculk_auth_client::status_codes(&error);
             }
         }
         Ok(())

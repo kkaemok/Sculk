@@ -1,3 +1,5 @@
+#[cfg(all(unix, feature = "live-validation"))]
+mod account_status;
 mod admin_command;
 mod config;
 mod fixtures;
@@ -129,10 +131,27 @@ fn cli(args: Vec<String>) -> Result<ExitCode> {
             }
             _ => return Err("invalid runtime options. Use sculk help run.".into()),
         },
-        AdminCommand::Account if action == "status" => {
-            admin_command::empty(args)?;
-            println!("The owner probe keeps credentials in memory for its current run.");
-        }
+        AdminCommand::Account if matches!(action, "status" | "recovery") => match args {
+            [] => {
+                #[cfg(all(unix, feature = "live-validation"))]
+                println!(
+                    "{}",
+                    account_status::recovery(&config_directory(path).join("private/auth.json"))
+                );
+                #[cfg(not(all(unix, feature = "live-validation")))]
+                println!("Recovery status requires --features live-validation.");
+            }
+            [profile] if action == "recovery" => {
+                #[cfg(all(unix, feature = "live-validation"))]
+                println!("{}", account_status::recovery(Path::new(profile)));
+                #[cfg(not(all(unix, feature = "live-validation")))]
+                {
+                    let _ = profile;
+                    return Err("recovery status requires --features live-validation".into());
+                }
+            }
+            _ => return Err("use sculk account recovery status [PRIVATE_JSON]".into()),
+        },
         AdminCommand::Account if matches!(action, "check" | "preflight" | "login") => {
             let [private, options @ ..] = args else {
                 return Err("a private auth JSON path is required".into());

@@ -55,11 +55,17 @@ a profile or endpoint policy during recovery. See [credential lifetime](authenti
 The owner checks a private `<device_file>.recovery.json` before submitting a
 password or opening a LOCO sequence. For that configured device there can be at
 most three password submissions and five connection attempts in a rolling hour,
-including the first. The ledger records starts before network access. Hitting the
+including the first. The ledger reserves an attempt after local validation and
+before potential network submission. It retains ambiguous attempts. Hitting the
 limit opens the circuit on the next attempted admission. Provider rejection,
 explicit revocation, terminal protocol errors and rejected or ambiguous renewal
-also open it. No process restart clears a latched decision. The file holds
-attempt timestamps and a fixed reason category. Failed or unsafe writes stop
+also open it. Ordinary local configuration errors, cancellation and pre-LOGINLIST
+transport timeouts do not latch a new protocol restriction. A timeout or
+interruption after the LOGINLIST write begins remains an ambiguous terminal
+outcome. No process restart clears a latched decision. For newly recorded
+restrictions, the file retains the first reason, stage, timestamp and any typed
+provider code. Older records still show their original reason and attempt
+timestamps. Missing origin fields remain unavailable. Failed or unsafe writes stop
 admission. Systemd retains `Restart=no`. Hosting-panel restarts require explicit
 account approval, and neither supervisor should retry rejected authentication.
 
@@ -75,6 +81,18 @@ including the standard service installation. Cross-host replicas or separate
 namespace/device combinations require operational single-owner coordination.
 The ledger does not contain credentials. Account reauthorization after a host
 restart is explicit because the in-memory credentials are gone.
+
+The Account page and hosting console expose the same read-only diagnostics.
+Use `sculk account status` for the account operation and local cooldowns, and
+`sculk account recovery status` for the durable record. The standalone recovery
+command accepts an optional private profile path. Reads do not spend attempts,
+create an identity, print paths or credentials, or contact the provider.
+
+`credential-expiry=local-cap` identifies the credential age policy. It does not
+prove expiration or provider rejection. A block at password admission means no
+password was sent on that start. Chat transport may fail before a LOGINLIST
+write. Its submission state is `not-submitted`, `write-unconfirmed`, or
+`written`. A completed write does not establish an acknowledgment.
 
 The console emits timestamped fixed categories for account-state transitions,
 heartbeats and disconnects. The session monitor includes uptime and suppresses

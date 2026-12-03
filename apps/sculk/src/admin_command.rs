@@ -63,6 +63,7 @@ const SPECS: &[Spec] = specs![
     "bot stop", Bot, "stop", "", "web console";
     "bot restart", Bot, "restart", "", "web console, read-only on the same healthy connection";
     "account status", Account, "status", "", "all modes";
+    "account recovery status", Account, "recovery", "[PRIVATE_JSON]", "native CLI and running web/live consoles, read only";
     "account disconnect", Account, "disconnect", "", "web and live consoles";
     "auth check", Account, "check", "[PRIVATE_JSON]", "native CLI and web console";
     "auth preflight", Account, "preflight", "PRIVATE_JSON | --confirm", "native CLI or approved web console probe";

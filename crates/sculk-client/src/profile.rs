@@ -1,6 +1,9 @@
 //! Explicit connection contracts. See docs/advanced-compatibility.md for evidence.
 use crate::{
-    connect::{BookingSchema, DeviceProfile, Endpoint, Error, Options, Protection, Stage},
+    connect::{
+        BookingSchema, ConnectionObservation, DeviceProfile, Endpoint, Error, LoginTrace, Options,
+        Protection, Stage,
+    },
     session::{AccessToken, Session},
     tls::TlsSettings,
     Config,
@@ -167,6 +170,11 @@ impl Connector {
         Ok(())
     }
 
+    /// Validate local packet fields without opening or charging a connection.
+    pub fn validate_admission(&self, token: &AccessToken, device_uuid: &str) -> Result<(), Error> {
+        self.device.validate_login(token, device_uuid)
+    }
+
     /// Use an already authorized credential for this profile and stable device.
     /// No credential acquisition, discovery fallback or retry is performed.
     pub async fn connect<S, F, Fut>(
@@ -175,6 +183,41 @@ impl Connector {
         device_uuid: &str,
         cancel: watch::Receiver<bool>,
         dial: F,
+    ) -> Result<Session, Error>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        F: FnMut(Stage, Endpoint) -> Fut,
+        Fut: Future<Output = Result<S, std::io::Error>>,
+    {
+        self.connect_inner(token, device_uuid, cancel, dial, None)
+            .await
+    }
+
+    /// Observe the LOGINLIST transport write without sending another request.
+    pub async fn connect_observed<S, F, Fut>(
+        &self,
+        token: AccessToken,
+        device_uuid: &str,
+        cancel: watch::Receiver<bool>,
+        dial: F,
+        login: LoginTrace,
+    ) -> Result<Session, Error>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        F: FnMut(Stage, Endpoint) -> Fut,
+        Fut: Future<Output = Result<S, std::io::Error>>,
+    {
+        self.connect_inner(token, device_uuid, cancel, dial, Some(login))
+            .await
+    }
+
+    async fn connect_inner<S, F, Fut>(
+        &self,
+        token: AccessToken,
+        device_uuid: &str,
+        cancel: watch::Receiver<bool>,
+        dial: F,
+        login: Option<LoginTrace>,
     ) -> Result<Session, Error>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -194,11 +237,12 @@ impl Connector {
                 device_uuid,
                 cancel,
                 dial,
-                (
-                    Some(self.profile),
-                    self.monitor.as_ref().map(|monitor| monitor.next()),
-                    self.heartbeat,
-                ),
+                ConnectionObservation {
+                    profile: Some(self.profile),
+                    monitor: self.monitor.as_ref().map(|monitor| monitor.next()),
+                    heartbeat: self.heartbeat,
+                    login,
+                },
             )
             .await?;
         session.set_profile(self.profile, owner);

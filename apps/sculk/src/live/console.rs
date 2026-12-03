@@ -12,6 +12,7 @@ use tokio::sync::{mpsc, watch};
 
 pub(super) struct Context {
     pub host: PathBuf,
+    pub auth_profile: PathBuf,
     pub room: RoomId,
     pub stop: watch::Sender<bool>,
     pub reloading: watch::Sender<u64>,
@@ -45,9 +46,12 @@ impl Context {
             (Command::Status | Command::Account, "status" | "", []) => {
                 let runtime = self.status.lock().map_err(|_| "runtime state unavailable")?.clone();
                 println!("{}", serde_json::json!({
-                    "stage":self.progress.stage.get(), "milestones":self.progress.milestones(), "runtime":runtime
+                    "stage":self.progress.stage.get(), "milestones":self.progress.milestones(), "runtime":runtime,
+                    "loginlist_submission":self.progress.login_submission(),
+                    "recovery":crate::account_status::recovery(&self.auth_profile)
                 }));
             }
+            (Command::Account, "recovery", []) => println!("{}", crate::account_status::recovery(&self.auth_profile)),
             (Command::Protocol, "status" | "monitor" | "stats", []) => {
                 let (stats, entries) = self.monitor.snapshot();
                 println!("stage={} {stats:?}", self.progress.stage.get().label());

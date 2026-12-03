@@ -11,7 +11,14 @@ use crate::{
 };
 use bson::{doc, Bson, Document};
 use sculk_protocol::{handshake::ServerKey, Command, Packet};
-use std::{future::Future, time::Duration};
+use std::{
+    future::Future,
+    sync::{
+        atomic::{AtomicU8, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     sync::watch,
@@ -27,6 +34,45 @@ pub enum Stage {
     Checkin,
     /// LOGINLIST on assigned server.
     Login,
+}
+
+/// Observable transport boundary for one LOGINLIST request.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LoginSubmission {
+    /// The driver never attempted to write the frame.
+    NotStarted,
+    /// A write started but completion was not confirmed.
+    WriteUnconfirmed,
+    /// The transport completed writing the frame. This is not a server ACK.
+    Written,
+}
+
+/// A one-sequence observer. Create a fresh trace for each connection attempt.
+#[derive(Clone, Default)]
+pub struct LoginTrace(Arc<AtomicU8>);
+
+impl LoginTrace {
+    pub fn submission(&self) -> LoginSubmission {
+        match self.0.load(Ordering::Acquire) {
+            2 => LoginSubmission::Written,
+            1 => LoginSubmission::WriteUnconfirmed,
+            _ => LoginSubmission::NotStarted,
+        }
+    }
+    pub(crate) fn writing(&self) {
+        self.0.store(1, Ordering::Release);
+    }
+    pub(crate) fn written(&self) {
+        self.0.store(2, Ordering::Release);
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct ConnectionObservation {
+    pub(crate) profile: Option<Profile>,
+    pub(crate) monitor: Option<crate::monitor::Observer>,
+    pub(crate) heartbeat: Option<Duration>,
+    pub(crate) login: Option<LoginTrace>,
 }
 /// No peer-supplied text or raw response is included in errors.
 #[derive(Debug, thiserror::Error)]
@@ -217,7 +263,11 @@ impl DeviceProfile {
             "countryISO": &self.country_iso, "useSub": self.use_sub },
         )
     }
-    fn validate_login(&self, token: &AccessToken, device_uuid: &str) -> Result<(), Error> {
+    pub(crate) fn validate_login(
+        &self,
+        token: &AccessToken,
+        device_uuid: &str,
+    ) -> Result<(), Error> {
         self.validate()?;
         account(token.user_id())?;
         if device_uuid.is_empty()
@@ -449,7 +499,7 @@ impl Options {
             device_uuid,
             cancel,
             dial,
-            (None, None, None),
+            ConnectionObservation::default(),
         )
         .await
     }
@@ -461,11 +511,7 @@ impl Options {
         device_uuid: &str,
         mut cancel: watch::Receiver<bool>,
         mut dial: F,
-        selection: (
-            Option<Profile>,
-            Option<crate::monitor::Observer>,
-            Option<Duration>,
-        ),
+        observation: ConnectionObservation,
     ) -> Result<Session, Error>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -473,7 +519,12 @@ impl Options {
         Fut: Future<Output = Result<S, std::io::Error>>,
     {
         self.validate()?;
-        let (profile, monitor, heartbeat) = selection;
+        let ConnectionObservation {
+            profile,
+            monitor,
+            heartbeat,
+            login,
+        } = observation;
         // Preflight all caller-controlled request fields before any connection.
         device.validate_login(&token, device_uuid)?;
         let expires = token.expires_at();
@@ -548,7 +599,10 @@ impl Options {
                     self.stage_timeout,
                     cancellation,
                     move |client, _| async move {
-                        let reply = client.request(packet).await.map_err(AuthError::from)?;
+                        let reply = client
+                            .submit_request(packet, login)?
+                            .await
+                            .map_err(AuthError::from)?;
                         parse_loginlist_reply(&reply, user, lease)
                     },
                 )

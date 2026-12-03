@@ -600,6 +600,9 @@ impl Provider {
         let operation = async {
             let mut response = request.send().await.map_err(|_| Error::Transport)?;
             let code = response.status().as_u16();
+            if !(200..300).contains(&code) {
+                return Err(Error::Http(code));
+            }
             if response
                 .content_length()
                 .is_some_and(|size| size > MAX_RESPONSE as u64)
@@ -612,9 +615,6 @@ impl Provider {
                     return Err(Error::Response);
                 }
                 bytes.extend_from_slice(&chunk);
-            }
-            if !(200..300).contains(&code) {
-                return Err(Error::Http(code));
             }
             serde_json::from_slice(&bytes).map_err(|_| Error::Response)
         };
@@ -640,10 +640,7 @@ impl Provider {
         password: &str,
         cancel: watch::Receiver<bool>,
     ) -> Result<Option<Credentials>, Error> {
-        if !matches!(self.state(), State::Ready | State::Registered) || self.logins >= 2 {
-            return Err(Error::State);
-        }
-        validate_input(email, password)?;
+        self.validate_login_submission(email, password)?;
         self.bind_email(email)?;
         self.logins += 1;
         let guard = self.begin(State::Authenticating);
@@ -680,6 +677,22 @@ impl Provider {
             self.credential_deadline = Some(credentials.expires);
         }
         self.finish(guard, result, state)
+    }
+
+    /// Reject local credentials or provider state before reserving an attempt.
+    pub fn validate_login_submission(&self, email: &str, password: &str) -> Result<(), Error> {
+        if !matches!(self.state(), State::Ready | State::Registered) || self.logins >= 2 {
+            return Err(Error::State);
+        }
+        validate_input(email, password)?;
+        if self
+            .bound_email
+            .as_ref()
+            .is_some_and(|bound| bound.as_str() != email)
+        {
+            return Err(Error::AccountMismatch);
+        }
+        Ok(())
     }
     /// Record the caller's explicit human authorization before sending any device
     /// approval request. The UI must ask the actual user; silence is not approval.

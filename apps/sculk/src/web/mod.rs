@@ -29,7 +29,7 @@ use hyper_util::{
 };
 use sculk_auth_client::{Prepared, Progress};
 use sculk_bot::RoomId;
-use serde::{de::DeserializeOwned, Deserialize};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     net::{IpAddr, SocketAddr},
@@ -48,6 +48,9 @@ use zeroize::{Zeroize, Zeroizing};
 const INDEX: &str = include_str!("assets/index.html");
 const STYLES: &str = include_str!("assets/style.css");
 const SCRIPT: &str = include_str!("assets/app.js");
+const FONT_REGULAR: &[u8] = include_bytes!("assets/JetBrainsMono-Regular.woff2");
+const FONT_BOLD: &[u8] = include_bytes!("assets/JetBrainsMono-Bold.woff2");
+const FONT_LICENSE: &str = include_str!("assets/JetBrainsMono-OFL.txt");
 const BODY_LIMIT: usize = 96 * 1024;
 const RAW_SCRIPT_LIMIT: usize = 65_536;
 
@@ -61,6 +64,7 @@ struct State {
     coordinator: Coordinator,
     changes: tokio::sync::Mutex<()>,
     preflight: Mutex<Preflight>,
+    account_request: Mutex<Option<AccountRequest>>,
     started: Instant,
     shutdown: watch::Receiver<bool>,
 }
@@ -79,6 +83,8 @@ impl State {
 struct Preflight {
     running: bool,
     last: Option<Instant>,
+    started_at: Option<u64>,
+    finished_at: Option<u64>,
     result: Option<&'static str>,
 }
 
@@ -99,8 +105,8 @@ impl ApiError {
     fn denied() -> Self {
         Self(StatusCode::FORBIDDEN, "request-not-authorized")
     }
-    fn limited() -> Self {
-        Self(StatusCode::TOO_MANY_REQUESTS, "retry-after-cooldown")
+    fn too_soon(label: &'static str) -> Self {
+        Self(StatusCode::TOO_MANY_REQUESTS, label)
     }
     fn internal() -> Self {
         Self(
@@ -148,6 +154,7 @@ pub(super) fn launch(path: &Path) -> Result<ExitCode> {
                 coordinator: Coordinator::default(),
                 changes: tokio::sync::Mutex::new(()),
                 preflight: Mutex::new(Preflight::default()),
+                account_request: Mutex::default(),
                 started: Instant::now(),
                 shutdown: cancel.clone(),
             });
@@ -235,7 +242,7 @@ async fn dispatch(
     };
     for (name,value) in [
         ("cache-control","no-store"),
-        ("content-security-policy","default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"),
+        ("content-security-policy","default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"),
         ("referrer-policy","no-referrer"),
         ("x-content-type-options","nosniff"),
         ("x-frame-options","DENY"),
@@ -414,6 +421,11 @@ async fn route(state: Arc<State>, request: Request) -> Api<Response> {
             "/" => return Ok(asset("text/html; charset=utf-8", INDEX)),
             "/style.css" => return Ok(asset("text/css; charset=utf-8", STYLES)),
             "/app.js" => return Ok(asset("text/javascript; charset=utf-8", SCRIPT)),
+            "/fonts/OFL.txt" => return Ok(asset("text/plain; charset=utf-8", FONT_LICENSE)),
+            "/fonts/jetbrains-mono.woff2" | "/fonts/jetbrains-mono-bold.woff2" => {
+                let font = if path.ends_with("-bold.woff2") { FONT_BOLD } else { FONT_REGULAR };
+                return Ok(([(header::CONTENT_TYPE, "font/woff2")], axum::body::Bytes::from_static(font)).into_response());
+            }
             "/api/bootstrap" => {
                 return Ok(
                     Json(json!({"setup_required":state.admin.bootstrap_required(),"recovery_available":state.admin.recovery_available()}))
@@ -463,6 +475,16 @@ async fn route(state: Arc<State>, request: Request) -> Api<Response> {
         let value = match path.as_str() {
             "/api/session" => json!({"csrf":&*user.csrf}),
             "/api/status" => status(&state, user.epoch),
+            "/api/account/status" => {
+                tokio::task::spawn_blocking(move || account_report(&state, user.epoch))
+                    .await
+                    .map_err(|_| ApiError::internal())?
+            }
+            "/api/account/recovery" => {
+                tokio::task::spawn_blocking(move || account_recovery(&state))
+                    .await
+                    .map_err(|_| ApiError::internal())?
+            }
             "/api/private" => job(&state)?.private_status(user.epoch)?,
             "/api/profile" => profile_view(&state)?,
             "/api/permissions/kick" => kick_permissions(&state)?,
@@ -491,10 +513,16 @@ async fn route(state: Arc<State>, request: Request) -> Api<Response> {
         };
         return Ok(Json(value).into_response());
     }
-    let _changes = state
-        .changes
-        .try_lock()
-        .map_err(|_| ApiError::conflict("another-management-change-is-in-progress"))?;
+    let _changes = match state.changes.try_lock() {
+        Ok(guard) => guard,
+        Err(_) => {
+            let error = ApiError::conflict("another-management-change-is-in-progress");
+            if path == "/api/account/start" {
+                note_account_request(&state, error.1);
+            }
+            return Err(error);
+        }
+    };
     let result = match path.as_str() {
         "/api/password/change" => {
             let input: PasswordChange = parse(request).await?;
@@ -562,61 +590,21 @@ async fn route(state: Arc<State>, request: Request) -> Api<Response> {
             json!({"started":true})
         }
         "/api/account/start" => {
-            let input: StartBody = parse(request).await?;
-            if !input.account_approved || (!input.room.is_empty() && !input.room_approved) {
-                return Err(ApiError::bad("account-and-room-consent-required"));
-            }
-            if state
-                .preflight
-                .lock()
-                .map_err(|_| ApiError::internal())?
-                .running
-            {
-                return Err(ApiError::conflict("preflight-in-progress"));
-            }
-            let room = if input.room.is_empty() {
-                None
-            } else {
-                Some(
-                    RoomId::new(
-                        input
-                            .room
-                            .parse()
-                            .map_err(|_| ApiError::bad("invalid-room-id"))?,
-                    )
-                    .map_err(|_| ApiError::bad("invalid-room-id"))?,
-                )
+            let result = match parse(request).await {
+                Ok(input) => start_account(&state, user.epoch, input),
+                Err(error) => Err(error),
             };
-            let bytes = state
-                .files
-                .private
-                .read(PROFILE, 16_384)
-                .map_err(|_| ApiError::unavailable("profile-not-configured"))?;
-            let progress = Progress::default();
-            let prepared = Prepared::load_web(
-                &state.files.private_path.join(PROFILE),
-                &progress,
-                room.is_some(),
-            )
-            .map_err(|_| ApiError::unavailable("profile-validation-required"))?;
-            let approved = prepared
-                .permit_confirmed_browser(&input.email, input.password, room)
-                .map_err(|_| ApiError::denied())?;
-            if !state.admin.active(user.epoch) {
-                return Err(ApiError::denied());
-            }
-            state.coordinator.start(
-                state.clone(),
-                session::Start {
-                    owner: user.epoch,
-                    room,
-                    prepared,
-                    approval: approved,
-                    profile_stamp: session::stamp(&bytes),
-                    progress,
-                },
-            )?;
-            json!({"started":true})
+            let id = match result {
+                Ok(id) => {
+                    note_account_request(&state, "accepted");
+                    id
+                }
+                Err(error) => {
+                    note_account_request(&state, error.1);
+                    return Err(error);
+                }
+            };
+            json!({"started":true,"attempt_id":id.to_string()})
         }
         "/api/account/cancel" => {
             confirm(parse(request).await?)?;
@@ -915,6 +903,117 @@ fn activate_runtime(state: &State, controller: Controller, input: Activate) -> A
     Ok(())
 }
 
+fn start_account(state: &Arc<State>, epoch: u64, input: StartBody) -> Api<u64> {
+    if !input.account_approved || (!input.room.is_empty() && !input.room_approved) {
+        return Err(ApiError::bad("account-and-room-consent-required"));
+    }
+    if state
+        .preflight
+        .lock()
+        .map_err(|_| ApiError::internal())?
+        .running
+    {
+        return Err(ApiError::conflict("preflight-in-progress"));
+    }
+    if account_recovery(state)["state"] == "blocked" {
+        return Err(ApiError::conflict("local-recovery-intervention-required"));
+    }
+    let room = if input.room.is_empty() {
+        None
+    } else {
+        Some(
+            RoomId::new(
+                input
+                    .room
+                    .parse()
+                    .map_err(|_| ApiError::bad("invalid-room-id"))?,
+            )
+            .map_err(|_| ApiError::bad("invalid-room-id"))?,
+        )
+    };
+    let bytes = state
+        .files
+        .private
+        .read(PROFILE, 16_384)
+        .map_err(|_| ApiError::unavailable("profile-not-configured"))?;
+    let progress = Progress::default();
+    let prepared = Prepared::load_web(
+        &state.files.private_path.join(PROFILE),
+        &progress,
+        room.is_some(),
+    )
+    .map_err(|_| ApiError::unavailable("profile-validation-required"))?;
+    if !prepared.matches_account(&input.email) {
+        return Err(ApiError::bad("configured-account-mismatch"));
+    }
+    let approved = prepared
+        .permit_confirmed_browser(&input.email, input.password, room)
+        .map_err(|_| ApiError::bad("invalid-account-submission"))?;
+    if !state.admin.active(epoch) {
+        return Err(ApiError::denied());
+    }
+    let id = state.coordinator.start(
+        state.clone(),
+        session::Start {
+            owner: epoch,
+            room,
+            prepared,
+            approval: approved,
+            profile_stamp: session::stamp(&bytes),
+            progress,
+        },
+    )?;
+    Ok(id)
+}
+
+#[derive(Clone, Copy, Serialize)]
+struct AccountRequest {
+    outcome: &'static str,
+    recorded_at: Option<u64>,
+}
+
+fn timestamp() -> Option<u64> {
+    Some(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_secs(),
+    )
+}
+
+fn note_account_request(state: &State, outcome: &'static str) {
+    if let Ok(mut request) = state.account_request.lock() {
+        *request = Some(AccountRequest {
+            outcome,
+            recorded_at: timestamp(),
+        });
+    }
+}
+
+fn account_recovery(state: &State) -> Value {
+    crate::account_status::recovery(&state.files.private_path.join(PROFILE))
+}
+
+fn account_report(state: &State, epoch: u64) -> Value {
+    let preflight = state.preflight.lock().ok().map(|preflight| json!({
+        "state": if preflight.running { "in-progress" } else { preflight.result.unwrap_or("not-run") },
+        "started_at": preflight.started_at, "finished_at": preflight.finished_at,
+        "cooldown_seconds": preflight.last.and_then(|last| remaining(last, Duration::from_secs(5))),
+    }));
+    json!({
+        "operation":state.coordinator.get().map(|job|job.status(epoch)),
+        "start_cooldown_seconds":state.coordinator.cooldown(),
+        "request":state.account_request.lock().ok().and_then(|request|*request),
+        "recovery":account_recovery(state),
+        "preflight":preflight,
+    })
+}
+
+fn remaining(start: Instant, delay: Duration) -> Option<u64> {
+    let remaining = delay.checked_sub(start.elapsed())?;
+    (!remaining.is_zero()).then(|| remaining.as_secs() + u64::from(remaining.subsec_nanos() != 0))
+}
+
 fn job(state: &State) -> Api<Arc<session::Job>> {
     state
         .coordinator
@@ -925,7 +1024,8 @@ fn job(state: &State) -> Api<Arc<session::Job>> {
 fn admin_error(error: Denial) -> ApiError {
     match error {
         Denial::Invalid => ApiError::denied(),
-        Denial::Busy | Denial::Limited => ApiError::limited(),
+        Denial::Busy => ApiError::conflict("administrator-authentication-in-progress"),
+        Denial::Limited => ApiError::too_soon("administrator-authentication-cooldown"),
         Denial::Storage => ApiError::internal(),
     }
 }
@@ -1569,18 +1669,21 @@ fn preflight(state: Arc<State>) -> Api<()> {
         .last
         .is_some_and(|last| last.elapsed() < Duration::from_secs(5))
     {
-        return Err(ApiError::limited());
+        return Err(ApiError::too_soon("network-preflight-cooldown"));
     }
     let path = state.files.private_path.join(PROFILE);
     let worker = state.clone();
     preflight.running = true;
     preflight.last = Some(Instant::now());
+    preflight.started_at = timestamp();
+    preflight.finished_at = None;
     tokio::spawn(async move {
         let outcome =
             sculk_auth_client::preflight(&path, &Progress::default(), worker.shutdown.clone())
                 .await;
         if let Ok(mut preflight) = worker.preflight.lock() {
             preflight.running = false;
+            preflight.finished_at = timestamp();
             preflight.result = Some(if outcome.is_ok() {
                 "passed"
             } else {

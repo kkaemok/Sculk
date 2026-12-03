@@ -178,6 +178,7 @@ fn execute(
             let console = if trigger.is_none() {
                 let context = console::Context {
                     host: host_path.to_path_buf(),
+                    auth_profile: auth_path.to_path_buf(),
                     room,
                     stop,
                     reloading,

@@ -48,14 +48,18 @@ pub(super) async fn execute(
         args,
     } = invocation;
     match (command, action, args) {
-        (Command::Status | Command::Account, "status" | "", []) => {
+        (Command::Status, "", []) => {
             let state = state.clone();
             let status = tokio::task::spawn_blocking(move || super::status(&state, 0)).await?;
-            if command == Command::Account {
-                println!("{}", status["operation"]);
-            } else {
-                println!("{status}");
-            }
+            println!("{status}");
+        }
+        (Command::Account, "status" | "recovery", []) => {
+            let state = state.clone();
+            let report = tokio::task::spawn_blocking(move || {
+                if action == "recovery" { super::account_recovery(&state) }
+                else { super::account_report(&state, 0) }
+            }).await?;
+            println!("{report}");
         }
         (Command::Protocol, "status" | "monitor" | "stats", []) => {
             let mut report = state.coordinator.get().map_or_else(

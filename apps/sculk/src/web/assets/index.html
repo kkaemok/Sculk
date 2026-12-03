@@ -79,8 +79,9 @@
       </section>
     </section>
     <section id="authentication" class="view" hidden>
-      <h1 data-i="authentication">Authentication</h1>
-      <div class="surface">
+      <h1 data-i="authentication">Account</h1>
+      <div class="account-layout">
+      <div class="surface account-access">
         <h2 data-i="account">KakaoTalk account access</h2>
         <p class="muted" data-i="accountExplanation">Use only an account you own and a room for which you have explicit authorization. The password is used for this run.</p>
         <form id="account">
@@ -94,6 +95,17 @@
           <button type="button" id="reset-room" hidden data-i="resetRoom">Reset legacy compatibility test room</button>
           <div class="actions"><button class="primary" type="submit" data-i="connect">Authenticate</button><button type="button" id="cancel" data-i="stop">Disconnect account</button></div>
         </form>
+      </div>
+      <section class="surface account-status" id="account-status" aria-labelledby="account-status-title">
+        <div class="account-status-head">
+          <h2 id="account-status-title" data-i="accountStatus">Authentication status</h2>
+          <button type="button" id="account-status-refresh" data-i="refresh">Refresh</button>
+        </div>
+        <p id="account-status-message" role="status"></p>
+        <p class="muted" id="account-status-stale" hidden></p>
+        <dl id="account-status-details" class="status-list"></dl>
+        <button type="button" id="account-status-rooms" data-i="manageRooms" hidden>Manage rooms</button>
+      </section>
       </div>
       <details class="surface advanced" id="advanced-connection">
         <summary data-i="advancedConnection">Advanced connection settings</summary>

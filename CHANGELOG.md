@@ -4,6 +4,10 @@
 
 ### Account session stabilization
 
+- Keep a visible Account-page authentication result and read-only recovery
+  diagnostics. Distinguish local cooldowns, durable restrictions and provider
+  rejection. Track LOGINLIST writes separately from chat transport setup.
+
 - Keep authenticated connections independent of room activation, script reload,
   and the web administrator cookie. A healthy transport can move between the
   web probe and the bot without logging in again.

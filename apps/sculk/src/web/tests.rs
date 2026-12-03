@@ -41,6 +41,7 @@ impl Fixture {
             coordinator: Coordinator::default(),
             changes: tokio::sync::Mutex::new(()),
             preflight: Mutex::default(),
+            account_request: Mutex::default(),
             started: Instant::now(),
             shutdown: shutdown.clone(),
         });
@@ -129,6 +130,105 @@ struct Http {
     code: u16,
     headers: String,
     value: Value,
+}
+
+#[tokio::test]
+async fn account_reports_recovery_before_start_without_mutating_legacy_ledger() {
+    let fixture = Fixture::open().await;
+    let (cookie, csrf, origin) = fixture.setup().await;
+    let headers = [
+        ("Origin", origin.as_str()),
+        ("Cookie", cookie.as_str()),
+        ("X-Sculk-Csrf", csrf.as_str()),
+    ];
+    assert_eq!(
+        fixture.http("/api/account/status", None, &[]).await.code,
+        401
+    );
+    let saved = fixture
+        .http(
+            "/api/profile/reference",
+            Some(json!({"email":"fixture@example.invalid","confirm":true})),
+            &headers,
+        )
+        .await;
+    assert_eq!(saved.value["ok"], true);
+    let check = fixture.http("/api/account/recovery", None, &headers).await;
+    assert_eq!(check.value["state"], "available");
+    {
+        let mut preflight = fixture.state.preflight.lock().unwrap();
+        preflight.last = Some(Instant::now());
+        preflight.started_at = timestamp();
+        preflight.result = Some("passed");
+    }
+    let preflight = fixture
+        .http("/api/preflight", Some(json!({"confirm":true})), &headers)
+        .await;
+    assert_eq!(preflight.code, 429);
+    assert_eq!(preflight.value["error"], "network-preflight-cooldown");
+
+    let ledger = br#"{"passwords":[100],"connections":[101,102],"intervention":"protocol"}"#;
+    fixture
+        .state
+        .files
+        .private
+        .atomic("device.recovery.json", ledger, false)
+        .unwrap();
+    for _ in 0..2 {
+        let denied = fixture
+            .http(
+                "/api/account/start",
+                Some(json!({
+                    "email":"fixture@example.invalid","password":"synthetic-only","room":"",
+                    "account_approved":true,"room_approved":false
+                })),
+                &headers,
+            )
+            .await;
+        assert_eq!(denied.code, 409);
+        assert_eq!(
+            denied.value["error"],
+            "local-recovery-intervention-required"
+        );
+    }
+    let report = fixture.http("/api/account/status", None, &headers).await;
+    assert_eq!(report.value["operation"], Value::Null);
+    assert_eq!(report.value["start_cooldown_seconds"], Value::Null);
+    assert_eq!(
+        report.value["request"]["outcome"],
+        "local-recovery-intervention-required"
+    );
+    assert_eq!(report.value["recovery"]["intervention"], "protocol");
+    assert_eq!(report.value["recovery"]["origin"], Value::Null);
+    assert_eq!(
+        report.value["recovery"]["passwords"]["recorded_at"],
+        json!([100])
+    );
+    assert_eq!(
+        report.value["recovery"]["connections"]["recorded_at"],
+        json!([101, 102])
+    );
+    assert_eq!(
+        report.value["recovery"]["operator_intervention_required"],
+        true
+    );
+    assert_eq!(
+        report.value["recovery"]["official_account_verification_required"],
+        false
+    );
+    assert!(!report.value.to_string().contains("fixture@example.invalid"));
+    assert!(!report.value.to_string().contains("synthetic-only"));
+    assert_eq!(
+        fixture
+            .state
+            .files
+            .private
+            .read("device.recovery.json", 4096)
+            .unwrap(),
+        ledger
+    );
+    assert!(!fixture.state.coordinator.pending());
+    fixture.finish().await;
 }
 
 #[tokio::test]

@@ -213,9 +213,10 @@ async fn tablet_round(
         Some(id)
     };
     let (_tx, cancel) = watch::channel(false);
+    let login = connect::LoginTrace::default();
     let client = async {
         let session = connector
-            .connect(
+            .connect_observed(
                 token(),
                 "synthetic-device",
                 cancel.clone(),
@@ -233,6 +234,7 @@ async fn tablet_round(
                         .expect("no extra dial or transport fallback");
                     async { Ok(stream) }
                 },
+                login.clone(),
             )
             .await;
         if !valid_name {
@@ -240,8 +242,10 @@ async fn tablet_round(
                 session,
                 Err(connect::Error::Tls(sculk_client::tls::Error::Handshake))
             ));
+            assert_eq!(login.submission(), connect::LoginSubmission::NotStarted);
             return;
         }
+        assert_eq!(login.submission(), connect::LoginSubmission::Written);
         let mut session = session.unwrap();
         assert_eq!(session.profile(), Some(Profile::AndroidTablet));
         let duplicate = connector

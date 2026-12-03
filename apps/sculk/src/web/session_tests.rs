@@ -17,10 +17,12 @@ fn fixture_with_room(room: Option<RoomId>) -> (Arc<Job>, mpsc::Receiver<Queued>)
     let (requests, receiver) = mpsc::channel(1);
     (
         Arc::new(Job {
+            id: 1,
             owner: AtomicU64::new(7),
             verified: AtomicBool::new(false),
             room: room.map_or_else(OnceLock::new, OnceLock::from),
             started: Instant::now(),
+            started_at: super::super::timestamp(),
             profile_stamp: [0; 32],
             account_profile_stamp: OnceLock::new(),
             selected_profile_stamp: OnceLock::new(),
@@ -325,6 +327,68 @@ async fn authenticated_transport_sends_ping_before_activation() {
     )
     .await
     .unwrap();
+    session.disconnect_checked().await.unwrap();
+}
+
+#[tokio::test]
+async fn rejected_saved_room_reports_the_block_without_discarding_the_account() {
+    let (job, mut queue) = fixture();
+    let room = job.room().unwrap();
+    let (settings, acceptor) = tls_support::tls_pair();
+    let (client, peer) = tokio::io::duplex(8192);
+    let (_stop, cancel) = watch::channel(false);
+    let (session, peer) = tokio::join!(
+        Session::establish(
+            client,
+            "localhost",
+            &settings,
+            Duration::from_secs(2),
+            sculk_client::Config::default(),
+            cancel.clone()
+        ),
+        acceptor.accept(peer),
+    );
+    let mut session = session.unwrap();
+    session
+        .authenticate_with(
+            AccessToken::new(
+                "synthetic-only".into(),
+                42,
+                tokio::time::Instant::now() + Duration::from_secs(10),
+            )
+            .unwrap(),
+            Duration::from_secs(2),
+            cancel.clone(),
+            |_, _| async {
+                Ok(Grant {
+                    user_id: 42,
+                    valid_for: Duration::from_secs(10),
+                })
+            },
+        )
+        .await
+        .unwrap();
+    let mut peer = Framed::new(peer.unwrap(), LocoCodec::default());
+    let (result, ()) = tokio::join!(job.verify_selected(&session, room, cancel), async {
+        let request = peer.next().await.unwrap().unwrap();
+        assert_eq!(request.command.as_str(), "CHATINFO");
+        let mut response = Packet::from_document(
+            request.id,
+            Command::new("CHATINFO").unwrap(),
+            &bson::doc! {},
+        )
+        .unwrap();
+        response.status = (-12i16) as u16;
+        peer.send(response).await.unwrap();
+    });
+    result.unwrap();
+    let status = job.status(7);
+    assert_eq!(status["phase"], "room-verification-required");
+    assert_eq!(status["outcome"], "room-query-rejected");
+    assert_eq!(status["server_status"], -12);
+    assert!(!*job.stop.borrow());
+    job.enqueue(7, Request::Rooms).unwrap();
+    assert!(matches!(queue.try_recv().unwrap().request, Request::Rooms));
     session.disconnect_checked().await.unwrap();
 }
 

@@ -49,6 +49,31 @@ An unconfigured web panel prints a single-use setup token to the private host
 console. Its ten-minute lifetime is process local. You can also configure the
 administrator from the CLI before the first web start.
 
+## Account authentication status
+
+The Account page keeps the last submission, current stage, timestamps, LOGINLIST
+write state, and durable recovery restriction visible while it polls. Use
+**Refresh** if the last status read failed. If a submission response was lost,
+check status before deciding whether to give a new approval. Passwords are
+submitted only once per approved browser action. Once the account is verified,
+use **Manage rooms** to continue to room selection.
+
+The local administrator sign-in cooldown, network preflight cooldown, account
+start cooldown, and durable recovery intervention have separate labels. A
+provider HTTP status or LOCO code is shown separately when available. The recovery
+ledger remains read-only in the Account page and the console. Use
+`sculk account status` or `sculk account recovery status` to inspect it.
+[Recovery and operator procedure](recovery.md)
+
+The panel embeds JetBrains Mono v2.304 under the SIL Open Font License and uses a
+local system fallback for glyphs such as Korean. The browser uses no remote font
+service. [Font license](../apps/sculk/src/web/assets/JetBrainsMono-OFL.txt)
+
+To reproduce the Account-page regression tests with local fixtures, build
+with `--features web` and run
+`CHROMIUM_PATH=/usr/bin/chromium node scripts/web-auth-smoke.cjs target/release/sculk`
+with Playwright installed.
+
 ## Administrative console
 
 Enter `sculk help` in the **running** process's stdin. The Egg uses its

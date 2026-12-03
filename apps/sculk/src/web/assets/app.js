@@ -3,7 +3,7 @@ const q = id => document.getElementById(id);
 const all = selector => [...document.querySelectorAll(selector)];
 const ko = {
   administration:"관리 콘솔", setupToken:"비공개 콘솔의 설정 토큰", adminPassword:"Sculk 관리자 비밀번호",
-  overview:"개요", authentication:"인증", rooms:"채팅방", scripts:"스크립트", configuration:"설정", diagnostics:"진단", logout:"로그아웃",
+  overview:"개요", authentication:"계정", accountStatus:"인증 상태", rooms:"채팅방", scripts:"스크립트", configuration:"설정", diagnostics:"진단", logout:"로그아웃",
   passwordRecovery:"관리자 비밀번호 재설정 토큰 사용", changeAdminPassword:"관리자 비밀번호", currentAdminPassword:"현재 관리자 비밀번호", newAdminPassword:"새 관리자 비밀번호", changePassword:"비밀번호 변경 후 로그아웃",
   validation:"호환성 검증 단계", account:"카카오톡 계정 연결",
   advancedConnection:"고급 연결 설정", connectionSettings:"연결 설정", connectionLocation:"인증 화면에서 계정과 고급 연결 설정을 함께 관리합니다.",
@@ -42,6 +42,7 @@ const text = (en, korean) => language.current === "ko" ? korean : en;
 const local = key => (language.current === "ko" && ko[key]) || original.get(key) || key;
 let csrf = null, setupRequired = false, view = "overview", editor = { name:null, version:null, dirty:false }, review = null;
 let profile = null, status = null, accountView = null, timer = null, polling = false, noticeTimer = null;
+let authReport = null, authSubmitting = false, authNotice = null, authStale = false, awaitedAttempt = null, awaitingReview = false, accountRefresh = 0;
 let chosenRooms = new Set(), selectionInitialized = false, savedRooms = [], roomUpdating = false;
 let kickPolicy = null, kickSaving = false, kickRequestedRoom = null, kickLoading = false, kickMemberError = null;
 
@@ -64,7 +65,9 @@ const errors = {
 
   "administrator-session-required":["Sign in again.","다시 로그인하세요."],
   "request-not-authorized":["Authorization failed. Check your password, setup token and HTTPS origin.","인증에 실패했습니다. 비밀번호, 설정 토큰과 HTTPS 주소를 확인하세요."],
-  "retry-after-cooldown":["Too many attempts. Wait before trying again.","시도가 너무 많습니다. 잠시 후 다시 시도하세요."],
+  "administrator-authentication-cooldown":["The panel administrator sign-in is rate limited locally. Wait before signing in again.","관리자 로그인 간격 제한입니다. 잠시 후 패널에 다시 로그인하세요."],
+  "administrator-authentication-in-progress":["An administrator sign-in or password change is already running.","관리자 로그인 또는 비밀번호 변경이 진행 중입니다."],
+  "request-uncertain":["The panel did not receive a usable response. Check status before retrying.","패널이 응답을 확인하지 못했습니다. 다시 시도하기 전에 상태를 확인하세요."],
   "profile-validation-required":["Validate the private profile first.","먼저 비공개 프로필을 검증하세요."],
   "profile-attestation-required":["Complete the compatibility checks before enabling continuous writes.","연속 전송 실행 전에 호환성 테스트를 완료하세요."],
   "reference-preset-only-for-first-setup":["A profile already exists. Use advanced settings.","저장된 프로필이 있습니다. 고급 설정을 이용하세요."],
@@ -80,12 +83,18 @@ async function api(path, data, anonymous = false) {
   const method = data === undefined ? "GET" : "POST";
   const headers = data === undefined ? {} : {"Content-Type":"application/json"};
   if (!anonymous && csrf && data !== undefined) headers["X-Sculk-CSRF"] = csrf;
-  const reply = await fetch(path, {method, headers, credentials:"same-origin", cache:"no-store", redirect:"error",
+  let reply, value;
+  try {
+  reply = await fetch(path, {method, headers, credentials:"same-origin", cache:"no-store", redirect:"error",
     signal:AbortSignal.timeout(12000), body:data === undefined ? undefined : JSON.stringify(data)});
-  const value = await reply.json();
+  value = await reply.json();
+  } catch {
+    throw Object.assign(new Error(describe("request-uncertain")),{code:"request-uncertain"});
+  }
   if (!reply.ok) {
     if (reply.status === 401 && csrf) showGate().catch(() => {});
-    throw new Error(describe(value.error));
+    const code = typeof value?.error === "string" ? value.error : "request-uncertain";
+    throw Object.assign(new Error(describe(code)),{code});
   }
   return value;
 }
@@ -114,6 +123,8 @@ function dropReview() {
 async function showGate() {
   csrf = null;
   status = null;
+  authReport = null; authNotice = null; authStale = false; awaitedAttempt = null; awaitingReview = false;
+  ++accountRefresh;
   profile = null;
   accountView = null;
   chosenRooms.clear(); selectionInitialized = false; roomUpdating = false;
@@ -145,7 +156,7 @@ async function enter() {
   csrf = session.csrf;
   q("gate").hidden = true;
   q("shell").hidden = false;
-  await loadProfile();
+  try { await loadProfile(); } catch (error) { authNotice = error.code || "private-profile-unavailable"; }
   await selectView(profile ? "overview" : "authentication");
   await poll();
 }
@@ -167,6 +178,7 @@ async function selectView(selected) {
     await poll();
     draw();
   }
+  if (selected === "authentication") { drawAccount(); await refreshAccount(); }
   if (selected === "rooms" || selected === "authentication") await poll();
 }
 function row(list,label,value) {
@@ -192,9 +204,11 @@ const phases = {
   ready:["Account connected","계정 연결 완료"], running:["Bot active","봇 실행 중"],
   "controlled-command":["Command validation active","명령어 검증 중"],
   disconnected:["Disconnected","연결 종료"], failed:["Failed","실패"], "reauthorization-required":["Reauthorization required","재인증 필요"],
+  "room-verification-required":["Saved room verification required","저장된 채팅방 확인 필요"],
   reconnecting:["Reconnecting","재연결 중"], lagged:["Recovering after queue lag","큐 지연 복구 중"],
 };
 function draw() {
+  drawAccount();
   if (!status) return;
   const operation = status.operation, stable = operation?.runtime;
   const label = stable?.status === "reconnecting" || stable?.status === "lagged" ? stable.status : operation?.phase || "disconnected";
@@ -226,8 +240,6 @@ function draw() {
   const ready = operation?.phase === "ready" && operation.owner && !operation.busy;
   const pending = operation && !["failed","disconnected","reauthorization-required"].includes(operation.phase);
   q("reset-room").hidden = !profile?.test_room_id || Boolean(pending);
-  q("account").querySelector('button[type="submit"]').disabled = Boolean(pending);
-  q("cancel").disabled = !pending;
   const running = Boolean(operation?.running);
   q("activate").elements.writes.disabled = !ready;
   fill(q("activation-note"), running
@@ -243,7 +255,7 @@ function draw() {
   if (status.unresolved_test_write) q("compatibility-tests").open = true;
   q("receive").disabled = operation?.phase !== "ready" || operation.busy;
   q("members").disabled = operation?.phase !== "ready" || operation.busy;
-  q("list-rooms").disabled = !["ready","awaiting-room-selection"].includes(operation?.phase) || operation.busy;
+  q("list-rooms").disabled = !["ready","awaiting-room-selection","room-verification-required"].includes(operation?.phase) || operation.busy;
   q("send-review").querySelector("button").disabled = !["ready","running"].includes(operation?.phase) || operation.busy || status.unresolved_test_write;
   q("activate").querySelector('button[type="submit"]').disabled = !ready || !chosenRooms.size || roomUpdating || status.unresolved_test_write;
   q("attest").disabled = !operation?.milestones?.write_acknowledged || !operation?.milestones?.controlled_message || operation.busy;
@@ -351,6 +363,133 @@ function draw() {
     renderRooms(q("room-list"),sorted.filter(item => !query || [item.name,item.id,item.type].some(value => String(value || "").toLowerCase().includes(query))),query ? text("No matching rooms.","검색 결과 없음") : text("No rooms loaded.","불러온 채팅방 없음"));
   }
 }
+const accountMessages = {
+  "local-recovery-intervention-required":["Sculk blocked a new login using the saved recovery record. Review the first recorded restriction below.","저장된 복구 기록에 따라 Sculk이 새 로그인을 차단했습니다. 아래의 최초 제한 사유를 확인하세요."],
+  "local-account-start-cooldown":["Sculk is enforcing the local interval between account starts. Wait for the displayed interval.","Sculk의 계정 시작 간격 제한입니다. 표시된 시간이 지나면 다시 시도할 수 있습니다."],
+  "an-account-operation-is-already-active":["An account operation is already active. Follow its status here.","이미 계정 작업이 진행 중입니다. 이 화면에서 상태를 확인하세요."],
+  "preflight-in-progress":["Wait for the separate network preflight to finish before authenticating.","별도의 네트워크 사전 확인이 끝난 후 계정을 인증하세요."],
+  "network-preflight-cooldown":["The local network preflight interval has not elapsed. This is separate from account authentication.","로컬 네트워크 사전 확인 간격이 지나지 않았습니다. 계정 인증과 별개입니다."],
+  "another-management-change-is-in-progress":["A panel change is in progress. Wait for it to finish and review status.","관리 패널 작업이 진행 중입니다. 완료 후 상태를 확인하세요."],
+  "profile-not-configured":["Save a validated connection profile before authenticating.","인증 전에 검증된 연결 설정을 저장하세요."],
+  "profile-validation-required":["Open Advanced connection settings and correct the local profile errors.","고급 연결 설정을 열고 로컬 설정 오류를 수정하세요."],
+  "private-profile-unavailable":["The saved private profile could not be read. Check its configuration and permissions.","저장된 비공개 프로필을 읽을 수 없습니다. 설정과 권한을 확인하세요."],
+  "configured-account-mismatch":["Use the account bound to the saved profile.","저장된 프로필에 연결된 계정을 사용하세요."],
+  "account-and-room-consent-required":["Approve the configured account and selected room before starting.","시작 전에 설정된 계정과 선택된 채팅방을 승인하세요."],
+  "invalid-account-submission":["Check the saved account, selected room, and password field before submitting.","저장된 계정, 선택한 채팅방, 비밀번호 입력값을 확인하세요."],
+  "session-owner-conflict":["Another process owns this account or device. Stop that operation before starting another.","다른 프로세스가 이 계정 또는 기기를 사용 중입니다. 기존 작업을 먼저 종료하세요."],
+  "recovery-storage-unavailable":["The private recovery record could not be read or saved safely. Check host storage and permissions.","비공개 복구 기록을 안전하게 읽거나 저장할 수 없습니다. 호스트 저장소와 권한을 확인하세요."],
+  "credentials-rejected":["The provider rejected the supplied credentials. Verify the account in the official KakaoTalk app before further action.","제공자가 자격 증명을 거부했습니다. 공식 카카오톡 앱에서 계정을 먼저 확인하세요."],
+  "server-rejected":["The remote service rejected a request. Review the stage and numeric code before taking further action.","원격 서비스가 요청을 거부했습니다. 다음 조치를 하기 전에 단계와 응답 코드를 확인하세요."],
+  "session-rejected":["The remote service rejected LOCO authorization. Verify the account in the official app.","원격 서비스가 LOCO 인증을 거부했습니다. 공식 앱에서 계정을 확인하세요."],
+  "session-revoked":["The remote session was revoked. Verify the account in the official app.","원격 세션이 취소되었습니다. 공식 앱에서 계정을 확인하세요."],
+  "provider-rate-limited":["The authentication provider returned HTTP 429. Stop attempts and verify the account through the official app.","인증 제공자가 HTTP 429를 반환했습니다. 시도를 중단하고 공식 앱에서 계정을 확인하세요."],
+  "provider-http-refused":["The authentication provider refused access. Check the HTTP code and verify the account in the official app.","인증 제공자가 접근을 거부했습니다. HTTP 코드와 공식 앱의 계정 상태를 확인하세요."],
+  "http-status":["The authentication provider returned an HTTP error. Check the status code and provider availability.","인증 제공자가 HTTP 오류를 반환했습니다. 상태 코드와 서비스 가용성을 확인하세요."],
+  "timeout":["The displayed stage timed out. Check the network route and review whether LOGINLIST was submitted.","표시된 단계에서 시간이 초과되었습니다. 네트워크 경로와 LOGINLIST 전송 여부를 확인하세요."],
+  "session-timeout":["The LOCO session did not finish within its deadline. Check the transport and submission status.","LOCO 세션이 제한 시간 안에 완료되지 않았습니다. 전송 상태와 연결 경로를 확인하세요."],
+  "session-connection-interrupted":["The LOCO connection ended. Check the transport and whether LOGINLIST was submitted.","LOCO 연결이 종료되었습니다. 연결 경로와 LOGINLIST 전송 여부를 확인하세요."],
+  "http-transport-or-tls":["The provider connection or TLS verification failed. Check the host network and trust configuration.","제공자 연결 또는 TLS 검증에 실패했습니다. 호스트 네트워크와 신뢰 설정을 확인하세요."],
+  "request-uncertain":["The panel did not receive the submission response. Refresh status before deciding what to do. The password was not resubmitted.","패널이 제출 응답을 받지 못했습니다. 상태를 새로고침한 뒤 다음 조치를 결정하세요. 비밀번호를 다시 전송하지 않았습니다."],
+  "request-cancelled":["Account submission was cancelled.","계정 인증 제출을 취소했습니다."],
+};
+const accountCopy = (code, fallback) => accountMessages[code] ? text(...accountMessages[code]) : errors[code] ? describe(code) : fallback;
+function dateText(seconds) {
+  if (!Number.isFinite(seconds)) return null;
+  const date = new Date(seconds*1000);
+  return Number.isFinite(date.getTime())
+    ? new Intl.DateTimeFormat(language.current,{dateStyle:"medium",timeStyle:"medium"}).format(date) : null;
+}
+function drawAccount() {
+  const operation = authReport ? authReport.operation : status?.operation;
+  const pending = operation?.pending ?? Boolean(operation && !["failed","disconnected","reauthorization-required"].includes(operation.phase));
+  const recovery = authReport?.recovery;
+  const preflight = authReport?.preflight;
+  const request = authReport?.request;
+  const roomFailed = operation?.phase === "room-verification-required";
+  const failed = roomFailed || ["failed","reauthorization-required"].includes(operation?.phase);
+  const deniedStart = request && request.outcome !== "accepted";
+  const blocked = recovery?.state === "blocked";
+  const reason = operation?.http_status === 429 ? "provider-rate-limited" : [401,403].includes(operation?.http_status) ? "provider-http-refused" : operation?.outcome;
+  const submission = operation?.loginlist_submission;
+  const form = q("account");
+  const cooldown = authReport?.start_cooldown_seconds;
+  form.querySelector('button[type="submit"]').disabled = Boolean(authSubmitting || awaitedAttempt || awaitingReview || blocked || pending || cooldown || preflight?.state === "in-progress");
+  q("cancel").disabled = !pending;
+  q("account-status-rooms").hidden = !(operation?.owner && ["ready","awaiting-room-selection","room-verification-required","running"].includes(operation.phase));
+  q("account-status").dataset.state = blocked ? "blocked" : failed || deniedStart || authNotice ? "failed" : pending ? "pending" : "idle";
+  const header = authSubmitting ? text("Submitting the authorized request…","승인된 요청을 제출하는 중…")
+    : blocked ? accountCopy("local-recovery-intervention-required")
+    : authNotice ? accountCopy(authNotice, text("The panel could not start authentication. Review the request and saved profile.","인증을 시작할 수 없습니다. 요청과 저장된 프로필을 확인하세요."))
+    : roomFailed ? text("The account is connected. The saved room could not be verified. Refresh rooms to check it again or disconnect to reset the saved room.","계정은 연결됐지만 저장된 채팅방을 확인하지 못했습니다. 채팅방을 새로고침해 다시 확인하거나, 연결을 해제한 뒤 저장된 채팅방을 초기화하세요.")
+    : pending ? (phases[operation.phase] ? text(...phases[operation.phase]) : operation.phase)
+    : failed ? accountCopy(reason, text("Authentication stopped. Review the recorded stage and failure category.","인증이 중단됐습니다. 기록된 단계와 오류 범주를 확인하세요."))
+    : deniedStart && !["local-account-start-cooldown","preflight-in-progress"].includes(request.outcome) ? accountCopy(request.outcome, text("The panel declined the last submission.","패널이 마지막 요청을 거부했습니다."))
+    : cooldown ? accountCopy("local-account-start-cooldown")
+    : awaitedAttempt ? text("Accepted. Waiting for the account worker…","요청을 받았습니다. 계정 작업을 기다리는 중…")
+    : text("Waiting for an authorized account request.","승인된 계정 인증 요청을 기다리는 중입니다.");
+  if (q("account-status-message").textContent !== header) fill(q("account-status-message"),header);
+  q("account-status-stale").hidden = !authStale;
+  fill(q("account-status-stale"),text("Status refresh failed. The details below are from the last successful check. Use Refresh to check again.","상태 새로고침에 실패했습니다. 아래는 마지막으로 확인된 상태입니다. 새로고침으로 다시 확인하세요."));
+  const details = q("account-status-details");
+  details.replaceChildren();
+  const add = (en,ko,value) => { if (value !== null && value !== undefined) row(details,text(en,ko),value); };
+  add("Last panel request","마지막 패널 요청",request?.outcome);
+  add("Request time","요청 시각",dateText(request?.recorded_at));
+  add("Current stage","현재 단계",operation?.stage);
+  add("Attempt started","시도 시작",dateText(operation?.started_at));
+  add("Last state change","마지막 상태 변경",dateText(operation?.updated_at));
+  add("Attempt ended","시도 종료",dateText(operation?.finished_at));
+  add("LOGINLIST write","LOGINLIST 전송",{
+    "not-submitted":text("Not submitted","전송하지 않음"),
+    "write-unconfirmed":text("Write started, completion unknown","전송 시작, 완료 여부 불명"),
+    written:text("Written to transport","전송 계층에 기록됨")
+  }[submission]);
+  add("Failure category","실패 범주",failed ? operation.outcome : null);
+  add("Authentication result","인증 결과",failed && blocked ? accountCopy(reason, null) : null);
+  add("Provider HTTP / LOCO code","제공자 HTTP / LOCO 코드",
+    operation?.http_status != null ? "HTTP " + operation.http_status : operation?.server_status);
+  add("Local start cooldown","로컬 시작 대기 시간",cooldown ? cooldown + " s" : null);
+  add("Network preflight","네트워크 사전 확인",preflight?.state);
+  add("Preflight last started","사전 확인 시작 시각",dateText(preflight?.started_at));
+  add("Preflight completed","사전 확인 종료 시각",dateText(preflight?.finished_at));
+  add("Preflight cooldown","사전 확인 대기 시간",preflight?.cooldown_seconds ? preflight.cooldown_seconds + " s" : null);
+  add("Recovery record","복구 기록",recovery?.state);
+  add("First recorded restriction","최초 기록된 제한",recovery?.intervention);
+  if (blocked) {
+    const unknown = text("Unavailable in this record","이 기록에는 없음");
+    add("Restriction origin","제한이 기록된 단계",recovery.origin?.stage || unknown);
+    add("Restriction recorded at","제한 기록 시각",dateText(recovery.origin?.recorded_at) || unknown);
+    add("Exhausted budget","소진된 한도",recovery.origin?.budget);
+    add("Recorded provider code","기록된 제공자 코드",recovery.origin?.http_status != null ? "HTTP " + recovery.origin.http_status : recovery.origin?.server_status);
+    add("Required action","필요한 조치",recovery.official_account_verification_required
+      ? text("Verify the account in the official app, then have the operator review the saved restriction.","공식 앱에서 계정 상태를 확인한 뒤 운영자가 저장된 제한을 검토해야 합니다.")
+      : text("Operator review is required. Inspect the recorded stage and resolve the cause before another approval.","운영자 검토가 필요합니다. 기록된 단계와 원인을 확인한 뒤에만 다시 승인하세요."));
+  } else if (recovery?.state === "budget-exhausted" || recovery?.state === "unavailable") {
+    add("Required action","필요한 조치",recovery.state === "budget-exhausted"
+      ? text("Wait for an attempt to leave the rolling window. Another start now can latch the restriction.","시도가 집계 구간에서 벗어날 때까지 기다리세요. 지금 시작하면 제한이 고정될 수 있습니다.")
+      : accountCopy("recovery-storage-unavailable"));
+  }
+  for (const [key,en,ko] of [["passwords","Password admissions","비밀번호 제출 승인"],["connections","LOCO connection admissions","LOCO 연결 승인"]]) {
+    const attempts = recovery?.[key];
+    if (!attempts) continue;
+    add(en,ko,attempts.within_window + " / " + attempts.limit + text(" in the last hour"," (최근 1시간)"));
+    if (attempts.recorded_at.length) add(en + " recorded at",ko + " 기록 시각",attempts.recorded_at.map(dateText).join(" · "));
+  }
+}
+async function refreshAccount() {
+  const revision = ++accountRefresh;
+  try {
+    const latest = await api("/api/account/status");
+    if (revision !== accountRefresh || !csrf) return;
+    authReport = latest;
+    authStale = false;
+    awaitingReview = false;
+    if (latest.operation?.attempt_id === awaitedAttempt) awaitedAttempt = null;
+  } catch (error) {
+    if (revision === accountRefresh && csrf) authStale = true;
+  }
+  drawAccount();
+}
 async function poll() {
   if (!csrf || polling) return;
   clearTimeout(timer);
@@ -358,13 +497,10 @@ async function poll() {
   try {
     status = await api("/api/status");
     const operation = status.operation;
-    if (operation?.owner && operation.phase === "awaiting-room-selection" && view === "authentication") {
-      await loadProfile();
-      await selectView("rooms");
-    }
+    if (view === "authentication" || awaitedAttempt || awaitingReview) await refreshAccount();
     if (operation?.owner && (["rooms","overview","configuration"].includes(view) || operation.challenge_available)) {
       try { accountView = await api("/api/private"); }
-      catch { accountView = null; }
+      catch { if (operation.challenge_available && view === "authentication") authStale = true; accountView = null; }
     } else if (!operation?.challenge_available) {
       if (accountView) accountView.challenge = null;
       if (!operation?.owner || operation.phase === "disconnected" || operation.phase === "failed") accountView = null;
@@ -387,6 +523,9 @@ async function poll() {
       if (accountView.rooms.complete) chosenRooms = new Set([...chosenRooms].filter(id => available.has(id)));
     }
     draw();
+  } catch (error) {
+    if (view === "authentication") { authStale = true; drawAccount(); }
+    else notify(error.message);
   } finally {
     polling = false;
     if (csrf) timer = setTimeout(() => poll().catch(error => notify(error.message)),document.hidden ? 10000 : 3000);
@@ -548,34 +687,66 @@ on("change-password",async () => {
 },"submit");
 on("logout",async () => { await api("/api/logout",{confirm:true}); await showGate(); });
 on("account",async () => {
+  const button = q("account").querySelector('button[type="submit"]');
+  if (authSubmitting || button.disabled) return;
   const form = q("account"), e = form.elements;
-  if (!profile) {
-    if (q("advanced-connection").open) {
-      if (!q("settings").reportValidity()) return;
-      if (!await saveConnection()) return;
-    } else {
-      if (!ask("Use the Android Tablet reference preset? It pins the RSA key published by Agent Messenger/OpenKakao. Current Kakao server compatibility and key provenance are not independently verified. You can instead use advanced settings and your own trusted key.","Android Tablet 기본 설정을 사용할까요? Agent Messenger/OpenKakao에 공개된 RSA 키를 고정 사용합니다. 현재 카카오 서버 호환성과 키 출처는 독립 검증되지 않았습니다. 직접 확인한 키를 사용하려면 고급 설정을 이용하세요.")) return;
-      const result = await api("/api/profile/reference",{email:e.email.value.trim(),confirm:true});
-      if (!result.ok) {
-        q("advanced-connection").open = true;
-        configResult(result);
+  const fields = {email:e.email.value.trim(),password:e.password.value,account_approved:e.account_approved.checked};
+  if (!fields.account_approved || !fields.password) return;
+  authSubmitting = true;
+  authNotice = null;
+  e.password.value = "";
+  let submitted = false;
+  drawAccount();
+  try {
+    if (!profile) {
+      if (q("advanced-connection").open) {
+        if (!q("settings").reportValidity() || !await saveConnection()) {
+          authNotice = "profile-validation-required";
+          return;
+        }
+      } else {
+        if (!ask("Use the Android Tablet reference preset? It pins the RSA key published by Agent Messenger/OpenKakao. Current Kakao server compatibility and key provenance are not independently verified. Use advanced settings for your own trusted key.","Android Tablet 기본 설정을 사용할까요? Agent Messenger/OpenKakao에 공개된 RSA 키를 고정 사용합니다. 현재 호환성과 키 출처는 독립 검증되지 않았습니다. 직접 확인한 키는 고급 설정에서 지정하세요.")) {
+          authNotice = "request-cancelled";
+          return;
+        }
+        const result = await api("/api/profile/reference",{email:fields.email,confirm:true});
+        if (!result.ok) {
+          q("advanced-connection").open = true;
+          configResult(result);
+          authNotice = "profile-validation-required";
+          return;
+        }
+        await loadProfile();
+      }
+    } else if (profile.email !== fields.email) {
+      q("advanced-connection").open = true;
+      if (!q("settings").reportValidity() || !await saveConnection()) {
+        authNotice = "configured-account-mismatch";
         return;
       }
-      await loadProfile();
     }
-  } else if (profile.email !== e.email.value.trim()) {
-    q("advanced-connection").open = true;
-    if (!q("settings").reportValidity() || !await saveConnection()) return;
+    fields.room = profile?.test_room_id || "";
+    fields.room_approved = Boolean(fields.room);
+    dropReview();
+    accountView = null;
+    chosenRooms = new Set(savedRooms);
+    selectionInitialized = true;
+    submitted = true;
+    const reply = await api("/api/account/start",fields);
+    awaitedAttempt = reply.attempt_id;
+  } catch (error) {
+    authNotice = submitted && error.code === "request-uncertain" ? "request-uncertain" : error.code || "profile-validation-required";
+    awaitingReview = authNotice === "request-uncertain";
+  } finally {
+    fields.password = "";
+    e.account_approved.checked = false;
+    authSubmitting = false;
+    drawAccount();
+    await refreshAccount();
   }
-  const room = profile?.test_room_id || "";
-  // Legacy test-room metadata does not select operating rooms.
-  const fields = {email:e.email.value.trim(),password:e.password.value,room,
-    account_approved:e.account_approved.checked,room_approved:Boolean(room)};
-  e.password.value = ""; e.account_approved.checked = false;
-  dropReview(); accountView = null;
-  chosenRooms = new Set(savedRooms); selectionInitialized = true;
-  await api("/api/account/start",fields); await poll();
 },"submit");
+on("account-status-refresh",refreshAccount);
+on("account-status-rooms",() => selectView("rooms"));
 for (const [id,path] of [
   ["register-yes","/api/account/register"],["receive","/api/test/receive"],
   ["members","/api/rooms/members"],["list-rooms","/api/rooms/list"],["attest","/api/profile/attest"],
@@ -583,7 +754,12 @@ for (const [id,path] of [
 ]) {
   on(id,async () => {
     if (id === "attest" && !ask("Record your owner attestation for this exact profile and room?","이 프로필과 채팅방을 소유자가 검증한 것으로 기록할까요?")) return;
-    await api(path,{confirm:true});
+    try { await api(path,{confirm:true}); }
+    catch (error) {
+      if (id !== "preflight") throw error;
+      authNotice = error.code; await refreshAccount(); return;
+    }
+    if (id === "preflight") { authNotice = null; await refreshAccount(); }
     if (id === "attest") await loadProfile();
     await poll();
   });
