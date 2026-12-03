@@ -31,7 +31,6 @@ use zeroize::Zeroizing;
 pub const PROFILE: &str = "auth.json";
 const WRITE_LEDGER: &str = "web-test-write.json";
 const AUTH_DELAY: Duration = Duration::from_secs(30);
-const PROBE_HEARTBEAT: Duration = Duration::from_secs(20);
 
 #[derive(Default)]
 pub struct Coordinator {
@@ -287,12 +286,13 @@ impl Job {
 
     async fn watch_owner(&self, admin: &Admin) {
         loop {
-            tokio::time::sleep(Duration::from_secs(1)).await;
-            if !self.verified.load(Ordering::Acquire)
-                && !admin.active(self.owner.load(Ordering::Acquire))
-            {
+            if self.verified.load(Ordering::Acquire) {
+                std::future::pending::<()>().await;
+            }
+            if !admin.active(self.owner.load(Ordering::Acquire)) {
                 return;
             }
+            tokio::time::sleep(Duration::from_secs(1)).await;
         }
     }
 
@@ -634,10 +634,26 @@ impl Job {
                     Some(RuntimeError::Intervention)
                 ) || matches!(
                     err.downcast_ref::<sculk_client::auth::Error>(),
-                    Some(sculk_client::auth::Error::Expired)
+                    Some(
+                        sculk_client::auth::Error::Expired
+                            | sculk_client::auth::Error::Rejected(_)
+                            | sculk_client::auth::Error::InvalidCredentials(_)
+                    )
+                ) || matches!(
+                    err.downcast_ref::<sculk_client::session::AuthError>(),
+                    Some(
+                        sculk_client::session::AuthError::Revoked
+                            | sculk_client::session::AuthError::Protocol
+                    )
                 ) || matches!(
                     err.downcast_ref::<sculk_client::connect::Error>(),
-                    Some(sculk_client::connect::Error::Expired)
+                    Some(
+                        sculk_client::connect::Error::Expired
+                            | sculk_client::connect::Error::RecoveryRequired
+                            | sculk_client::connect::Error::Renewal(_)
+                            | sculk_client::connect::Error::Rejected(..)
+                            | sculk_client::connect::Error::Auth(_)
+                    )
                 ) =>
             {
                 "reauthorization-required"
@@ -738,29 +754,6 @@ impl Job {
         Ok(())
     }
 
-    async fn probe_keepalive(session: &Session) {
-        let mut tick = tokio::time::interval(PROBE_HEARTBEAT);
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
-            tick.tick().await;
-            let packet = sculk_protocol::Packet::from_document(
-                0,
-                sculk_protocol::Command::new("PING").expect("constant command"),
-                &bson::doc! {},
-            )
-            .expect("constant packet");
-            if let Err(error) = session.request(packet).await {
-                let error: sculk_auth_client::Failure = Box::new(error);
-                eprintln!(
-                    "probe-heartbeat outcome={}",
-                    sculk_auth_client::failure_category(&error)
-                );
-                // The probe observes terminal session state independently. Do
-                // not abandon an in-flight WRITE just because PING timed out.
-            }
-        }
-    }
-
     async fn probe(
         &self,
         state: Arc<State>,
@@ -771,22 +764,25 @@ impl Job {
     ) -> Result<()> {
         loop {
             let mut session_state = session.subscribe();
-            let outcome: Result<_> = tokio::select! {
-                result = async {
-                if let Some(room) = self.room() {
-                    let details = self.verify_room(&session, room, cancel.clone()).await?;
-                    self.progress.completed(Stage::RoomSelection);
-                    self.details.lock().map_err(|_| "room status unavailable")?.selected = Some(details);
-                    self.phase("ready");
-                if self.details.lock().map_err(|_| "room status unavailable")?.rooms.is_none() {
-                    self.list_rooms(&session, cancel.clone()).await;
+            let outcome: Result<_> = async {
+                if let Some(reason) = crate::live::session_loss(&session) {
+                    return Err(reason.into());
                 }
+                if let Some(room) = self.room() {
+                    self.verify_selected(&session, room, cancel.clone()).await?;
+                    let list_missing = self.details.lock().map_err(|_| "room status unavailable")?.rooms.is_none();
+                    if list_missing {
+                        self.list_rooms(&session, cancel.clone()).await;
+                    }
                 } else {
                     self.phase("listing-rooms");
                     self.list_rooms(&session, cancel.clone()).await;
                     self.phase("awaiting-room-selection");
                 }
                 loop {
+                    if let Some(reason) = crate::live::session_loss(&session) {
+                        return Err(reason.into());
+                    }
                     let request = tokio::select! { biased;
                         _ = crate::live::wait_cancel(&mut cancel) => return Ok(None),
                         change = session_state.changed() => {
@@ -810,7 +806,13 @@ impl Job {
                         continue;
                     }
                     match request {
-                        Request::Rooms => self.list_rooms(&session, cancel.clone()).await,
+                        Request::Rooms => {
+                            self.list_rooms(&session, cancel.clone()).await;
+                            let needs_verification = self.details.lock().map_err(|_| "room status unavailable")?.selected.is_none();
+                            if let Some(room) = self.room().filter(|_| needs_verification) {
+                                self.verify_selected(&session, room, cancel.clone()).await?;
+                            }
+                        }
                         Request::Select(room) => {
                             let result = self.select_room(&state, &session, room, cancel.clone()).await;
                             self.complete_action("room-selection", if result.is_ok() { "passed" } else { "read-failed" });
@@ -877,33 +879,26 @@ impl Job {
                         }
                     }
                 }
-                } => result,
-                _ = Self::probe_keepalive(&session) => unreachable!("heartbeat loop does not return"),
-            };
+            }.await;
             let (writes, trigger, rooms) = match outcome {
                 Ok(Some(action)) => action,
                 other => {
-                    let closed =
-                        tokio::time::timeout(Duration::from_secs(6), session.disconnect_checked())
-                            .await;
-                    if matches!(closed, Ok(Ok(()))) {
-                        self.progress.completed(Stage::Shutdown);
-                    }
-                    if !*cancel.borrow()
-                        && other.as_ref().err().is_some_and(|error| {
-                            matches!(
-                                error.downcast_ref::<sculk_client::session::AuthError>(),
-                                Some(
-                                    sculk_client::session::AuthError::Interrupted
-                                        | sculk_client::session::AuthError::Expired
-                                )
-                            )
-                        })
-                    {
-                        self.phase("connecting");
-                        self.complete_action("account", "reconnecting");
-                        session = self.reconnect_account(&authorized, cancel.clone()).await?;
-                        continue;
+                    let loss = crate::live::session_loss(&session);
+                    let retry = loss
+                        .as_ref()
+                        .map(|reason| authorized.record_loss(reason))
+                        .transpose()?;
+                    crate::live::close_session(&mut session, &self.progress).await;
+                    if let Some(reason) = loss {
+                        if retry == Some(false) {
+                            return Err(reason.into());
+                        }
+                        if !*cancel.borrow() {
+                            self.phase("connecting");
+                            self.complete_action("account", "reconnecting");
+                            session = authorized.recover(&self.progress, cancel.clone()).await?;
+                            continue;
+                        }
                     }
                     return other.map(|_| ());
                 }
@@ -987,6 +982,7 @@ impl Job {
             } else {
                 None
             };
+            let mut slot = Some(session);
             let result = {
                 let run = async {
                     let run_control = RunControl {
@@ -1001,7 +997,7 @@ impl Job {
                         multi::run(
                             setups,
                             &authorized,
-                            session,
+                            &mut slot,
                             run_control,
                             control,
                             &state.files.private,
@@ -1011,7 +1007,7 @@ impl Job {
                         setups
                             .pop()
                             .ok_or("missing room setup")?
-                            .run(&authorized, Some(session), run_control)
+                            .run_attached(&mut slot, run_control)
                             .await
                     }
                 };
@@ -1029,54 +1025,66 @@ impl Job {
                 .room_control
                 .lock()
                 .map_err(|_| "room control unavailable")? = None;
-            if *cancel.borrow() {
+            let Some(mut returned) = slot else {
                 return result;
+            };
+            let loss = crate::live::session_loss(&returned);
+            let retry = loss
+                .as_ref()
+                .map(|reason| authorized.record_loss(reason))
+                .transpose()?;
+            if *cancel.borrow() || loss.is_some() {
+                crate::live::close_session(&mut returned, &self.progress).await;
+                if *cancel.borrow()
+                    || result
+                        .as_ref()
+                        .err()
+                        .is_some_and(crate::live::uncertain_write)
+                {
+                    return result;
+                }
+                if retry == Some(false) {
+                    return Err(loss.expect("terminal loss").into());
+                }
+                self.phase("connecting");
+                self.complete_action("account", "reconnecting");
+                session = authorized.recover(&self.progress, cancel.clone()).await?;
+                continue;
             }
             let reason = match &result {
                 Ok(()) => "stopped",
                 Err(error) => super::runtime_failure(error),
             };
             eprintln!("bot-stopped outcome={reason}");
-            if result.as_ref().err().is_some_and(|error| {
-                matches!(
-                    error.downcast_ref::<RuntimeError>(),
-                    Some(RuntimeError::Intervention)
-                )
-            }) {
-                return result;
-            }
-            // The runner owns and closes its TCP session. Keep the verified
-            // in-memory authorization and reconnect without a password login.
-            self.phase("connecting");
             self.complete_action("bot-stop", reason);
-            session = self.reconnect_account(&authorized, cancel.clone()).await?;
+            // Transfer the very same connection back to the account probe.
+            session = returned;
         }
     }
 
-    async fn reconnect_account(
+    async fn verify_selected(
         &self,
-        authorized: &sculk_auth_client::Authorized,
-        mut cancel: watch::Receiver<bool>,
-    ) -> Result<Session> {
-        use sculk_client::recovery::AttemptError;
-        loop {
-            match authorized
-                .connect_persistent(&self.progress, cancel.clone())
-                .await
-            {
-                Ok(session) => return Ok(session),
-                Err(error) => match sculk_client::managed::classify(error) {
-                    AttemptError::Transient(_) => {
-                        tokio::select! {
-                            _ = crate::live::wait_cancel(&mut cancel) => return Err(sculk_client::connect::Error::Cancelled.into()),
-                            _ = tokio::time::sleep(Duration::from_secs(15)) => {}
-                        }
-                    }
-                    AttemptError::Permanent(error) => return Err(error.into()),
-                    _ => return Err(sculk_client::connect::Error::Cancelled.into()),
-                },
+        session: &Session,
+        room: RoomId,
+        cancel: watch::Receiver<bool>,
+    ) -> Result<()> {
+        let selected = self.verify_room(session, room, cancel).await;
+        let mut details = self.details.lock().map_err(|_| "room status unavailable")?;
+        match selected {
+            Ok(room) => {
+                self.progress.completed(Stage::RoomSelection);
+                details.selected = Some(room);
+                details.phase = "ready";
+            }
+            Err(_) => {
+                details.selected = None;
+                details.snapshot = None;
+                details.phase = "awaiting-room-selection";
+                details.action = "room";
+                details.outcome = "room-verification-failed";
             }
         }
+        Ok(())
     }
 
     async fn verify_room(

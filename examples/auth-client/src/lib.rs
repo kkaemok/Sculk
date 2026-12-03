@@ -2,12 +2,14 @@
 #![cfg(feature = "live")]
 mod diagnostics;
 mod owner;
+mod session_policy;
 mod ui;
 pub mod validation;
 pub use diagnostics::{Milestones, Progress, Stage};
 pub use owner::{
     browser_attestation, browser_configuration, browser_profile, permit_service, preflight,
-    signal_channel, Approved, Authorized, ConfigurationIssues, Prepared, RegistrationUi,
+    signal_channel, AccountState, Approved, Authorized, ConfigurationIssues, Prepared,
+    RegistrationUi,
 };
 use sculk_client::{
     auth,
@@ -167,6 +169,10 @@ pub fn status_codes(error: &Failure) -> (Option<i64>, Option<u16>) {
     if let Some(error) = error.downcast_ref::<Connect>() {
         return match error {
             Connect::Rejected(_, n) | Connect::Auth(AuthError::Rejected(n)) => (Some(*n), None),
+            Connect::Renewal(auth::Error::Rejected(n) | auth::Error::InvalidCredentials(n)) => {
+                (Some(*n), None)
+            }
+            Connect::Renewal(auth::Error::Http(n)) => (None, Some(*n)),
             Connect::Transport(_, sculk_client::Error::Rejected(n)) => {
                 (Some(i64::from(*n as i16)), None)
             }
@@ -247,6 +253,9 @@ pub fn failure_category(error: &Failure) -> &'static str {
         use sculk_client::session::AuthError;
         return match error {
             AuthError::Interrupted => "session-connection-interrupted",
+            AuthError::Revoked | AuthError::HeartbeatTimeout | AuthError::Protocol => {
+                error.category()
+            }
             AuthError::Expired => "session-expired",
             AuthError::Rejected(_) => "session-rejected",
             AuthError::Cancelled => "cancelled",
@@ -298,6 +307,9 @@ pub fn failure_category(error: &Failure) -> &'static str {
             Auth(_) => "loginlist-authentication",
             UnsupportedProfile(_) => "unsupported-protocol-profile",
             SessionOwned => "session-owner-conflict",
+            RecoveryRequired => "recovery-intervention-required",
+            RecoveryStorage => "recovery-storage-unavailable",
+            Renewal(_) => "renewal-intervention-required",
             Config => "configuration",
         };
     }

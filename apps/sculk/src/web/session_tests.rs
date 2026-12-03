@@ -274,7 +274,7 @@ fn diagnostics_preserve_typed_route_failure_without_peer_data() {
 }
 
 #[tokio::test]
-async fn probe_sends_ping_before_activation() {
+async fn authenticated_transport_sends_ping_before_activation() {
     let (settings, acceptor) = tls_support::tls_pair();
     let (client, peer) = tokio::io::duplex(8192);
     let (_stop, cancel) = watch::channel(false);
@@ -290,6 +290,7 @@ async fn probe_sends_ping_before_activation() {
         acceptor.accept(peer),
     );
     let mut session = session.unwrap();
+    session.set_heartbeat(Duration::from_secs(1)).unwrap();
     session
         .authenticate_with(
             AccessToken::new(
@@ -310,18 +311,17 @@ async fn probe_sends_ping_before_activation() {
         .await
         .unwrap();
     let mut peer = Framed::new(peer.unwrap(), LocoCodec::default());
-    {
-        let heartbeat = Job::probe_keepalive(&session);
-        tokio::pin!(heartbeat);
-        tokio::select! {
-            _ = &mut heartbeat => panic!("heartbeat ended"),
-            packet = peer.next() => {
-                let ping = packet.unwrap().unwrap();
-                assert_eq!(ping.command.as_str(), "PING");
-                peer.send(Packet::from_document(ping.id, Command::new("PING").unwrap(), &bson::doc! {}).unwrap()).await.unwrap();
-            }
-        }
-    }
+    let ping = tokio::time::timeout(Duration::from_secs(3), peer.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(ping.command.as_str(), "PING");
+    peer.send(
+        Packet::from_document(ping.id, Command::new("PING").unwrap(), &bson::doc! {}).unwrap(),
+    )
+    .await
+    .unwrap();
     session.disconnect_checked().await.unwrap();
 }
 

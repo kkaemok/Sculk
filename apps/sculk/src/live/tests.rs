@@ -29,6 +29,14 @@ pub(super) async fn connect_pair(
     cancel: watch::Receiver<bool>,
     lease: Duration,
 ) -> (Session, Peer) {
+    connect_pair_with_heartbeat(cancel, lease, None).await
+}
+
+async fn connect_pair_with_heartbeat(
+    cancel: watch::Receiver<bool>,
+    lease: Duration,
+    interval: Option<Duration>,
+) -> (Session, Peer) {
     let (settings, acceptor) = tls_support::tls_pair();
     let (left, right) = tokio::io::duplex(8192);
     let (guest, server) = tokio::join!(
@@ -46,6 +54,9 @@ pub(super) async fn connect_pair(
         acceptor.accept(right),
     );
     let mut guest = guest.unwrap();
+    if let Some(interval) = interval {
+        guest.set_heartbeat(interval).unwrap();
+    }
     let mut peer = Framed::new(server.unwrap(), LocoCodec::default());
     let (authorized, ()) = tokio::join!(
         guest.authenticate_with(
@@ -996,4 +1007,58 @@ fn new_room_directories_are_stable_and_independent() {
     drop(State::open(second, &b, true, 1, None).unwrap());
     assert_eq!(State::scoped_directory(first, &root).unwrap(), a);
     assert_eq!(State::scoped_directory(second, &root).unwrap(), b);
+}
+
+#[tokio::test]
+async fn heartbeat_remains_independent_of_a_blocked_room_handler() {
+    let (stop, cancel) = watch::channel(false);
+    let (session, mut peer) = connect_pair_with_heartbeat(
+        cancel.clone(),
+        Duration::from_secs(180),
+        Some(Duration::from_secs(30)),
+    )
+    .await;
+    tokio::time::pause();
+    let mut state_rx = session.subscribe();
+    let room_id = RoomId::new(ROOM).unwrap();
+    let state = State::probe(room_id);
+    let room = Room::new(room_id, 32, managed::Budget::default(), &state.staged).unwrap();
+    let mut bot = Bot::new(Default::default()).unwrap();
+    let working = Arc::new(Notify::new());
+    let ready = working.clone();
+    let release = Arc::new(Notify::new());
+    let wait = release.clone();
+    bot.on(EventKind::Message, move |_| {
+        let ready = ready.clone();
+        let wait = wait.clone();
+        async move {
+            ready.notify_one();
+            wait.notified().await;
+            Ok(())
+        }
+    })
+    .unwrap();
+    let progress = Progress::default();
+    let mut session = Some(session);
+    let runner = Runner::new(bot, room, state, &progress, cancel, None, None);
+    let (result, ()) = tokio::join!(
+        runner.run(|| std::future::ready(Ok(session.take().expect("one login only")))),
+        async {
+            watermark(&mut peer, 0).await;
+            push(&mut peer, 1, 0).await;
+            working.notified().await;
+            for _ in 0..2 {
+                let ping = receive(&mut peer, "PING").await;
+                peer.send(packet(ping.id, "PING", doc! {})).await.unwrap();
+                assert_eq!(
+                    *state_rx.borrow_and_update(),
+                    TransportSessionState::Authenticated
+                );
+            }
+            release.notify_one();
+            stop.send_replace(true);
+            assert!(peer.next().await.is_none());
+        }
+    );
+    result.unwrap();
 }
