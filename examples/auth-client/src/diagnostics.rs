@@ -1,7 +1,8 @@
 //! Fixed diagnostic labels and evidence bits; no user/peer strings are serializable.
-use serde::Serialize;
+use sculk_client::connect::{LoginSubmission, LoginTrace};
+use serde::{Deserialize, Serialize};
 use std::sync::Mutex;
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Stage {
     Configuration,
@@ -17,6 +18,7 @@ pub enum Stage {
     RoomAuthorization,
     DeviceIdentity,
     PasswordInput,
+    PasswordAdmission,
     HttpsAuthentication,
     DeviceRegistrationApproval,
     DeviceChallenge,
@@ -25,6 +27,9 @@ pub enum Stage {
     ExplicitRefresh,
     Getconf,
     Checkin,
+    ConnectionAdmission,
+    ChatTransport,
+    Session,
     Loginlist,
     RoomSelection,
     MessageReception,
@@ -49,6 +54,7 @@ impl Stage {
             Self::RoomAuthorization => "room-authorization",
             Self::DeviceIdentity => "device-identity",
             Self::PasswordInput => "password-input",
+            Self::PasswordAdmission => "password-admission",
             Self::HttpsAuthentication => "https-authentication",
             Self::DeviceRegistrationApproval => "device-registration-approval",
             Self::DeviceChallenge => "device-challenge",
@@ -57,6 +63,9 @@ impl Stage {
             Self::ExplicitRefresh => "explicit-refresh",
             Self::Getconf => "getconf",
             Self::Checkin => "checkin",
+            Self::ConnectionAdmission => "connection-admission",
+            Self::ChatTransport => "chat-transport",
+            Self::Session => "session",
             Self::Loginlist => "loginlist",
             Self::RoomSelection => "room-selection",
             Self::MessageReception => "message-reception",
@@ -102,16 +111,36 @@ impl StageState {
 pub struct Progress {
     pub stage: StageState,
     milestones: Mutex<Milestones>,
+    login: Mutex<LoginTrace>,
 }
 impl Default for Progress {
     fn default() -> Self {
         Self {
             stage: StageState(Mutex::new(Stage::Configuration)),
             milestones: Mutex::new(Milestones::default()),
+            login: Mutex::new(LoginTrace::default()),
         }
     }
 }
 impl Progress {
+    pub(crate) fn begin_connection(&self) -> LoginTrace {
+        let trace = LoginTrace::default();
+        *self.login.lock().unwrap_or_else(|error| error.into_inner()) = trace.clone();
+        self.stage.set(Stage::ConnectionAdmission);
+        trace
+    }
+    pub fn login_submission(&self) -> &'static str {
+        match self
+            .login
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .submission()
+        {
+            LoginSubmission::NotStarted => "not-submitted",
+            LoginSubmission::WriteUnconfirmed => "write-unconfirmed",
+            LoginSubmission::Written => "written",
+        }
+    }
     pub fn milestones(&self) -> Milestones {
         *self
             .milestones
@@ -153,7 +182,7 @@ impl Progress {
             }
             sculk_client::connect::Stage::Login => {
                 self.completed(Stage::Checkin);
-                Stage::Loginlist
+                Stage::ChatTransport
             }
         };
         self.stage.set(stage);

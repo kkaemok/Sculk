@@ -1,0 +1,143 @@
+name: Distribute verified main builds
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  offline:
+    uses: ./.github/workflows/ci.yml
+
+  native:
+    needs: offline
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {runner: ubuntu-24.04, arch: x86_64}
+          - {runner: ubuntu-24.04-arm, arch: aarch64}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    env:
+      BUILD_IMAGE: rust:1.100.0-bookworm@sha256:75d26c23c24cc6ea1cdabf0714a6bff8fd7bf3248716043fd7ae86dac7f41b94
+      RUNTIME_IMAGE: ghcr.io/pelican-eggs/yolks:debian@sha256:f4e18fadc9b2f2d1a300bffee78e5b87cccde4544e512acc36a1d370c1340121
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Build and test in native Debian Bookworm
+        shell: bash
+        run: |
+          test "$(uname -m)" = "$ARCH"
+          mkdir -p dist
+          docker run --rm --user "$(id -u):$(id -g)" \
+            -e HOME=/tmp -e CARGO_HOME=/tmp/sculk-cargo \
+            -e CARGO_PROFILE_DEV_DEBUG=0 -e CARGO_PROFILE_TEST_DEBUG=0 \
+            -e CARGO_INCREMENTAL=0 -e SCULK_DISTRIBUTION_COMMIT="$GITHUB_SHA" \
+            -v "$PWD:/src" -w /src "$BUILD_IMAGE" bash -euc '
+              cargo fetch --locked
+              cargo test --workspace --all-features --offline --locked
+              cargo build -p sculk --features web --release --offline --locked
+              install -m 0755 target/release/sculk "dist/sculk-linux-$(uname -m)"
+            '
+      - name: Check the binary inside the Egg runtime image
+        shell: bash
+        run: |
+          docker run --rm --network none --read-only --tmpfs /tmp \
+            --user 1000:1000 --entrypoint /bin/bash \
+            -e SCULK_DISTRIBUTION_COMMIT="$GITHUB_SHA" \
+            -v "$PWD/dist/sculk-linux-$ARCH:/sculk:ro" "$RUNTIME_IMAGE" -euc '
+              /sculk panel-release probe "$SCULK_DISTRIBUTION_COMMIT"
+              /sculk panel password --help
+              cd "$(mktemp -d)"
+              /sculk init
+              /sculk script check
+              printf "!ping\n:quit\n" | /sculk run --offline | grep -F "Pong!"
+              printf "\n[web]\nenabled = true\nbind = \"127.0.0.1\"\nport = 8080\n" >> sculk.toml
+              head -c 24 /dev/urandom | od -An -tx1 | tr -d " \n" \
+                | /sculk panel password set --stdin >/dev/null
+              /sculk web >web.log 2>&1 &
+              server=$!
+              trap "kill $server 2>/dev/null || true" EXIT
+              for retry in $(seq 20); do
+                if curl -fs --max-time 1 http://127.0.0.1:8080/ -o index.html; then
+                  break
+                fi
+                sleep 0.25
+              done
+              curl -fsS --max-time 2 http://127.0.0.1:8080/style.css -o style.css
+              curl -fsS --max-time 2 http://127.0.0.1:8080/app.js -o app.js
+              test -s index.html && test -s style.css && test -s app.js
+            '
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: sculk-${{ github.run_attempt }}-linux-${{ matrix.arch }}
+          path: dist/sculk-linux-${{ matrix.arch }}
+          if-no-files-found: error
+          retention-days: 30
+
+  publish:
+    if: github.repository == 'kkaemok/Sculk' && github.ref == 'refs/heads/main'
+    needs: [offline, native]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: sculk-${{ github.run_attempt }}-linux-*
+          path: dist
+          merge-multiple: true
+      - name: Generate the commit-bound SHA-256 manifest
+        run: |
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+
+          manifest = {
+              'schema': 1,
+              'commit': os.environ['GITHUB_SHA'],
+              'run_id': int(os.environ['GITHUB_RUN_ID']),
+              'run_attempt': int(os.environ['GITHUB_RUN_ATTEMPT']),
+          }
+          for arch in ('x86_64', 'aarch64'):
+              path = Path('dist') / f'sculk-linux-{arch}'
+              size = path.stat().st_size
+              if not 64 <= size <= 64 * 1024 * 1024:
+                  raise SystemExit(f'Invalid binary size for {arch}')
+              with path.open('rb') as binary:
+                  digest = hashlib.file_digest(binary, 'sha256').hexdigest()
+              manifest[arch] = {'sha256': digest, 'bytes': size}
+          Path('dist/distribution.json').write_text(json.dumps(manifest, indent=2) + '\n')
+          PY
+      - uses: actions/attest-build-provenance@62fc1d596301d0ab9914e1fec14dc5c8d93f65cd # v3.2.0
+        with:
+          subject-path: |-
+            dist/sculk-linux-x86_64
+            dist/sculk-linux-aarch64
+            dist/distribution.json
+      - name: Publish a new versioned release without replacing existing assets
+        shell: bash
+        run: |
+          tag="sculk-main-$GITHUB_SHA-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          tag_sha=$(jq -n --arg tag "$tag" --arg commit "$GITHUB_SHA" \
+            --rawfile message dist/distribution.json \
+            '{tag:$tag,object:$commit,type:"commit",message:$message}' \
+            | gh api "repos/$GITHUB_REPOSITORY/git/tags" --input - --jq .sha)
+          gh api "repos/$GITHUB_REPOSITORY/git/refs" \
+            -f ref="refs/tags/$tag" -f sha="$tag_sha" >/dev/null
+          gh release create "$tag" dist/sculk-linux-x86_64 dist/sculk-linux-aarch64 \
+            dist/distribution.json --repo "$GITHUB_REPOSITORY" --verify-tag --draft --latest=false \
+            --title "Sculk main $GITHUB_SHA" \
+            --notes "Verified Linux binaries with web support. Source $GITHUB_SHA. Build $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID."
+          gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false --latest=false

@@ -15,10 +15,11 @@
     <h1 data-i="administration">Management console</h1>
     <p id="gate-help" class="muted"></p>
     <form id="login">
-      <label id="setup-row" hidden><span data-i="setupToken">Private console setup token</span><input name="setup" autocomplete="off" maxlength="64"></label>
+      <label id="setup-row" hidden><span data-i="setupToken">Private console setup token</span><input name="setup" type="password" autocomplete="off" maxlength="64"></label>
       <label><span data-i="adminPassword">Sculk administrator password</span><input name="password" type="password" required minlength="14" maxlength="256" autocomplete="current-password"></label>
       <button type="submit" class="primary" id="login-button"></button>
     </form>
+    <button type="button" id="password-recovery" class="quiet" data-i="passwordRecovery" hidden>Use an administrator reset token</button>
     <button type="button" class="quiet lang" data-language>한국어</button>
   </main>
 </div>
@@ -78,8 +79,9 @@
       </section>
     </section>
     <section id="authentication" class="view" hidden>
-      <h1 data-i="authentication">Authentication</h1>
-      <div class="surface">
+      <h1 data-i="authentication">Account</h1>
+      <div class="account-layout">
+      <div class="surface account-access">
         <h2 data-i="account">KakaoTalk account access</h2>
         <p class="muted" data-i="accountExplanation">Use only an account you own and a room for which you have explicit authorization. The password is used for this run.</p>
         <form id="account">
@@ -93,6 +95,17 @@
           <button type="button" id="reset-room" hidden data-i="resetRoom">Reset legacy compatibility test room</button>
           <div class="actions"><button class="primary" type="submit" data-i="connect">Authenticate</button><button type="button" id="cancel" data-i="stop">Disconnect account</button></div>
         </form>
+      </div>
+      <section class="surface account-status" id="account-status" aria-labelledby="account-status-title">
+        <div class="account-status-head">
+          <h2 id="account-status-title" data-i="accountStatus">Authentication status</h2>
+          <button type="button" id="account-status-refresh" data-i="refresh">Refresh</button>
+        </div>
+        <p id="account-status-message" role="status"></p>
+        <p class="muted" id="account-status-stale" hidden></p>
+        <dl id="account-status-details" class="status-list"></dl>
+        <button type="button" id="account-status-rooms" data-i="manageRooms" hidden>Manage rooms</button>
+      </section>
       </div>
       <details class="surface advanced" id="advanced-connection">
         <summary data-i="advancedConnection">Advanced connection settings</summary>
@@ -162,6 +175,14 @@
     </section>
     <section id="configuration" class="view" hidden>
       <h1 data-i="configuration">Configuration</h1>
+      <details class="surface">
+        <summary data-i="changeAdminPassword">Administrator password</summary>
+        <form id="change-password">
+          <label><span data-i="currentAdminPassword">Current administrator password</span><input name="current" type="password" required minlength="14" maxlength="256" autocomplete="current-password"></label>
+          <label><span data-i="newAdminPassword">New administrator password</span><input name="password" type="password" required minlength="14" maxlength="256" autocomplete="new-password"></label>
+          <button type="submit" class="primary" data-i="changePassword">Change password and sign out</button>
+        </form>
+      </details>
       <div class="surface">
         <h2 data-i="connectionSettings">Connection settings</h2>
         <p class="muted" data-i="connectionLocation">Account and advanced connection settings are managed on the authentication page.</p>

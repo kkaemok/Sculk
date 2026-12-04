@@ -6,21 +6,23 @@ use tokio_util::codec::Framed;
 
 use crate::tls_support;
 
-fn fixture() -> (Arc<Job>, mpsc::Receiver<Request>) {
+fn fixture() -> (Arc<Job>, mpsc::Receiver<Queued>) {
     fixture_with_room(Some(RoomId::new(9_007_199_254_740_993).unwrap()))
 }
 
-fn fixture_with_room(room: Option<RoomId>) -> (Arc<Job>, mpsc::Receiver<Request>) {
+fn fixture_with_room(room: Option<RoomId>) -> (Arc<Job>, mpsc::Receiver<Queued>) {
     let (stop, _) = watch::channel(false);
     let (reload, _) = watch::channel(0);
     let (runtime_stop, _) = watch::channel(false);
     let (requests, receiver) = mpsc::channel(1);
     (
         Arc::new(Job {
+            id: 1,
             owner: AtomicU64::new(7),
             verified: AtomicBool::new(false),
             room: room.map_or_else(OnceLock::new, OnceLock::from),
             started: Instant::now(),
+            started_at: super::super::timestamp(),
             profile_stamp: [0; 32],
             account_profile_stamp: OnceLock::new(),
             selected_profile_stamp: OnceLock::new(),
@@ -36,6 +38,7 @@ fn fixture_with_room(room: Option<RoomId>) -> (Arc<Job>, mpsc::Receiver<Request>
             monitor: Monitor::new(8).unwrap(),
             runtime: Arc::new(Mutex::new(RuntimeStatus::default())),
             room_control: Mutex::new(None),
+            restart: Mutex::new(None),
         }),
         receiver,
     )
@@ -127,7 +130,7 @@ async fn browser_review_binds_text_and_room_and_uncertain_tls_write_cannot_resen
         assert!(job.submit(8, ticket).is_err());
         job.submit(7, ticket).unwrap();
         assert!(job.submit(7, ticket).is_err());
-        let Request::Send(room, message) = queue.recv().await.unwrap() else {
+        let Request::Send(room, message) = queue.recv().await.unwrap().request else {
             panic!("expected reviewed send")
         };
 
@@ -252,7 +255,9 @@ fn discovery_is_read_only_until_an_explicit_listed_room_is_selected() {
         .enqueue(7, Request::Select(RoomId::new(42).unwrap()))
         .is_err());
     job.enqueue(7, Request::Select(room)).unwrap();
-    assert!(matches!(queue.try_recv(), Ok(Request::Select(id)) if id == room));
+    assert!(
+        matches!(queue.try_recv().map(|queued| queued.request), Ok(Request::Select(id)) if id == room)
+    );
     assert!(job.room().is_none());
     assert!(!job.can_attest(7, [0; 32]));
 }
@@ -325,6 +330,68 @@ async fn authenticated_transport_sends_ping_before_activation() {
     session.disconnect_checked().await.unwrap();
 }
 
+#[tokio::test]
+async fn rejected_saved_room_reports_the_block_without_discarding_the_account() {
+    let (job, mut queue) = fixture();
+    let room = job.room().unwrap();
+    let (settings, acceptor) = tls_support::tls_pair();
+    let (client, peer) = tokio::io::duplex(8192);
+    let (_stop, cancel) = watch::channel(false);
+    let (session, peer) = tokio::join!(
+        Session::establish(
+            client,
+            "localhost",
+            &settings,
+            Duration::from_secs(2),
+            sculk_client::Config::default(),
+            cancel.clone()
+        ),
+        acceptor.accept(peer),
+    );
+    let mut session = session.unwrap();
+    session
+        .authenticate_with(
+            AccessToken::new(
+                "synthetic-only".into(),
+                42,
+                tokio::time::Instant::now() + Duration::from_secs(10),
+            )
+            .unwrap(),
+            Duration::from_secs(2),
+            cancel.clone(),
+            |_, _| async {
+                Ok(Grant {
+                    user_id: 42,
+                    valid_for: Duration::from_secs(10),
+                })
+            },
+        )
+        .await
+        .unwrap();
+    let mut peer = Framed::new(peer.unwrap(), LocoCodec::default());
+    let (result, ()) = tokio::join!(job.verify_selected(&session, room, cancel), async {
+        let request = peer.next().await.unwrap().unwrap();
+        assert_eq!(request.command.as_str(), "CHATINFO");
+        let mut response = Packet::from_document(
+            request.id,
+            Command::new("CHATINFO").unwrap(),
+            &bson::doc! {},
+        )
+        .unwrap();
+        response.status = (-12i16) as u16;
+        peer.send(response).await.unwrap();
+    });
+    result.unwrap();
+    let status = job.status(7);
+    assert_eq!(status["phase"], "room-verification-required");
+    assert_eq!(status["outcome"], "room-query-rejected");
+    assert_eq!(status["server_status"], -12);
+    assert!(!*job.stop.borrow());
+    job.enqueue(7, Request::Rooms).unwrap();
+    assert!(matches!(queue.try_recv().unwrap().request, Request::Rooms));
+    session.disconnect_checked().await.unwrap();
+}
+
 #[test]
 fn runtime_stop_does_not_cancel_account() {
     let (job, _) = fixture();
@@ -334,6 +401,51 @@ fn runtime_stop_does_not_cancel_account() {
     job.stop_runtime(7).unwrap();
     assert!(*job.runtime_stop.borrow());
     assert!(!*job.stop.borrow());
+}
+
+#[test]
+fn local_lifecycle_uses_only_verified_scope_and_does_not_reauthenticate() {
+    let (job, mut queue) = fixture();
+    let room = job.room().unwrap();
+    let first = || Request::Activate {
+        writes: false,
+        trigger: None,
+        rooms: vec![room],
+    };
+    job.phase("ready");
+    assert!(job.enqueue_as(Controller::Console, first()).is_err());
+    job.verified.store(true, Ordering::Release);
+    job.enqueue_as(Controller::Console, first()).unwrap();
+    assert!(matches!(
+        queue.try_recv().unwrap(),
+        Queued {
+            controller: Controller::Console,
+            request: Request::Activate {
+                writes: false,
+                trigger: None,
+                ..
+            }
+        }
+    ));
+    let other = RoomId::new(room.get() + 1).unwrap();
+    let control = multi::Rooms::new(vec![room, other])
+        .unwrap()
+        .with_writes(true);
+    control.toggle(other, false).unwrap();
+    *job.room_control.lock().unwrap() = Some(control);
+    job.begin_runtime(false);
+    let reload = job.reload.borrow().to_owned();
+    job.reload().unwrap();
+    assert_ne!(*job.reload.borrow(), reload);
+    job.restart_read_only().unwrap();
+    assert_eq!(*job.restart.lock().unwrap(), Some(vec![room]));
+    assert!(*job.runtime_stop.borrow());
+    assert!(!*job.stop.borrow());
+    assert_eq!(job.owner.load(Ordering::Acquire), 7);
+    assert_eq!(job.monitor.snapshot().0.requests, 0);
+    job.stop(Controller::Console).unwrap();
+    assert!(job.restart.lock().unwrap().is_none());
+    assert!(queue.try_recv().is_err());
 }
 
 #[test]
@@ -347,7 +459,9 @@ fn member_lookup_is_scoped_to_listed_rooms_and_private() {
         .enqueue(7, Request::MemberList(RoomId::new(42).unwrap()))
         .is_err());
     job.enqueue(7, Request::MemberList(other)).unwrap();
-    assert!(matches!(queue.try_recv(), Ok(Request::MemberList(id)) if id == other));
+    assert!(
+        matches!(queue.try_recv().map(|queued| queued.request), Ok(Request::MemberList(id)) if id == other)
+    );
     let members = sculk_client::read_only::Members {
         room: other,
         members: vec![sculk_client::read_only::Member {
@@ -397,7 +511,7 @@ fn multi_room_scope_requires_listed_ids_and_owner() {
     job.enqueue(7, request(vec![job.room().unwrap(), other]))
         .unwrap();
     assert!(
-        matches!(queue.try_recv().unwrap(), Request::Activate { rooms, .. } if rooms == vec![job.room().unwrap(), other])
+        matches!(queue.try_recv().unwrap().request, Request::Activate { rooms, .. } if rooms == vec![job.room().unwrap(), other])
     );
     *job.room_control.lock().unwrap() =
         Some(multi::Rooms::new(vec![job.room().unwrap(), other]).unwrap());

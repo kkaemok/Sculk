@@ -1,9 +1,14 @@
+#[cfg(all(unix, feature = "live-validation"))]
+mod account_status;
+mod admin_command;
 mod config;
 mod fixtures;
 mod http;
 #[cfg(all(unix, feature = "live-validation"))]
 mod live;
 mod offline_schedule;
+#[cfg(all(target_os = "linux", feature = "web"))]
+mod panel_release;
 mod storage;
 #[cfg(all(unix, feature = "web"))]
 mod web;
@@ -12,6 +17,7 @@ mod web;
 #[path = "../../../crates/sculk-client/tests/support/mod.rs"]
 mod tls_support;
 
+use admin_command::{Command as AdminCommand, Invocation};
 use config::Configuration;
 use sculk_bot::{Bot, BoxFuture, Event, Message, Outbound, OutboundError, OutboundReceipt, RoomId};
 use sculk_protocol::{Command, Packet};
@@ -28,39 +34,6 @@ use storage::Storage;
 use tokio::sync::watch;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
-
-const HELP: &str = "\
-sculk [--config PATH] init
-sculk [--config PATH] doctor | status
-sculk [--config PATH] script check [--json] | list | commands
-sculk syntax list [--category CATEGORY]
-sculk syntax search QUERY | info NAME
-sculk syntax export --format json
-sculk [--config PATH] run --offline [--schedule]
-sculk [--config PATH] web | run --web
-sculk [--config PATH] panel password set [--stdin] | reset | status
-sculk [--config PATH] run --live PRIVATE_JSON [--refresh] [--report NEW_PATH]
-sculk [--config PATH] run --live PRIVATE_JSON --validate-command PRIVATE_TRIGGER_FILE
-sculk [--config PATH] run --live-service PRIVATE_JSON
-sculk auth check | preflight PRIVATE_JSON
-sculk auth login PRIVATE_JSON [owner validation options]
-sculk auth status
-sculk protocol status | monitor | stats PRIVATE_JSON [owner validation options]
-sculk rooms list | info PRIVATE_JSON
-The offline console supports :reload, :list, :room ID, :status and :quit.
-Synthetic events: :member-add ID NAME, :member-leave ID, :bot-join ID NAME, :ready.
-Build with --features live-validation to use the interactive owner probe.
-Build with --features web to use the web panel and panel password commands.";
-
-const PANEL_PASSWORD_HELP: &str = "\
-sculk [--config PATH] panel password set [--stdin]
-sculk [--config PATH] panel password reset
-sculk [--config PATH] panel password status
-
-set prompts twice with hidden input on a controlling terminal.
-set --stdin reads one UTF-8 password up to EOF from redirected stdin.
-reset writes the generated password only to the controlling terminal.
-Stop the web panel before set or reset. These commands require --features web.";
 
 const STARTER_CONFIG: &str = "\
 [bot]
@@ -98,126 +71,220 @@ fn cli(args: Vec<String>) -> Result<ExitCode> {
         }
     }
     let names = tail.iter().map(String::as_str).collect::<Vec<_>>();
-    match names.as_slice() {
-        [] | ["--help" | "-h"] => println!("{HELP}"),
-        ["init"] => init(path)?,
-        ["doctor" | "status"] => {
-            let host = Host::load(path)?;
-            let (_, program) = host.compile(Arc::default())?;
-            println!(
-                "Offline configuration valid. Handlers: {}. SQLite: {}. Target: {} {}.",
-                program.handlers().len(),
-                if host.config.storage.enabled {
-                    "enabled"
-                } else {
-                    "disabled"
-                },
-                std::env::consts::OS,
-                std::env::consts::ARCH
-            );
+    let invocation = admin_command::resolve(&names)?;
+    let Invocation {
+        command,
+        action,
+        args,
+    } = invocation;
+    if common(invocation)? {
+        return Ok(ExitCode::SUCCESS);
+    }
+    match command {
+        AdminCommand::Init => {
+            admin_command::empty(args)?;
+            init(path)?;
         }
-        ["script", "check"] => {
-            let host = Host::load(path)?;
-            let (_, program) = host.compile(Arc::default())?;
-            println!(
-                "Script check passed. Handlers: {}.",
-                program.handlers().len()
-            );
+        AdminCommand::Doctor | AdminCommand::Status => {
+            admin_command::empty(args)?;
+            doctor(&Host::load(path)?)?;
         }
-        ["script", "check", "--json"] => return script_diagnostics(path),
-        ["script", "commands", rest @ ..] if rest.is_empty() || rest == ["--all"] => {
-            let host = Host::load(path)?;
-            let (_, program) = host.compile(Arc::default())?;
-            for command in program
-                .commands()
-                .filter(|command| !command.hidden || !rest.is_empty())
+        AdminCommand::Script => return local_scripts(path, action, args),
+        AdminCommand::Release => {
+            #[cfg(all(target_os = "linux", feature = "web"))]
             {
-                println!(
-                    "{} prefixes={:?} aliases={:?} cooldown-ms={:?}",
-                    command.name, command.prefixes, command.aliases, command.cooldown_ms
-                );
-                if let Some(description) = command.description {
-                    println!("  {}", description.escape_debug());
-                }
-                if let Some(usage) = command.usage {
-                    println!("  Usage {}", usage.escape_debug());
-                }
-                for arg in command.arguments {
-                    println!("  {} {:?} optional={}", arg.name, arg.kind, arg.optional());
-                }
+                let options = std::iter::once(action)
+                    .chain(args.iter().copied())
+                    .collect::<Vec<_>>();
+                return panel_release::run(&options);
             }
+            #[cfg(not(all(target_os = "linux", feature = "web")))]
+            return Err(
+                "managed release commands require a Linux build with --features web".into(),
+            );
         }
-        ["syntax", action @ ("list" | "search" | "info" | "export"), options @ ..] => {
-            syntax(action, options)?;
-        }
-        ["script", "list"] => list(&Host::load(path)?.script_paths()?),
-        ["panel", "password", "--help" | "-h"] => println!("{PANEL_PASSWORD_HELP}"),
-        ["panel", "password", options @ ..] => {
+        AdminCommand::Password => {
             #[cfg(all(unix, feature = "web"))]
-            web::password::run(path, options)?;
-            #[cfg(not(all(unix, feature = "web")))]
             {
-                let _ = options;
-                return Err(
-                    "panel password management requires a Unix build with --features web".into(),
-                );
+                let options = std::iter::once(action)
+                    .chain(args.iter().copied())
+                    .collect::<Vec<_>>();
+                web::password::run(path, &options)?;
             }
+            #[cfg(not(all(unix, feature = "web")))]
+            return Err(
+                "panel password management requires a Unix build with --features web".into(),
+            );
         }
-        ["web"] | ["run", "--web"] => {
+        AdminCommand::Web => {
+            admin_command::empty(args)?;
             #[cfg(all(unix, feature = "web"))]
             return web::launch(path);
             #[cfg(not(all(unix, feature = "web")))]
             return Err("web management requires a Unix build with --features web".into());
         }
-        ["run", "--offline"] => Host::load(path)?.run_offline()?,
-        ["run", "--offline", "--schedule"] => offline_schedule::run(&Host::load(path)?)?,
-        ["run", mode @ ("--live" | "--live-service"), auth, options @ ..] => {
-            return run_live(path, mode, auth, options);
-        }
-        ["run"] => {
-            return Err("choose --offline or explicitly authorize --live; see sculk --help".into())
-        }
-        ["script", "reload"] => return Err("enter :reload in the running offline console".into()),
-        ["auth", "status"] => {
-            println!("The owner probe keeps credentials in memory for its current run.")
-        }
-        ["auth", action @ ("check" | "preflight"), private, options @ ..] => {
-            let mode = if *action == "check" {
-                "--check-room"
-            } else {
-                "--preflight"
+        AdminCommand::Run => match (action, args) {
+            ("offline", []) => Host::load(path)?.run_offline(path)?,
+            ("offline", ["--schedule"]) => offline_schedule::run(&Host::load(path)?)?,
+            ("live" | "live-service", [auth, options @ ..]) => {
+                return run_live(path, action, auth, options)
+            }
+            _ => return Err("invalid runtime options. Use sculk help run.".into()),
+        },
+        AdminCommand::Account if matches!(action, "status" | "recovery") => match args {
+            [] => {
+                #[cfg(all(unix, feature = "live-validation"))]
+                println!(
+                    "{}",
+                    account_status::recovery(&config_directory(path).join("private/auth.json"))
+                );
+                #[cfg(not(all(unix, feature = "live-validation")))]
+                println!("Recovery status requires --features live-validation.");
+            }
+            [profile] if action == "recovery" => {
+                #[cfg(all(unix, feature = "live-validation"))]
+                println!("{}", account_status::recovery(Path::new(profile)));
+                #[cfg(not(all(unix, feature = "live-validation")))]
+                {
+                    let _ = profile;
+                    return Err("recovery status requires --features live-validation".into());
+                }
+            }
+            _ => return Err("use sculk account recovery status [PRIVATE_JSON]".into()),
+        },
+        AdminCommand::Account if matches!(action, "check" | "preflight" | "login") => {
+            let [private, options @ ..] = args else {
+                return Err("a private auth JSON path is required".into());
             };
-            return run_probe(
-                mode,
-                std::iter::once(*private).chain(options.iter().copied()),
-            );
+            return match action {
+                "login" => owner_probe(
+                    std::iter::once(*private).chain(options.iter().copied()),
+                    None,
+                ),
+                "check" => run_probe("--check-room", args.iter().copied()),
+                _ => run_probe("--preflight", args.iter().copied()),
+            };
         }
-        ["auth", "login", private_config, options @ ..] => {
-            return owner_probe(
-                std::iter::once(*private_config).chain(options.iter().copied()),
-                None,
-            );
+        AdminCommand::Protocol | AdminCommand::Rooms => {
+            let [private, options @ ..] = args else {
+                return Err(
+                    "provide a private auth JSON path, or use this command in the running console"
+                        .into(),
+                );
+            };
+            return match (command, action, options) {
+                (AdminCommand::Protocol, "status", []) => run_probe("--check-config", [*private]),
+                (AdminCommand::Protocol, "monitor" | "stats", _) => owner_probe(
+                    args.iter().copied(),
+                    Some(if action == "monitor" {
+                        "--protocol-monitor"
+                    } else {
+                        "--protocol-stats"
+                    }),
+                ),
+                (AdminCommand::Rooms, "list", []) => owner_probe([*private], Some("--read-only")),
+                (AdminCommand::Rooms, "info", []) => owner_probe([*private], Some("--room-info")),
+                _ => Err("invalid protocol or room arguments".into()),
+            };
         }
-        ["protocol", "status", path] => return run_probe("--check-config", [*path]),
-        ["protocol", kind @ ("monitor" | "stats"), private, options @ ..] => {
-            return owner_probe(
-                std::iter::once(*private).chain(options.iter().copied()),
-                Some(if *kind == "monitor" {
-                    "--protocol-monitor"
-                } else {
-                    "--protocol-stats"
-                }),
-            );
+        AdminCommand::Update => return local_update(action, args),
+        AdminCommand::Bot | AdminCommand::Account => {
+            return Err("enter this command in the running server console".into())
         }
-        ["rooms", "list", private_config] => {
-            return owner_probe([*private_config], Some("--read-only"))
+        AdminCommand::Help | AdminCommand::Version | AdminCommand::Syntax => {
+            unreachable!("handled by common commands")
         }
-        ["rooms", "info", private_config] => {
-            return owner_probe([*private_config], Some("--room-info"))
-        }
-        _ => return Err("unknown options. Run sculk --help".into()),
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn common(invocation: Invocation<'_>) -> Result<bool> {
+    match invocation.command {
+        AdminCommand::Help => admin_command::help(invocation)?,
+        AdminCommand::Version => {
+            admin_command::empty(invocation.args)?;
+            admin_command::version();
+        }
+        AdminCommand::Syntax => syntax(invocation.action, invocation.args)?,
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
+fn doctor(host: &Host<'_>) -> Result<()> {
+    let (_, program) = host.compile(Arc::default())?;
+    println!(
+        "Offline configuration valid. Handlers: {}. SQLite: {}. Target: {} {}.",
+        program.handlers().len(),
+        if host.config.storage.enabled {
+            "enabled"
+        } else {
+            "disabled"
+        },
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    );
+    Ok(())
+}
+
+fn local_scripts(path: &Path, action: &str, args: &[&str]) -> Result<ExitCode> {
+    match (action, args) {
+        ("check", []) => {
+            let (_, program) = Host::load(path)?.compile(Arc::default())?;
+            println!(
+                "Script check passed. Handlers: {}.",
+                program.handlers().len()
+            );
+        }
+        ("check", ["--json"]) => return script_diagnostics(path),
+        ("commands", [] | ["--all"]) => {
+            let host = Host::load(path)?;
+            let (_, program) = host.compile(Arc::default())?;
+            script_commands(&program, !args.is_empty());
+        }
+        ("list", []) => list(&Host::load(path)?.script_paths()?),
+        ("reload", []) => return Err("enter sculk script reload in the running console".into()),
+        _ => return Err("invalid script arguments. Use sculk help script.".into()),
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn script_commands(program: &CompiledScripts, hidden: bool) {
+    for command in program
+        .commands()
+        .filter(|command| !command.hidden || hidden)
+    {
+        println!(
+            "{} prefixes={:?} aliases={:?} cooldown-ms={:?}",
+            command.name, command.prefixes, command.aliases, command.cooldown_ms
+        );
+        if let Some(description) = &command.description {
+            println!("  {}", description.escape_debug());
+        }
+        if let Some(usage) = &command.usage {
+            println!("  Usage {}", usage.escape_debug());
+        }
+        for arg in command.arguments {
+            println!("  {} {:?} optional={}", arg.name, arg.kind, arg.optional());
+        }
+    }
+}
+
+fn local_update(action: &str, args: &[&str]) -> Result<ExitCode> {
+    admin_command::empty(args)?;
+    #[cfg(all(target_os = "linux", feature = "web"))]
+    {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(panel_release::console_update(action == "apply"))?;
+        Ok(ExitCode::SUCCESS)
+    }
+    #[cfg(not(all(target_os = "linux", feature = "web")))]
+    {
+        let _ = action;
+        Err("startup updates require a managed Linux deployment with --features web".into())
+    }
 }
 
 fn syntax(action: &str, options: &[&str]) -> Result<()> {
@@ -502,7 +569,7 @@ impl<'a> Host<'a> {
             .collect::<std::result::Result<_, _>>()?)
     }
 
-    fn run_offline(&self) -> Result<()> {
+    fn run_offline(&self, path: &Path) -> Result<()> {
         let (mut storage, counters) = self.open_storage()?;
         let (mut bot, _) = self.compile(counters.clone())?;
         bot.outbound(Arc::new(ConsoleMock));
@@ -537,12 +604,61 @@ impl<'a> Host<'a> {
             if (&mut reader).take(16_386).read_until(b'\n', &mut bytes)? == 0 {
                 break;
             }
-            let text = std::str::from_utf8(&bytes)?;
+            if bytes.len() == 16_386 && bytes.last() != Some(&b'\n') {
+                reader.skip_until(b'\n')?;
+                eprintln!("Offline input exceeded its size or text limit.");
+                continue;
+            }
+            let Ok(text) = std::str::from_utf8(&bytes) else {
+                eprintln!("Offline input must be UTF-8.");
+                continue;
+            };
             let text = text.strip_suffix('\n').unwrap_or(text);
             let text = text.strip_suffix('\r').unwrap_or(text);
             if text.len() > 16_384 || text.contains('\0') {
-                return Err("offline input exceeded its size or text limit".into());
+                eprintln!("Offline input exceeded its size or text limit.");
+                continue;
             }
+            let text = if admin_command::is_command(text) {
+                let handled = (|| -> Result<bool> {
+                    let tokens = admin_command::tokenize(text)?;
+                    let args = tokens.iter().map(String::as_str).collect::<Vec<_>>();
+                    let invocation = admin_command::resolve(&args)?;
+                    if common(invocation)? {
+                        return Ok(false);
+                    }
+                    let Invocation {
+                        command,
+                        action,
+                        args,
+                    } = invocation;
+                    match (command, action, args) {
+                        (AdminCommand::Script, "reload", []) => return Ok(true),
+                        (AdminCommand::Script, _, _) => {
+                            if local_scripts(path, action, args)? != ExitCode::SUCCESS {
+                                return Err("script check failed".into());
+                            }
+                        }
+                        (AdminCommand::Status, _, []) => println!("Offline events completed={completed}, commands={commands}, failures={failures}."),
+                        (AdminCommand::Doctor, _, []) => doctor(self)?,
+                        (AdminCommand::Account, "status", []) => println!("Offline mode owns no account connection."),
+                        (AdminCommand::Rooms, "list", []) => println!("{}", serde_json::json!(rooms.iter().map(|room| room.get().to_string()).collect::<Vec<_>>())),
+                        (AdminCommand::Update, _, _) => { let _ = local_update(action, args)?; }
+                        _ => return Err(admin_command::unavailable(invocation)),
+                    }
+                    Ok(false)
+                })();
+                match handled {
+                    Ok(true) => ":reload",
+                    Ok(false) => continue,
+                    Err(error) => {
+                        eprintln!("sculk: {error}");
+                        continue;
+                    }
+                }
+            } else {
+                text
+            };
             match text {
                 ":quit" => break,
                 ":status" => {

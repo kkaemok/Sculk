@@ -7,7 +7,7 @@ case "$(uname -m)" in
 esac
 root=/mnt/server
 repository=${SCULK_REPOSITORY:-https://github.com/kkaemok/Sculk}
-branch=${SCULK_BRANCH:-work}
+branch=${SCULK_BRANCH:-main}
 pin=${SCULK_COMMIT:-}
 if [[ ! "$repository" =~ ^https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
     echo "Configure a public HTTPS GitHub repository." >&2
@@ -47,6 +47,22 @@ if [[ -L "$install_dir" || -L "$install_dir/releases" ]]; then
     exit 1
 fi
 mkdir -p "$install_dir/releases"
+# Use the same flock as the panel launcher. Panel installers can run as root
+# while startup and updates use the UID that owns the mounted server volume.
+lock="$install_dir/startup.lock"
+if [[ -L "$lock" || ( -e "$lock" && ! -f "$lock" ) ]]; then
+    echo "Unsafe Sculk startup lock." >&2
+    exit 1
+fi
+exec 9<>"$lock"
+if ! flock -n 9; then
+    echo "Stop Sculk before installing a release." >&2
+    exit 1
+fi
+chmod 0600 "$lock"
+if [[ "$EUID" == 0 ]]; then
+    chown --reference="$root" "$install_dir" "$install_dir/releases" "$lock"
+fi
 release="$install_dir/releases/$revision"
 if [[ ! -e "$release" && ! -L "$release" ]]; then
     staged="$(mktemp -d "$install_dir/releases/.staged.XXXXXX")"
@@ -55,7 +71,9 @@ if [[ ! -e "$release" && ! -L "$release" ]]; then
     install -m 0755 "$work/src/deploy/hydrodactyl/start.sh" "$staged/start"
     mv -T -- "$staged" "$release"
 fi
-if [[ -L "$release" || ! -x "$release/sculk" || ! -x "$release/start" ]]; then
+if [[ -L "$release" || -L "$release/sculk" || -L "$release/start" ||
+      ! -f "$release/sculk" || ! -x "$release/sculk" ||
+      ! -f "$release/start" || ! -x "$release/start" ]]; then
     echo "Installed release is incomplete or unsafe." >&2
     exit 1
 fi
@@ -65,6 +83,12 @@ if [[ -L "$install_dir/current" ]]; then
         ln -s -- "$previous" "$install_dir/.previous-$$"
         mv -Tf -- "$install_dir/.previous-$$" "$install_dir/previous"
     fi
+fi
+if "$release/sculk" panel-release probe >/dev/null 2>&1; then
+    # The launcher remains usable when current is pinned or rolled back to
+    # a release that predates the startup updater.
+    ln -- "$release/sculk" "$install_dir/.launcher-$$"
+    mv -Tf -- "$install_dir/.launcher-$$" "$install_dir/launcher"
 fi
 ln -s -- "releases/$revision" "$install_dir/.current-$$"
 mv -Tf -- "$install_dir/.current-$$" "$install_dir/current"

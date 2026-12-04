@@ -17,6 +17,7 @@ use zeroize::Zeroizing;
 
 const ROUNDS: NonZeroU32 = NonZeroU32::new(600_000).unwrap();
 const BOOT_TTL: Duration = Duration::from_secs(600);
+const RECOVERY_TTL: Duration = Duration::from_secs(300);
 const ADMIN_FILE: &str = "web-admin.json";
 const VERIFIER_LIMIT: usize = 1024;
 pub(super) const PASSWORD_MAX_BYTES: usize = 256;
@@ -313,6 +314,28 @@ impl Admin {
             .is_ok_and(|state| state.password.is_none())
     }
 
+    pub(super) fn recovery_available(&self) -> bool {
+        self.state.lock().is_ok_and(|state| {
+            state.password.is_some()
+                && state
+                    .setup
+                    .is_some_and(|(_, expires)| expires > Instant::now())
+        })
+    }
+
+    pub(super) fn issue_setup(&self) -> Result<Zeroizing<String>> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| "administrator state unavailable")?;
+        if state.pending {
+            return Err("another administrator operation is in progress".into());
+        }
+        let token = Zeroizing::new(token()?);
+        state.setup = Some((hash(token.as_bytes()), Instant::now() + RECOVERY_TTL));
+        Ok(token)
+    }
+
     pub fn authenticate(
         &self,
         folder: &Folder,
@@ -340,16 +363,16 @@ impl Admin {
         };
         let result = if !valid_password(password) {
             Err(Denial::Invalid)
+        } else if bootstrap {
+            StoredPassword::store(folder, password, stored.is_some())
+                .map(Some)
+                .map_err(|_| Denial::Storage)
         } else if let (Some(stored), None) = (&stored, setup) {
             if stored.matches(password) {
                 Ok(None)
             } else {
                 Err(Denial::Invalid)
             }
-        } else if bootstrap && stored.is_none() {
-            StoredPassword::store(folder, password, false)
-                .map(Some)
-                .map_err(|_| Denial::Storage)
         } else {
             Err(Denial::Invalid)
         };
@@ -360,6 +383,7 @@ impl Admin {
                 if let Some(password) = new {
                     state.password = Some(password);
                     state.setup = None;
+                    state.session = None;
                 }
                 let token = Zeroizing::new(token().map_err(|_| Denial::Storage)?);
                 let csrf = Zeroizing::new(token_for_csrf()?);
@@ -377,10 +401,63 @@ impl Admin {
                 })
             }
             Err(error) => {
-                state.failures = state.failures.saturating_add(1);
-                if state.failures >= 5 {
-                    state.next_attempt = Instant::now() + Duration::from_secs(60);
+                if matches!(error, Denial::Storage) {
+                    state.reload_after_failed_write(folder);
                 }
+                state.failed_attempt();
+                Err(error)
+            }
+        }
+    }
+
+    pub(super) fn change_password(
+        &self,
+        folder: &Folder,
+        epoch: u64,
+        current: &str,
+        new: &str,
+    ) -> std::result::Result<(), Denial> {
+        let old = {
+            let mut state = self.state.lock().map_err(|_| Denial::Storage)?;
+            let now = Instant::now();
+            if state.pending {
+                return Err(Denial::Busy);
+            }
+            if now < state.next_attempt {
+                return Err(Denial::Limited);
+            }
+            if state
+                .session
+                .as_ref()
+                .is_none_or(|s| s.epoch != epoch || s.expires <= now)
+            {
+                return Err(Denial::Invalid);
+            }
+            let old = state.password.clone().ok_or(Denial::Invalid)?;
+            state.next_attempt = now + Duration::from_secs(1);
+            state.pending = true;
+            old
+        };
+        let result = if valid_password(current) && valid_password(new) && old.matches(current) {
+            StoredPassword::store(folder, new, true).map_err(|_| Denial::Storage)
+        } else {
+            Err(Denial::Invalid)
+        };
+        let mut state = self.state.lock().map_err(|_| Denial::Storage)?;
+        state.pending = false;
+        match result {
+            Ok(replacement) => {
+                state.password = Some(replacement);
+                state.session = None;
+                state.setup = None;
+                state.failures = 0;
+                Ok(())
+            }
+            Err(error) => {
+                if matches!(error, Denial::Storage) {
+                    state.reload_after_failed_write(folder);
+                }
+                state.failed_attempt();
                 Err(error)
             }
         }
@@ -427,6 +504,23 @@ impl Admin {
                 .as_ref()
                 .is_some_and(|session| session.epoch == epoch && session.expires > Instant::now())
         })
+    }
+}
+
+impl State {
+    fn reload_after_failed_write(&mut self, folder: &Folder) {
+        // A rename can succeed before directory fsync fails. Never keep an
+        // old session or verifier cached when persistence is uncertain.
+        self.session = None;
+        self.setup = None;
+        self.password = StoredPassword::load(folder).ok().flatten();
+    }
+
+    fn failed_attempt(&mut self) {
+        self.failures = self.failures.saturating_add(1);
+        if self.failures >= 5 {
+            self.next_attempt = Instant::now() + Duration::from_secs(60);
+        }
     }
 }
 fn token_for_csrf() -> std::result::Result<String, Denial> {

@@ -61,6 +61,42 @@ fn provider(base: String) -> Provider {
         .unwrap();
     provider
 }
+
+#[tokio::test]
+async fn provider_rate_limit_survives_an_oversized_error_body_and_is_not_retried() {
+    use std::time::Duration;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut provider = provider(format!("http://{}/", listener.local_addr().unwrap()));
+    let (_stop, cancel) = watch::channel(false);
+    let (result, ()) = tokio::join!(
+        provider.login(
+            "owner@example.invalid",
+            "synthetic-password",
+            cancel.clone()
+        ),
+        async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut raw = Vec::new();
+            while !raw.ends_with(b"\r\n\r\n") {
+                raw.push(socket.read_u8().await.unwrap());
+            }
+            assert!(raw.starts_with(b"POST /login.json "));
+            socket.write_all(b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 10485760\r\nConnection: close\r\n\r\n").await.unwrap();
+        }
+    );
+    assert!(matches!(result, Err(Error::Http(429))));
+    assert!(matches!(
+        provider
+            .login("owner@example.invalid", "synthetic-password", cancel)
+            .await,
+        Err(Error::State)
+    ));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(25), listener.accept())
+            .await
+            .is_err()
+    );
+}
 #[tokio::test]
 async fn login_preserves_large_account_and_exact_source_fields() {
     let (base, task) = server(vec![response(0)]).await;

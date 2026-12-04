@@ -147,6 +147,8 @@ struct Request {
     packet: Packet,
     deadline: Instant,
     reply: oneshot::Sender<Result<Packet, Error>>,
+    #[cfg(feature = "protocol-connect")]
+    login: Option<connect::LoginTrace>,
 }
 enum Control {
     Request(Request),
@@ -273,6 +275,18 @@ impl Client {
         &self,
         packet: Packet,
     ) -> Result<impl std::future::Future<Output = Result<Packet, Error>> + use<>, Error> {
+        self.submit_request(
+            packet,
+            #[cfg(feature = "protocol-connect")]
+            None,
+        )
+    }
+
+    fn submit_request(
+        &self,
+        packet: Packet,
+        #[cfg(feature = "protocol-connect")] login: Option<connect::LoginTrace>,
+    ) -> Result<impl std::future::Future<Output = Result<Packet, Error>> + use<>, Error> {
         let deadline = Instant::now() + self.timeout;
         let (reply, rx) = oneshot::channel();
         self.tx
@@ -280,6 +294,8 @@ impl Client {
                 packet,
                 deadline,
                 reply,
+                #[cfg(feature = "protocol-connect")]
+                login,
             }))
             .map_err(|e| match e {
                 mpsc::error::TrySendError::Full(_) => Error::Overloaded,
@@ -360,6 +376,10 @@ async fn drive<S>(
                         monitor.record(command, (id, request.packet.body().len() + sculk_protocol::HEADER_LEN),
                             monitor::Status::Request, None, (pending.len() + 1, rx.len()));
                     }
+                    #[cfg(feature = "protocol-connect")]
+                    if let Some(login) = &request.login {
+                        login.writing();
+                    }
                     if !matches!(time::timeout_at(write_deadline, async {
                         tokio::select! { biased;
                             _ = recovery::cancelled(&mut stopped) => Err(sculk_protocol::Error::Truncated),
@@ -372,6 +392,10 @@ async fn drive<S>(
                         }
                         let _ = request.reply.send(Err(Error::Closed));
                         break ConnectionState::Lost;
+                    }
+                    #[cfg(feature = "protocol-connect")]
+                    if let Some(login) = request.login {
+                        login.written();
                     }
                     pending.insert(id, Pending { command, sent_at, deadline: request.deadline, reply: request.reply });
                 }

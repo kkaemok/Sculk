@@ -4,12 +4,13 @@ mod diagnostics;
 mod owner;
 mod session_policy;
 mod ui;
+pub use session_policy::RecoveryStatus;
 pub mod validation;
 pub use diagnostics::{Milestones, Progress, Stage};
 pub use owner::{
     browser_attestation, browser_configuration, browser_profile, permit_service, preflight,
-    signal_channel, AccountState, Approved, Authorized, ConfigurationIssues, Prepared,
-    RegistrationUi,
+    recovery_status, signal_channel, AccountState, Approved, Authorized, ConfigurationIssues,
+    Prepared, RegistrationUi,
 };
 use sculk_client::{
     auth,
@@ -179,7 +180,14 @@ pub fn status_codes(error: &Failure) -> (Option<i64>, Option<u16>) {
             _ => (None, None),
         };
     }
-    if let Some(validation::Error::Room(error)) = error.downcast_ref::<validation::Error>() {
+    let room_error =
+        error
+            .downcast_ref::<Read>()
+            .or_else(|| match error.downcast_ref::<validation::Error>() {
+                Some(validation::Error::Room(error)) => Some(error),
+                _ => None,
+            });
+    if let Some(error) = room_error {
         return match error {
             Read::Rejected(n) => (Some(*n), None),
             Read::Session(RequestError::Transport(sculk_client::Error::Rejected(n))) => {
@@ -213,9 +221,14 @@ pub fn failure_category(error: &Failure) -> &'static str {
     }
     if let Some(error) = error.downcast_ref::<validation::Error>() {
         return match error {
-            validation::Error::Room(sculk_client::read_only::Error::Rejected(_)) => {
-                "room-query-rejected"
-            }
+            validation::Error::Room(
+                sculk_client::read_only::Error::Rejected(_)
+                | sculk_client::read_only::Error::Session(
+                    sculk_client::session::RequestError::Transport(sculk_client::Error::Rejected(
+                        _,
+                    )),
+                ),
+            ) => "room-query-rejected",
             validation::Error::Room(_) => "room-query-failed",
             validation::Error::Receive(sculk_client::messaging::ReceiveError::Lagged(_)) => {
                 "message-stream-lagged"
@@ -278,7 +291,10 @@ pub fn failure_category(error: &Failure) -> &'static str {
     if let Some(error) = error.downcast_ref::<sculk_client::read_only::Error>() {
         use sculk_client::read_only::Error;
         return match error {
-            Error::Rejected(_) => "room-query-rejected",
+            Error::Rejected(_)
+            | Error::Session(sculk_client::session::RequestError::Transport(
+                sculk_client::Error::Rejected(_),
+            )) => "room-query-rejected",
             Error::InvalidResponse => "room-response-invalid",
             Error::Cancelled => "cancelled",
             Error::Session(sculk_client::session::RequestError::Transport(
@@ -304,7 +320,21 @@ pub fn failure_category(error: &Failure) -> &'static str {
             Cancelled => "cancelled",
             Timeout => "timeout",
             Expired => "expired",
-            Auth(_) => "loginlist-authentication",
+            Auth(reason) => match reason {
+                sculk_client::session::AuthError::Rejected(_) => "session-rejected",
+                sculk_client::session::AuthError::Interrupted
+                | sculk_client::session::AuthError::Revoked
+                | sculk_client::session::AuthError::Protocol
+                | sculk_client::session::AuthError::HeartbeatTimeout => reason.category(),
+                sculk_client::session::AuthError::Timeout => "session-timeout",
+                sculk_client::session::AuthError::Expired => "session-expired",
+                sculk_client::session::AuthError::Cancelled => "cancelled",
+                sculk_client::session::AuthError::InvalidResponse
+                | sculk_client::session::AuthError::InvalidGrant => {
+                    "invalid-authentication-response"
+                }
+                _ => "local-session-admission",
+            },
             UnsupportedProfile(_) => "unsupported-protocol-profile",
             SessionOwned => "session-owner-conflict",
             RecoveryRequired => "recovery-intervention-required",

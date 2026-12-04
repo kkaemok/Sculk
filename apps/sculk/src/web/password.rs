@@ -31,14 +31,7 @@ pub(crate) fn run(path: &Path, args: &[&str]) -> Result<()> {
             Some(folder) => security::password_configured(folder)?,
             None => false,
         };
-        println!(
-            "Administrator password is {}.",
-            if configured {
-                "configured"
-            } else {
-                "not configured"
-            }
-        );
+        print_status(configured);
         return Ok(());
     }
 
@@ -76,6 +69,17 @@ pub(crate) fn run(path: &Path, args: &[&str]) -> Result<()> {
     }
     println!("Administrator password saved.");
     Ok(())
+}
+
+pub(super) fn print_status(configured: bool) {
+    println!(
+        "Administrator password is {}.",
+        if configured {
+            "configured"
+        } else {
+            "not configured"
+        }
+    );
 }
 
 struct HiddenInput {

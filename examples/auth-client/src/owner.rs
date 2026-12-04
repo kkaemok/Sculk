@@ -653,6 +653,7 @@ impl Prepared {
         cancel: watch::Receiver<bool>,
         frontend: &dyn RegistrationUi,
     ) -> Result<Authorized, Failure> {
+        ensure_active(&cancel)?;
         progress.stage.set(Stage::DeviceIdentity);
         let identity = if approval.registered_only {
             if !self.existing_identity {
@@ -684,8 +685,11 @@ impl Prepared {
             provider.server_age_limit(Duration::from_secs(86400))?;
         }
         let email = Zeroizing::new(self.config.email);
+        progress.stage.set(Stage::PasswordAdmission);
+        provider.validate_login_submission(&email, &approval.password)?;
+        ensure_active(&cancel)?;
+        admission.admit(true, Stage::PasswordAdmission)?;
         progress.stage.set(Stage::HttpsAuthentication);
-        admission.admit(true)?;
         let account_result: Result<Credentials, Failure> = async {
             let mut credentials = match provider
                 .login(&email, &approval.password, cancel.clone())
@@ -722,8 +726,11 @@ impl Prepared {
                         .confirm_device(&email, &approval.password, cancel.clone())
                         .await?;
                     drop(clear);
+                    progress.stage.set(Stage::PasswordAdmission);
+                    provider.validate_login_submission(&email, &approval.password)?;
+                    ensure_active(&cancel)?;
+                    admission.admit(true, Stage::PasswordAdmission)?;
                     progress.stage.set(Stage::PostRegistrationLogin);
-                    admission.admit(true)?;
                     provider
                         .login(&email, &approval.password, cancel.clone())
                         .await?
@@ -743,16 +750,20 @@ impl Prepared {
         let credentials = match account_result {
             Ok(credentials) => credentials,
             Err(error) => {
-                if let Some(error) = error.downcast_ref::<auth::Error>() {
+                if let Some(provider_error) = error.downcast_ref::<auth::Error>() {
                     use auth::Error::*;
                     if matches!(
-                        error,
+                        provider_error,
                         InvalidCredentials(_)
                             | Rejected(_)
                             | Http(401 | 403 | 429)
                             | AccountMismatch
                     ) {
-                        admission.block(Intervention::Rejected)?;
+                        admission.block(
+                            Intervention::Rejected,
+                            progress.stage.get(),
+                            crate::status_codes(&error),
+                        )?;
                     }
                 }
                 return Err(error);
@@ -847,19 +858,34 @@ impl Authorized {
         );
     }
 
-    fn block(&self, intervention: Intervention) -> Result<(), connect::Error> {
+    fn block(
+        &self,
+        intervention: Intervention,
+        stage: Stage,
+        codes: (Option<i64>, Option<u16>),
+    ) -> Result<(), connect::Error> {
         self.transition(AccountState::InterventionRequired, "circuit-open");
         self.admission
             .lock()
             .map_err(|_| connect::Error::RecoveryStorage)?
-            .block(intervention)
+            .block(intervention, stage, codes)
     }
 
     /// Account owners use the actual terminal session state, not a room request
     /// error, to decide whether another connection is admissible.
     pub fn record_loss(&self, reason: &AuthError) -> Result<bool, connect::Error> {
         if let Some(intervention) = session_intervention(reason) {
-            self.block(intervention)?;
+            self.block(
+                intervention,
+                Stage::Session,
+                (
+                    match reason {
+                        AuthError::Rejected(code) => Some(*code),
+                        _ => None,
+                    },
+                    None,
+                ),
+            )?;
             return Ok(false);
         }
         let retry = matches!(
@@ -914,6 +940,7 @@ impl Authorized {
         if *cancel.borrow() || cancel.has_changed().is_err() {
             return Err(connect::Error::Cancelled);
         }
+        let login = progress.begin_connection();
         self.transition(AccountState::Connecting, "admission");
         let admission = self
             .admission
@@ -944,7 +971,28 @@ impl Authorized {
                         return Err(connect::Error::Renewal(auth::Error::RefreshUnavailable));
                     }
                     Err(error) => {
-                        self.block(Intervention::Credential)?;
+                        let failure: Failure = Box::new(error.clone());
+                        if !matches!(
+                            error,
+                            auth::Error::Config | auth::Error::State | auth::Error::Expired
+                        ) {
+                            let reason = if matches!(
+                                error,
+                                auth::Error::InvalidCredentials(_)
+                                    | auth::Error::Rejected(_)
+                                    | auth::Error::Http(401 | 403 | 429)
+                                    | auth::Error::AccountMismatch
+                            ) {
+                                Intervention::Rejected
+                            } else {
+                                Intervention::Credential
+                            };
+                            self.block(
+                                reason,
+                                Stage::ExplicitRefresh,
+                                crate::status_codes(&failure),
+                            )?;
+                        }
                         return Err(connect::Error::Renewal(error));
                     }
                 }
@@ -962,31 +1010,45 @@ impl Authorized {
         if *cancel.borrow() || cancel.has_changed().is_err() {
             return Err(connect::Error::Cancelled);
         }
+        self.connector.validate_admission(&token, &self.device)?;
+        progress.stage.set(Stage::ConnectionAdmission);
         self.admission
             .lock()
             .map_err(|_| connect::Error::RecoveryStorage)?
-            .admit(false)?;
+            .admit(false, Stage::ConnectionAdmission)?;
         let result = self
             .connector
-            .connect(token, &self.device, cancel.clone(), |stage, endpoint| {
-                progress.protocol_enter(stage);
-                let cancel = cancel.clone();
-                let lease = self.lease.clone();
-                async move {
-                    self.route
-                        .dial_protocol(stage, endpoint, cancel)
-                        .await
-                        .map(|stream| LeasedSocket {
-                            stream,
-                            _lease: lease,
-                        })
-                }
-            })
+            .connect_observed(
+                token,
+                &self.device,
+                cancel.clone(),
+                |stage, endpoint| {
+                    progress.protocol_enter(stage);
+                    let cancel = cancel.clone();
+                    let lease = self.lease.clone();
+                    async move {
+                        self.route
+                            .dial_protocol(stage, endpoint, cancel)
+                            .await
+                            .map(|stream| LeasedSocket {
+                                stream,
+                                _lease: lease,
+                            })
+                    }
+                },
+                login.clone(),
+            )
             .await
             .and_then(|session| match session.state() {
                 SessionState::Failed(reason) => Err(connect::Error::Auth(reason)),
                 _ => Ok(session),
             });
+        let submission = login.submission();
+        if submission != connect::LoginSubmission::NotStarted
+            && progress.stage.get() == Stage::ChatTransport
+        {
+            progress.stage.set(Stage::Loginlist);
+        }
         match &result {
             Ok(_) => {
                 progress.completed(Stage::Loginlist);
@@ -996,14 +1058,18 @@ impl Authorized {
             Err(error) if error.is_retryable() => {
                 self.transition(AccountState::Disconnected, "retryable-transport")
             }
-            Err(connect::Error::Auth(AuthError::Revoked)) => self.block(Intervention::Revoked)?,
-            Err(connect::Error::Rejected(..) | connect::Error::Auth(AuthError::Rejected(_))) => {
-                self.block(Intervention::Rejected)?
+            Err(error) => {
+                if let Some(reason) = connection_intervention(error, submission) {
+                    let server_status = match error {
+                        connect::Error::Rejected(_, code)
+                        | connect::Error::Auth(AuthError::Rejected(code)) => Some(*code),
+                        _ => None,
+                    };
+                    self.block(reason, progress.stage.get(), (server_status, None))?;
+                } else {
+                    self.transition(AccountState::Stopped, "connection-ended-before-restriction");
+                }
             }
-            Err(
-                connect::Error::Timeout | connect::Error::Auth(_) | connect::Error::Response(_),
-            ) => self.block(Intervention::Protocol)?,
-            Err(_) => self.transition(AccountState::InterventionRequired, "connection-refused"),
         }
         result
     }
@@ -1053,7 +1119,7 @@ impl Authorized {
             }
             Err(AttemptError::Permanent(error)) => Err(error),
             Err(_) => {
-                self.block(Intervention::Budget)?;
+                self.block(Intervention::Budget, Stage::Recovery, (None, None))?;
                 Err(connect::Error::RecoveryRequired)
             }
         }
@@ -1066,6 +1132,94 @@ impl Drop for Authorized {
             self.transition(AccountState::Stopped, "owner-released");
         }
     }
+}
+
+fn connection_intervention(
+    error: &connect::Error,
+    submission: connect::LoginSubmission,
+) -> Option<Intervention> {
+    use connect::Error;
+    use connect::LoginSubmission::NotStarted;
+    match error {
+        Error::Auth(AuthError::Revoked) => Some(Intervention::Revoked),
+        Error::Rejected(..) | Error::Auth(AuthError::Rejected(_)) => Some(Intervention::Rejected),
+        Error::Response(_)
+        | Error::Auth(AuthError::Protocol | AuthError::InvalidResponse | AuthError::InvalidGrant) => {
+            Some(Intervention::Protocol)
+        }
+        Error::Timeout
+        | Error::Auth(AuthError::Timeout | AuthError::Interrupted | AuthError::Expired)
+            if submission != NotStarted =>
+        {
+            Some(Intervention::Protocol)
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod admission_tests {
+    use super::*;
+    use connect::{Error, LoginSubmission::*};
+
+    #[test]
+    fn pre_submission_connection_errors_do_not_latch_and_post_write_ambiguity_does() {
+        for error in [
+            Error::Config,
+            Error::Timeout,
+            Error::Auth(AuthError::Interrupted),
+            Error::Auth(AuthError::Expired),
+            Error::Auth(AuthError::State),
+            Error::Auth(AuthError::Credential),
+            Error::Auth(AuthError::Cancelled),
+        ] {
+            assert!(
+                connection_intervention(&error, NotStarted).is_none(),
+                "{error}"
+            );
+            assert!(!error.is_retryable());
+        }
+        for submission in [WriteUnconfirmed, Written] {
+            assert!(matches!(
+                connection_intervention(&Error::Timeout, submission),
+                Some(Intervention::Protocol)
+            ));
+            assert!(matches!(
+                connection_intervention(&Error::Auth(AuthError::Interrupted), submission),
+                Some(Intervention::Protocol)
+            ));
+        }
+        assert!(matches!(
+            connection_intervention(&Error::Auth(AuthError::Revoked), NotStarted),
+            Some(Intervention::Revoked)
+        ));
+        assert!(matches!(
+            connection_intervention(&Error::Rejected(connect::Stage::Checkin, -329), NotStarted),
+            Some(Intervention::Rejected)
+        ));
+        assert!(matches!(
+            connection_intervention(&Error::Response(connect::Stage::Booking), NotStarted),
+            Some(Intervention::Protocol)
+        ));
+    }
+}
+
+fn ensure_active(cancel: &watch::Receiver<bool>) -> Result<(), auth::Error> {
+    if *cancel.borrow() || cancel.has_changed().is_err() {
+        Err(auth::Error::Cancelled)
+    } else {
+        Ok(())
+    }
+}
+
+/// Read the configured ledger atomically. This never needs credentials, takes
+/// ownership, contacts a provider, advances counters or clears restrictions.
+pub fn recovery_status(profile: &Path) -> Result<crate::RecoveryStatus, Failure> {
+    let config = Configuration::read(profile)?;
+    if !config.device_file.is_absolute() {
+        return Err(fail("private device path must be absolute"));
+    }
+    Ok(Admission::snapshot(&config.device_file)?)
 }
 
 /// Probe only the configured routes. No account, device, certificate or key

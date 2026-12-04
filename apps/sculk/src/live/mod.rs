@@ -1,3 +1,4 @@
+mod console;
 #[cfg(feature = "web")]
 pub(super) mod multi;
 mod outbound;
@@ -25,7 +26,7 @@ use std::{
     future::Future,
     path::{Path, PathBuf},
     process::ExitCode,
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 use tokio::{
@@ -72,9 +73,9 @@ pub(super) fn launch(
     args: &[&str],
 ) -> Result<ExitCode> {
     let options = Options::parse(args, service)?;
-    let progress = Progress::default();
+    let progress = Arc::new(Progress::default());
     let result = Host::load(host_path)
-        .and_then(|host| execute(&host, service, auth_path, &options, &progress));
+        .and_then(|host| execute(&host, host_path, service, auth_path, &options, &progress));
     sculk_auth_client::report(
         options.report.as_deref(),
         if service {
@@ -106,12 +107,15 @@ pub(super) fn launch(
 
 fn execute(
     host: &Host<'_>,
+    host_path: &Path,
     service: bool,
     auth_path: &Path,
     options: &Options,
-    progress: &Progress,
+    progress: &Arc<Progress>,
 ) -> Result<()> {
-    let prepared = Prepared::load(auth_path, progress, true)?;
+    let mut prepared = Prepared::load(auth_path, progress, true)?;
+    let monitor = sculk_client::monitor::Monitor::new(128)?;
+    prepared.monitor(monitor.clone());
     let room = prepared.room().ok_or("authorized room is required")?;
     let trigger = options
         .trigger
@@ -146,11 +150,19 @@ fn execute(
         .enable_all()
         .build()?;
     runtime.block_on(async {
-        let (shutdown_signal, cancel) = signal_channel()?;
+        let (shutdown_signal, mut signals) = signal_channel()?;
+        let (stop, cancel) = watch::channel(false);
+        let signal_stop = stop.clone();
+        let forward = tokio::spawn(async move {
+            wait_cancel(&mut signals).await;
+            signal_stop.send_replace(true);
+        });
+        let (reloading, reload_requests) = watch::channel(0);
+        let status = Arc::new(Mutex::new(RuntimeStatus::default()));
         let reload = if trigger.is_none() {
             Some(Reload {
                 signal: Some(signal(SignalKind::hangup())?),
-                requests: None,
+                requests: Some(reload_requests),
                 #[cfg(feature = "web")]
                 scripts: None,
                 config: host.config.clone(),
@@ -163,7 +175,24 @@ fn execute(
             let authorized = prepared
                 .authorize(approval, options.refresh, progress, cancel.clone())
                 .await?;
-            setup
+            let console = if trigger.is_none() {
+                let context = console::Context {
+                    host: host_path.to_path_buf(),
+                    auth_profile: auth_path.to_path_buf(),
+                    room,
+                    stop,
+                    reloading,
+                    status: status.clone(),
+                    progress: progress.clone(),
+                    monitor,
+                };
+                Some(crate::admin_command::spawn(move |input| {
+                    context.run(input)
+                })?)
+            } else {
+                None
+            };
+            let result = setup
                 .run(
                     &authorized,
                     RunControl {
@@ -171,14 +200,19 @@ fn execute(
                         cancel,
                         trigger,
                         reload,
-                        observe: None,
+                        observe: Some(status),
                         best_effort_live: true,
                     },
                 )
-                .await
+                .await;
+            if let Some(console) = console {
+                console.send_replace(true);
+            }
+            result
         }
         .await;
         shutdown_signal.abort();
+        forward.abort();
         result
     })
 }

@@ -1,4 +1,5 @@
 //! Restart-resistant account-operation admission. No credentials are stored here.
+use crate::Stage;
 use sculk_client::{connect::Error, session::AuthError};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -15,12 +16,50 @@ const PASSWORD_LIMIT: usize = 3;
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
-pub(crate) enum Intervention {
+pub enum Intervention {
     Budget,
     Rejected,
     Revoked,
     Protocol,
     Credential,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+enum Budget {
+    Password,
+    Connection,
+    Recovery,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Origin {
+    stage: Stage,
+    recorded_at: u64,
+    budget: Option<Budget>,
+    server_status: Option<i64>,
+    http_status: Option<u16>,
+}
+
+/// Credential-free snapshot of the configured recovery ledger.
+#[derive(Serialize)]
+pub struct RecoveryStatus {
+    state: &'static str,
+    intervention: Option<Intervention>,
+    origin: Option<Origin>,
+    passwords: Attempts,
+    connections: Attempts,
+    window_seconds: u64,
+    operator_intervention_required: bool,
+    official_account_verification_required: bool,
+}
+
+#[derive(Serialize)]
+struct Attempts {
+    recorded_at: Vec<u64>,
+    within_window: usize,
+    limit: usize,
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -29,6 +68,8 @@ struct Record {
     passwords: Vec<u64>,
     connections: Vec<u64>,
     intervention: Option<Intervention>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    origin: Option<Origin>,
 }
 
 pub(crate) struct Admission {
@@ -37,7 +78,8 @@ pub(crate) struct Admission {
 }
 
 impl Admission {
-    // The caller holds the device lock during every read/write of this file.
+    // The owner holds the device lock when mutating. Status reads a single
+    // atomic snapshot and neither acquires ownership nor writes the ledger.
     pub(crate) fn open(device: &Path) -> Result<Self, Error> {
         let mut path = device.as_os_str().to_owned();
         path.push(".recovery.json");
@@ -64,32 +106,82 @@ impl Admission {
             .as_secs())
     }
 
-    pub(crate) fn admit(&mut self, password: bool) -> Result<usize, Error> {
-        self.admit_at(password, Self::now()?)
+    pub(crate) fn snapshot(device: &Path) -> Result<RecoveryStatus, Error> {
+        let record = Self::open(device)?.record;
+        let now = Self::now()?;
+        let attempts = |recorded_at: Vec<u64>, limit| Attempts {
+            within_window: recorded_at
+                .iter()
+                .filter(|time| now.saturating_sub(**time) < WINDOW_SECONDS)
+                .count(),
+            recorded_at,
+            limit,
+        };
+        let passwords = attempts(record.passwords, PASSWORD_LIMIT);
+        let connections = attempts(record.connections, CONNECTION_LIMIT);
+        Ok(RecoveryStatus {
+            state: if record.intervention.is_some() {
+                "blocked"
+            } else if passwords.within_window >= PASSWORD_LIMIT
+                || connections.within_window >= CONNECTION_LIMIT
+            {
+                "budget-exhausted"
+            } else {
+                "available"
+            },
+            intervention: record.intervention,
+            origin: record.origin,
+            passwords,
+            connections,
+            window_seconds: WINDOW_SECONDS,
+            operator_intervention_required: record.intervention.is_some(),
+            official_account_verification_required: matches!(
+                record.intervention,
+                Some(Intervention::Rejected | Intervention::Revoked)
+            ),
+        })
+    }
+
+    pub(crate) fn admit(&mut self, password: bool, stage: Stage) -> Result<usize, Error> {
+        self.admit_at(password, Self::now()?, stage)
     }
 
     pub(crate) fn check_connection(&mut self) -> Result<(), Error> {
-        self.check_at(false, Self::now()?)
+        self.check_at(false, Self::now()?, Stage::ConnectionAdmission)
     }
 
-    fn check_at(&mut self, password: bool, now: u64) -> Result<(), Error> {
+    fn check_at(&mut self, password: bool, now: u64, stage: Stage) -> Result<(), Error> {
         if self.record.intervention.is_some() {
             return Err(Error::RecoveryRequired);
         }
         let recent = |time: &u64| now.saturating_sub(*time) < WINDOW_SECONDS;
         self.record.passwords.retain(recent);
         self.record.connections.retain(recent);
-        if self.record.connections.len() >= CONNECTION_LIMIT
-            || password && self.record.passwords.len() >= PASSWORD_LIMIT
-        {
-            self.block(Intervention::Budget)?;
+        let budget = if self.record.connections.len() >= CONNECTION_LIMIT {
+            Some(Budget::Connection)
+        } else if password && self.record.passwords.len() >= PASSWORD_LIMIT {
+            Some(Budget::Password)
+        } else {
+            None
+        };
+        if let Some(budget) = budget {
+            self.latch(
+                Intervention::Budget,
+                Origin {
+                    stage,
+                    recorded_at: now,
+                    budget: Some(budget),
+                    server_status: None,
+                    http_status: None,
+                },
+            )?;
             return Err(Error::RecoveryRequired);
         }
         Ok(())
     }
 
-    fn admit_at(&mut self, password: bool, now: u64) -> Result<usize, Error> {
-        self.check_at(password, now)?;
+    fn admit_at(&mut self, password: bool, now: u64, stage: Stage) -> Result<usize, Error> {
+        self.check_at(password, now, stage)?;
         let entries = if password {
             &mut self.record.passwords
         } else {
@@ -101,9 +193,31 @@ impl Admission {
         Ok(attempt)
     }
 
-    pub(crate) fn block(&mut self, reason: Intervention) -> Result<(), Error> {
-        self.record.intervention.get_or_insert(reason);
-        self.persist()
+    pub(crate) fn block(
+        &mut self,
+        reason: Intervention,
+        stage: Stage,
+        codes: (Option<i64>, Option<u16>),
+    ) -> Result<(), Error> {
+        self.latch(
+            reason,
+            Origin {
+                stage,
+                recorded_at: Self::now()?,
+                budget: matches!(reason, Intervention::Budget).then_some(Budget::Recovery),
+                server_status: codes.0,
+                http_status: codes.1,
+            },
+        )
+    }
+
+    fn latch(&mut self, reason: Intervention, origin: Origin) -> Result<(), Error> {
+        if self.record.intervention.is_none() {
+            self.record.intervention = Some(reason);
+            self.record.origin = Some(origin);
+            self.persist()?;
+        }
+        Ok(())
     }
 
     fn persist(&self) -> Result<(), Error> {
@@ -173,13 +287,56 @@ pub(crate) fn session_intervention(reason: &AuthError) -> Option<Intervention> {
         | AuthError::Cancelled => None,
         AuthError::Revoked => Some(Intervention::Revoked),
         AuthError::Rejected(_) => Some(Intervention::Rejected),
-        _ => Some(Intervention::Protocol),
+        AuthError::Protocol | AuthError::InvalidResponse | AuthError::InvalidGrant => {
+            Some(Intervention::Protocol)
+        }
+        _ => None,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn operator_read_preserves_origin_and_counters_without_admission() {
+        let dir = std::env::temp_dir().join(format!("sculk-recovery-view-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("device");
+        let now = Admission::now().unwrap();
+        let mut ledger = Admission::open(&path).unwrap();
+        ledger
+            .admit_at(true, now, Stage::PasswordAdmission)
+            .unwrap();
+        ledger
+            .admit_at(false, now, Stage::ConnectionAdmission)
+            .unwrap();
+        ledger
+            .block(
+                Intervention::Rejected,
+                Stage::PostRegistrationLogin,
+                (None, Some(429)),
+            )
+            .unwrap();
+        ledger
+            .block(Intervention::Protocol, Stage::Recovery, (None, None))
+            .unwrap();
+        let bytes = fs::read(&ledger.path).unwrap();
+        for _ in 0..5 {
+            let view = serde_json::to_value(Admission::snapshot(&path).unwrap()).unwrap();
+            assert_eq!(view["state"], "blocked");
+            assert_eq!(view["intervention"], "rejected");
+            assert_eq!(view["origin"]["stage"], "post-registration-login");
+            assert_eq!(view["origin"]["http_status"], 429);
+            assert!(view["origin"]["recorded_at"].as_u64().unwrap() >= now);
+            assert_eq!(view["connections"]["within_window"], 1);
+            assert_eq!(view["passwords"]["within_window"], 1);
+            assert_eq!(view["official_account_verification_required"], true);
+            assert_eq!(view["operator_intervention_required"], true);
+        }
+        assert_eq!(fs::read(&ledger.path).unwrap(), bytes);
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn f4de081_attempt_limit_and_terminal_decisions_survive_restart() {
@@ -191,26 +348,32 @@ mod tests {
             assert_eq!(
                 Admission::open(&path)
                     .unwrap()
-                    .admit_at(false, 100)
+                    .admit_at(false, 100, Stage::ConnectionAdmission)
                     .unwrap(),
                 attempt
             );
         }
         assert!(matches!(
-            Admission::open(&path).unwrap().admit_at(false, 101),
+            Admission::open(&path)
+                .unwrap()
+                .admit_at(false, 101, Stage::ConnectionAdmission),
             Err(Error::RecoveryRequired)
         ));
         assert!(matches!(
-            Admission::open(&path).unwrap().admit_at(true, 100_000),
+            Admission::open(&path)
+                .unwrap()
+                .admit_at(true, 100_000, Stage::ConnectionAdmission),
             Err(Error::RecoveryRequired)
         ));
         let other = dir.join("other-device");
         Admission::open(&other)
             .unwrap()
-            .block(Intervention::Revoked)
+            .block(Intervention::Revoked, Stage::Session, (None, None))
             .unwrap();
         assert!(matches!(
-            Admission::open(&other).unwrap().admit_at(false, 200),
+            Admission::open(&other)
+                .unwrap()
+                .admit_at(false, 200, Stage::ConnectionAdmission),
             Err(Error::RecoveryRequired)
         ));
         fs::remove_dir_all(dir).unwrap();
@@ -231,7 +394,9 @@ mod tests {
             .record
             .connections
             .is_empty());
-        admission.block(Intervention::Credential).unwrap();
+        admission
+            .block(Intervention::Credential, Stage::Session, (None, None))
+            .unwrap();
         let restored = Admission::open(&path).unwrap();
         assert!(restored.record.connections.is_empty());
         assert!(matches!(
@@ -251,7 +416,7 @@ mod tests {
         const PEER: &str = "SCULK_TEST_RESTART_PEER";
         if let Some(device) = std::env::var_os(DEVICE) {
             let mut admission = Admission::open(Path::new(&device)).unwrap();
-            if admission.admit(false).is_ok() {
+            if admission.admit(false, Stage::ConnectionAdmission).is_ok() {
                 TcpStream::connect(std::env::var(PEER).unwrap()).unwrap();
             }
             return;
@@ -283,7 +448,9 @@ mod tests {
             CONNECTION_LIMIT
         );
         assert!(matches!(
-            Admission::open(&path).unwrap().admit(true),
+            Admission::open(&path)
+                .unwrap()
+                .admit(true, Stage::ConnectionAdmission),
             Err(Error::RecoveryRequired)
         ));
         fs::remove_dir_all(dir).unwrap();

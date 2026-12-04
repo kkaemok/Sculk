@@ -46,6 +46,9 @@ impl Rooms {
         self.writes = writes;
         self
     }
+    pub(crate) fn enabled(&self) -> Vec<RoomId> {
+        self.desired.borrow().clone()
+    }
     pub(crate) fn can_test(&self, room: RoomId) -> bool {
         self.writes
             && self.desired.borrow().contains(&room)
@@ -664,7 +667,7 @@ mod tests {
             runner.room.detach_shared();
         }
         // Stopping the last room returns the same socket to the account owner.
-        let mut session = Arc::try_unwrap(shared)
+        let session = Arc::try_unwrap(shared)
             .ok()
             .expect("room handles were detached");
         assert_eq!(session.state(), TransportSessionState::Authenticated);
@@ -682,6 +685,63 @@ mod tests {
             .unwrap();
         });
         assert_eq!(result.unwrap().map(MessageId::get), Some(1));
+        drop(group);
+        let (restart_stop, restart_cancel) = watch::channel(false);
+        let restarted_rooms = Rooms::new(vec![first]).unwrap();
+        let state = State::open(first, &paths[0], false, 1, None).unwrap();
+        let tracker = Room::new(first, 32, managed::Budget::default(), &state.staged).unwrap();
+        let mut restarted = Group {
+            runners: vec![Runner::new(
+                program(1000),
+                tracker,
+                state,
+                &progress,
+                restart_cancel.clone(),
+                None,
+                None,
+            )],
+            control: RunControl {
+                progress: &progress,
+                cancel: restart_cancel,
+                trigger: None,
+                reload: None,
+                observe: None,
+                best_effort_live: false,
+            },
+            rooms: restarted_rooms.clone(),
+            generation: 1,
+            test_dir: Some(&private),
+        };
+        let shared = Arc::new(session);
+        let (restarted_result, ()) = tokio::time::timeout(Duration::from_secs(4), async {
+            tokio::join!(restarted.drive(shared.clone()), async {
+                // These are room operations on the original TLS stream, with
+                // one LOGINLIST performed in connect_pair for both runtimes.
+                let query = receive(&mut peer, "CHATINFO").await;
+                assert_eq!(query.document().unwrap(), doc! {"chatId":first.get()});
+                peer.send(packet(
+                    query.id,
+                    "CHATINFO",
+                    doc! {"chatInfo":{"chatId":first.get(),"lastLogId":1_i64}},
+                ))
+                .await
+                .unwrap();
+                while restarted_rooms.status()[0]["active"] != true {
+                    tokio::task::yield_now().await;
+                }
+                restart_stop.send_replace(true);
+            })
+        })
+        .await
+        .unwrap();
+        restarted_result.unwrap();
+        for runner in &mut restarted.runners {
+            runner.room.detach_shared();
+        }
+        let mut session = Arc::try_unwrap(shared)
+            .ok()
+            .expect("same account connection");
+        assert_eq!(session.state(), TransportSessionState::Authenticated);
         session.disconnect_checked().await.unwrap();
         assert!(peer.next().await.is_none());
     }

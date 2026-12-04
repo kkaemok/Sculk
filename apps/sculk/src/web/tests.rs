@@ -41,6 +41,7 @@ impl Fixture {
             coordinator: Coordinator::default(),
             changes: tokio::sync::Mutex::new(()),
             preflight: Mutex::default(),
+            account_request: Mutex::default(),
             started: Instant::now(),
             shutdown: shutdown.clone(),
         });
@@ -129,6 +130,246 @@ struct Http {
     code: u16,
     headers: String,
     value: Value,
+}
+
+#[tokio::test]
+async fn account_reports_recovery_before_start_without_mutating_legacy_ledger() {
+    let fixture = Fixture::open().await;
+    let (cookie, csrf, origin) = fixture.setup().await;
+    let headers = [
+        ("Origin", origin.as_str()),
+        ("Cookie", cookie.as_str()),
+        ("X-Sculk-Csrf", csrf.as_str()),
+    ];
+    assert_eq!(
+        fixture.http("/api/account/status", None, &[]).await.code,
+        401
+    );
+    let saved = fixture
+        .http(
+            "/api/profile/reference",
+            Some(json!({"email":"fixture@example.invalid","confirm":true})),
+            &headers,
+        )
+        .await;
+    assert_eq!(saved.value["ok"], true);
+    let check = fixture.http("/api/account/recovery", None, &headers).await;
+    assert_eq!(check.value["state"], "available");
+    {
+        let mut preflight = fixture.state.preflight.lock().unwrap();
+        preflight.last = Some(Instant::now());
+        preflight.started_at = timestamp();
+        preflight.result = Some("passed");
+    }
+    let preflight = fixture
+        .http("/api/preflight", Some(json!({"confirm":true})), &headers)
+        .await;
+    assert_eq!(preflight.code, 429);
+    assert_eq!(preflight.value["error"], "network-preflight-cooldown");
+
+    let ledger = br#"{"passwords":[100],"connections":[101,102],"intervention":"protocol"}"#;
+    fixture
+        .state
+        .files
+        .private
+        .atomic("device.recovery.json", ledger, false)
+        .unwrap();
+    for _ in 0..2 {
+        let denied = fixture
+            .http(
+                "/api/account/start",
+                Some(json!({
+                    "email":"fixture@example.invalid","password":"synthetic-only","room":"",
+                    "account_approved":true,"room_approved":false
+                })),
+                &headers,
+            )
+            .await;
+        assert_eq!(denied.code, 409);
+        assert_eq!(
+            denied.value["error"],
+            "local-recovery-intervention-required"
+        );
+    }
+    let report = fixture.http("/api/account/status", None, &headers).await;
+    assert_eq!(report.value["operation"], Value::Null);
+    assert_eq!(report.value["start_cooldown_seconds"], Value::Null);
+    assert_eq!(
+        report.value["request"]["outcome"],
+        "local-recovery-intervention-required"
+    );
+    assert_eq!(report.value["recovery"]["intervention"], "protocol");
+    assert_eq!(report.value["recovery"]["origin"], Value::Null);
+    assert_eq!(
+        report.value["recovery"]["passwords"]["recorded_at"],
+        json!([100])
+    );
+    assert_eq!(
+        report.value["recovery"]["connections"]["recorded_at"],
+        json!([101, 102])
+    );
+    assert_eq!(
+        report.value["recovery"]["operator_intervention_required"],
+        true
+    );
+    assert_eq!(
+        report.value["recovery"]["official_account_verification_required"],
+        false
+    );
+    assert!(!report.value.to_string().contains("fixture@example.invalid"));
+    assert!(!report.value.to_string().contains("synthetic-only"));
+    assert_eq!(
+        fixture
+            .state
+            .files
+            .private
+            .read("device.recovery.json", 4096)
+            .unwrap(),
+        ledger
+    );
+    assert!(!fixture.state.coordinator.pending());
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn browser_rotation_revokes_cookie_and_pending_console_recovery() {
+    let fixture = Fixture::open().await;
+    let (cookie, csrf, origin) = fixture.setup().await;
+    let ticket = fixture.state.admin.issue_setup().unwrap();
+    assert_eq!(
+        fixture.http("/api/bootstrap", None, &[]).await.value["recovery_available"],
+        true
+    );
+    let body = json!({"current":"fixture-admin-password","password":"새 관리자 암호 fixture"});
+    assert_eq!(
+        fixture
+            .http(
+                "/api/password/change",
+                Some(body.clone()),
+                &[("Origin", &origin), ("Cookie", &cookie)]
+            )
+            .await
+            .code,
+        403
+    );
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let result = fixture
+        .http(
+            "/api/password/change",
+            Some(body),
+            &[
+                ("Origin", &origin),
+                ("Cookie", &cookie),
+                ("X-Sculk-Csrf", &csrf),
+            ],
+        )
+        .await;
+    assert_eq!(result.code, 200);
+    assert!(result.headers.contains("Max-Age=0"));
+    assert_eq!(
+        fixture
+            .http("/api/session", None, &[("Cookie", &cookie)])
+            .await
+            .code,
+        401
+    );
+    assert_eq!(
+        fixture.http("/api/bootstrap", None, &[]).await.value["recovery_available"],
+        false
+    );
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(
+        fixture
+            .http(
+                "/api/login",
+                Some(json!({"password":"replacement without consent","setup":&*ticket})),
+                &[("Origin", &origin)]
+            )
+            .await
+            .code,
+        403
+    );
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(
+        fixture
+            .http(
+                "/api/login",
+                Some(json!({"password":"fixture-admin-password"})),
+                &[("Origin", &origin)]
+            )
+            .await
+            .code,
+        403
+    );
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(
+        fixture
+            .http(
+                "/api/login",
+                Some(json!({"password":"새 관리자 암호 fixture"})),
+                &[("Origin", &origin)]
+            )
+            .await
+            .code,
+        200
+    );
+    assert!(!fixture.state.coordinator.pending());
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn console_recovery_is_single_use_and_serialized_against_browser_mutations() {
+    let fixture = Fixture::open().await;
+    let (cookie, _, origin) = fixture.setup().await;
+    let lock = fixture.state.changes.lock().await;
+    let handle = tokio::runtime::Handle::current();
+    assert!(
+        console::execute(&fixture.state, "sculk password reset", &handle)
+            .await
+            .is_err()
+    );
+    assert!(console::execute(&fixture.state, "sculk bot start", &handle)
+        .await
+        .is_err());
+    drop(lock);
+    let token = fixture.state.admin.issue_setup().unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let first = fixture
+        .http(
+            "/api/login",
+            Some(json!({"password":"replacement admin password","setup":&*token})),
+            &[("Origin", &origin)],
+        )
+        .await;
+    assert_eq!(first.code, 200);
+    assert_eq!(
+        fixture
+            .http("/api/session", None, &[("Cookie", &cookie)])
+            .await
+            .code,
+        401
+    );
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let replay = fixture
+        .http(
+            "/api/login",
+            Some(json!({"password":"attempted repeated change","setup":&*token})),
+            &[("Origin", &origin)],
+        )
+        .await;
+    assert_eq!(replay.code, 403);
+    for command in [
+        "sculk bot start",
+        "sculk bot restart",
+        "sculk script reload",
+        "sculk auth login account.json",
+    ] {
+        assert!(console::execute(&fixture.state, command, &handle)
+            .await
+            .is_err());
+    }
+    assert!(!fixture.state.coordinator.pending());
+    fixture.finish().await;
 }
 
 #[tokio::test]
@@ -487,7 +728,10 @@ fn panel_egg_matches_install_script_and_has_no_credential_variables() {
     ))
     .unwrap();
     assert_eq!(egg["meta"]["version"], "PTDL_v2");
-    assert_eq!(egg["startup"], "exec ./.sculk/current/start");
+    assert_eq!(
+        egg["startup"],
+        "if [ -x ./.sculk/launcher ]; then exec ./.sculk/launcher panel-release launch; fi; exec ./.sculk/current/start"
+    );
     assert_eq!(egg["config"]["stop"], "^C");
     assert_eq!(
         egg["scripts"]["installation"]["script"],
@@ -501,6 +745,14 @@ fn panel_egg_matches_install_script_and_has_no_credential_variables() {
         let name = variable["env_variable"].as_str().unwrap();
         !name.contains("PASSWORD") && !name.contains("SECRET") && !name.contains("TOKEN")
     }));
+    for (name, default) in [
+        ("SCULK_AUTO_UPDATE", "true"),
+        ("SCULK_UPDATE_CHANNEL", "main"),
+    ] {
+        assert!(egg["variables"].as_array().unwrap().iter().any(|variable| {
+            variable["env_variable"] == name && variable["default_value"] == default
+        }));
+    }
 }
 
 #[tokio::test]

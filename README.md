@@ -45,6 +45,12 @@ HTTPS reverse proxy is required for remote use.
 [Web deployment](docs/web.md) · [Hydrodactyl and Korean setup](deploy/hydrodactyl/README.md) ·
 [Importable Egg](deploy/hydrodactyl/egg-sculk.json).
 
+In a running terminal, hosting-panel console, or Docker container with stdin
+attached, enter `sculk help` to list administrative commands and their modes.
+For example, `sculk script reload` reloads the active bot, and `sculk bot stop`
+stops the web bot while preserving a healthy account connection.
+[Administrative console](docs/web.md#administrative-console)
+
 ## Find script syntax
 
 ```sh
