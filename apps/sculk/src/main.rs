@@ -278,7 +278,7 @@ fn local_update(action: &str, args: &[&str]) -> Result<ExitCode> {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?
-            .block_on(panel_release::console_update(action == "apply"))?;
+            .block_on(panel_release::console_update(action))?;
         Ok(ExitCode::SUCCESS)
     }
     #[cfg(not(all(target_os = "linux", feature = "web")))]

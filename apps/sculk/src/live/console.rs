@@ -80,7 +80,7 @@ impl Context {
             (Command::Bot, _, _) => return Err("independent bot start, stop and restart are available in the web runtime; this terminal owns a single live run".into()),
             (Command::Update, action, []) => {
                 #[cfg(all(target_os = "linux", feature = "web"))]
-                crate::panel_release::console_update(action == "apply").await?;
+                crate::panel_release::console_update(action).await?;
                 #[cfg(not(all(target_os = "linux", feature = "web")))]
                 {
                     let _ = action;

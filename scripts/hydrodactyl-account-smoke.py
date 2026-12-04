@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Exercise the Egg's real startup command and non-TTY stdin on a private fixture."""
 import argparse
+import hashlib
 import json
 import os
 import pathlib
+import platform
 import queue
 import shutil
 import subprocess
@@ -58,12 +60,16 @@ def fixture(home, binary, deploy):
         encoding="utf-8",
     )
     record.chmod(0o600)
-    release = home / ".sculk/releases" / ("1" * 40)
-    release.mkdir(parents=True)
-    shutil.copyfile(binary, release / "sculk").chmod(0o755)
-    shutil.copyfile(deploy / "start.sh", release / "start").chmod(0o755)
-    (home / ".sculk/current").symlink_to("releases/" + "1" * 40)
-    os.link(release / "sculk", home / ".sculk/launcher")
+    shutil.copyfile(binary, home / "sculk").chmod(0o755)
+    shutil.copyfile(deploy / "start.sh", home / "start.sh").chmod(0o755)
+    arch = platform.machine()
+    version = subprocess.check_output([binary, "version"], text=True).split()[1].split("+")[0]
+    (home / "version.json").write_text(json.dumps({
+        "schema": 3, "tag": version, "version": version[1:], "stable": True,
+        "commit": "1" * 40, "build_number": 1, "run_attempt": 1,
+        arch: {"asset": f"sculk-linux-{arch}", "bytes": binary.stat().st_size,
+               "sha256": hashlib.sha256(binary.read_bytes()).hexdigest()},
+    }))
     return record
 
 
@@ -114,6 +120,9 @@ def run(binary, image_override):
         reader.start()
         try:
             wait_for(lines, lambda line: line.startswith("Sculk Web listening"))
+            process.stdin.write("sculk version\n")
+            process.stdin.flush()
+            wait_for(lines, lambda line: line.startswith("Sculk v"))
             process.stdin.write("sculk account status\nsculk account recovery status\n")
             process.stdin.flush()
             account, recovery = [

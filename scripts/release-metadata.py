@@ -105,25 +105,27 @@ def publish_metadata():
 
     output = ROOT / "dist"
     output.mkdir(exist_ok=True)
-    legacy = {"schema": 1, "commit": commit, "run_id": run_id, "run_attempt": attempt}
+    manifest = {
+        "schema": 3, "tag": label, "version": version, "commit": commit,
+        "run_id": run_id, "build_number": build, "run_attempt": attempt, "stable": stable,
+    }
     for arch in ("x86_64", "aarch64"):
-        path = output / f"sculk-linux-{arch}"
+        asset = f"sculk-linux-{arch}"
+        path = output / asset
         size = path.stat().st_size
         if not 64 <= size <= 64 * 1024 * 1024:
             raise SystemExit(f"Invalid binary size for {arch}")
         with path.open("rb") as binary:
             digest = hashlib.file_digest(binary, "sha256").hexdigest()
-        legacy[arch] = {"sha256": digest, "bytes": size}
-    (output / "legacy-tag.json").write_text(json.dumps(legacy, indent=2) + "\n")
-    manifest = dict(legacy, schema=2, version=version, build_number=build, stable=stable)
+        manifest[arch] = {"asset": asset, "sha256": digest, "bytes": size}
     (output / "distribution.json").write_text(json.dumps(manifest, indent=2) + "\n")
 
     parents = git("tag", "--merged", "HEAD^").splitlines() if git("rev-list", "--count", "HEAD") != "1" else []
     stable_parents = [tag for tag in parents if re.fullmatch(r"v" + CORE, tag)]
     if stable and stable_parents:
         parent = max(stable_parents, key=lambda tag: semantic(tag[1:]))
-    elif any(tag.startswith("sculk-main-") for tag in parents):
-        parent = git("describe", "--tags", "--match", "sculk-main-*", "--abbrev=0", "HEAD^")
+    elif any(tag.startswith(("sculk-main-", "v")) for tag in parents):
+        parent = git("describe", "--tags", "--match", "sculk-main-*", "--match", "v[0-9]*", "--abbrev=0", "HEAD^")
     else:
         parent = ""
     log_range = f"{parent}..HEAD" if parent else "HEAD"

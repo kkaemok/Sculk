@@ -1,11 +1,11 @@
 # Hydrodactyl에서 SSH 없이 Sculk 설치
 
-이 Egg는 GitHub의 검증된 Linux x86-64 또는 AArch64 릴리스를 내려받아 설치합니다. 최초 설치, 재설치, 시작 모두 Git과 Rust 도구가 필요 없습니다. 설치 컨테이너는 Debian Bookworm Slim을, 실행 컨테이너는 Debian 기반 Pelican yolk를 사용합니다. 서버 인스턴스에는 systemd나 프런트엔드 호스팅이 필요하지 않습니다. Egg의 설치 스크립트와 시작 명령은 네이티브 Debian 컨테이너에서 검증합니다. 호스팅 패널의 가져오기 및 볼륨 보존 동작은 사용하는 패널에서 확인하세요. [Hydrodactyl 가져오기 코드](https://github.com/BlueprintFramework/hydrodactyl/blob/56bf4c74d8a2f571fc7fa4dd59f5a52b6705d8f5/app/Services/Eggs/EggParserService.php) · [Pterodactyl 설치 스크립트](https://docs.pterodactyl.io/v1/guides/egg-creation/egg-install-script)
+이 Egg는 GitHub Releases에서 검증된 Linux x86-64 또는 AArch64 정식 릴리스를 내려받습니다. 설치와 실행에는 Egg에 등록된 **Debian** 이미지를 사용합니다. 설치 훅은 같은 볼륨에 `start.sh`, `sculk`, `version.json`이 생기고 바이너리 실행 검사가 성공한 뒤 완료됩니다. 시작 명령은 `bash start.sh`입니다. [Hydrodactyl 가져오기 코드](https://github.com/BlueprintFramework/hydrodactyl/blob/56bf4c74d8a2f571fc7fa4dd59f5a52b6705d8f5/app/Services/Eggs/EggParserService.php) · [Pterodactyl 설치 스크립트](https://docs.pterodactyl.io/v1/guides/egg-creation/egg-install-script)
 
 ## 패널 관리자 준비
 
 1. 관리자 화면의 **Nests / Eggs**에서 [egg-sculk.json](egg-sculk.json)을 가져옵니다. 패널 버전에 따라 메뉴 이름이 다를 수 있습니다.
-2. 이 Egg로 서버를 만들고 관리용 TCP 포트를 할당합니다. 패널의 비루트 런타임 UID/GID가 서버 볼륨을 소유해야 합니다. 설치 컨테이너에서 Debian 패키지 미러와 아래 GitHub 주소로 나가는 트래픽을 허용하세요. Debian 설치 컨테이너는 필요한 경우 `curl`과 CA 인증서만 설치한 뒤 런타임 UID/GID로 전환하여 서버 볼륨에 씁니다. 설치 중에는 임시 부트스트랩 파일과 새 릴리스를 저장할 공간이 필요합니다. 바이너리 하나의 상한은 64 MiB입니다.
+2. 이 Egg로 서버를 만들고 관리용 TCP 포트를 할당합니다. 패널의 비루트 런타임 UID/GID가 서버 볼륨을 소유해야 합니다. 설치와 시작에는 GitHub와 릴리스 파일 호스트로 나가는 HTTPS만 필요합니다. 필요한 도구는 Debian 이미지에 포함되어 있습니다. 다운로드와 검증이 끝나기까지 새 바이너리 한 개를 저장할 공간을 확보하세요. 바이너리 상한은 64 MiB입니다.
 3. 관리 전용 서브도메인과 TLS 인증서를 패널 관리자 또는 호스팅 제공업체가 준비합니다. HTTPS 프록시는 컨테이너 할당 포트에 접근할 수 있어야 합니다. 방화벽에서 해당 포트를 프록시만 접근할 수 있게 제한합니다.
 4. Startup 변수에서 `SCULK_PUBLIC_ORIGIN`에 `https://sculk.example.com`, `SCULK_TRUSTED_PROXY`에 **컨테이너에서 보이는 프록시의 실제 연결 IP**를 넣습니다. `SERVER_PORT`는 할당값을 사용합니다. 변수는 첫 `sculk.toml` 생성에 사용됩니다. 기존 설정 변경은 파일 관리자로 적용한 뒤 서버를 재시작합니다.
 5. `SCULK_MODE=web`으로 시작합니다. 관리자 비밀번호가 없으면 시작할 때 비공개 콘솔에 10분짜리 일회용 설정 토큰이 표시됩니다. 패널 관리자, 이 서버의 콘솔이나 로그를 볼 권한이 있는 사용자, 호스팅 운영자가 해당 토큰을 볼 수 있습니다. 설정 전에 콘솔 권한을 확인하고 토큰이 노출됐다면 서버를 재시작해 새 토큰을 받으세요.
@@ -82,8 +82,7 @@ sculk update apply
 
 `sculk update apply`는 바이너리를 준비하고 다음 시작에서 활성화합니다.
 현재 실행은 유지됩니다. 고정 버전과 롤백 중지 설정은 계속 적용됩니다.
-이전 미리보기 런처를 설치한 서버는 새 Egg로 한 번 재설치하면 콘솔에서
-준비한 업데이트를 다음 시작 시 적용할 수 있습니다.
+기존 서버는 새 Egg로 데이터 보존 재설치를 한 번 실행하세요.
 [전체 명령 및 실행 모드](../../docs/web.md#administrative-console)
 
 ## 중지 상태에서 CLI로 관리자 비밀번호 설정
@@ -92,15 +91,15 @@ sculk update apply
 비밀번호를 만들 수 있습니다. 예시는 Egg가 설치한 바이너리를 사용합니다.
 호스트 관리자의 신뢰할 수 있는 셸에서 서버 볼륨을 열고, 웹 프로세스와
 동일한 UID로 실행하세요. 설정 파일이 다른 경우 `--config` 경로를 바꾸세요.
-최초 기동 전 `sculk.toml`이 아직 없다면 `./.sculk/current/sculk init`으로
+최초 기동 전 `sculk.toml`이 아직 없다면 `./sculk init`으로
 만든 뒤 위의 할당 포트와 HTTPS 프록시 값으로 `[web]` 설정을 추가하세요.
 [웹 설정 예시](../../docs/web.md)
 
 ```sh
 cd /home/container
-./.sculk/current/sculk --config sculk.toml panel password status
-./.sculk/current/sculk --config sculk.toml panel password set
-./.sculk/current/sculk --config sculk.toml panel password reset
+./sculk --config sculk.toml panel password status
+./sculk --config sculk.toml panel password set
+./sculk --config sculk.toml panel password reset
 ```
 
 - `status`는 `sculk.toml` 옆의 `private/web-admin.json`에 유효한 관리자
@@ -118,77 +117,46 @@ cd /home/container
 토큰은 사용할 수 없습니다. 이 명령은 웹 관리자 검증 파일만 변경합니다.
 [웹 운영 문서](../../docs/web.md#manage-the-administrator-password-locally)
 
-## 자동 시작 업데이트와 롤백
+## 이전, 자동 업데이트와 롤백
 
-서버를 중지하고 `sculk.toml`, `scripts/`, `private/`, `data/`를 권한을 포함해 함께 백업합니다. `private/`에는 공개키 설정, 관리자 검증자, 기기 ID와 결과 불명 테스트 전송 기록이 있으므로 접근을 제한합니다. 백업 파일을 관리 페이지에 게시하지 않습니다.
+1. 서버를 중지하고 `sculk.toml`, `scripts/`, `private/`, `data/`를 권한과 함께 백업합니다. 새 Egg를 가져온 뒤 **기존 서버 볼륨을 보존**하는 옵션으로 한 번 재설치하세요. 이전 설치가 실패했거나 `.sculk/launcher`가 없던 서버도 같은 방법을 사용합니다.
+2. 기존 서버에 이미지나 시작 명령을 별도로 지정했다면 새 Egg의 **Debian** 이미지와 `bash start.sh`를 적용하세요. 이전에 저장한 커밋 및 저장소 설정은 설치와 시작에 영향을 주지 않습니다.
+3. `SCULK_AUTO_UPDATE=true`와 빈 `SCULK_VERSION`으로 시작하면 최신 정식 릴리스를 확인합니다. 특정 정식 릴리스에는 `SCULK_VERSION=v0.2.0`처럼 버전만 입력하세요. 같은 고정 버전이 설치되어 있으면 네트워크 확인을 생략합니다.
+4. 실행 중 `sculk version` 또는 웹 패널 **설정 → 업데이트**에서 버전을 확인합니다. `sculk update check`는 설치 가능한 버전을 확인하고 `sculk update apply`는 다음 시작에 적용할 바이너리를 준비합니다. 직전 버전으로 돌아가려면 콘솔에서 `sculk update rollback`을 실행한 뒤 재시작하세요. `sculk update resume`으로 자동 갱신 보류를 해제합니다.
 
-1. 기존 서버는 중지하고 새 Egg를 가져온 뒤 **기존 서버 볼륨을 보존**하는 옵션으로 한 번 재설치합니다. 이전 Egg가 `No space left on device`로 실패한 경우에도 같은 볼륨으로 재설치할 수 있습니다. 기존 서버에 이미지나 시작 명령을 지정했다면 둘 다 새 Egg의 값으로 바꾸세요. 일부 오래된 Pterodactyl Debian 이미지에는 릴리스에 필요한 glibc가 없습니다. 설치 단계는 `SCULK_BRANCH`를 사용하지 않습니다. 설정과 스크립트, 관리자 검증 파일, 기기 ID, 계정 복구 원장, SQLite, 방 체크포인트는 설치 프로그램이 읽거나 변경하지 않습니다.
-2. 일반 자동 업데이트에는 `SCULK_REPOSITORY=https://github.com/kkaemok/Sculk`, `SCULK_AUTO_UPDATE=true`, `SCULK_UPDATE_CHANNEL=main`을 사용하고 `SCULK_VERSION`과 `SCULK_COMMIT`을 비워 둡니다. 자동 업데이트를 끄려면 `SCULK_AUTO_UPDATE=false`를 지정합니다.
-3. 서버를 시작합니다. 런처는 성공한 `main` 배포를 조회하며 현재 커밋의 후속 커밋에서만 Linux x86-64 또는 AArch64 바이너리를 받습니다. GitHub 조회와 다운로드를 합쳐 30초로 제한하며 실행 파일 상한은 64 MiB입니다. 업데이트에는 `api.github.com`, `github.com`, GitHub 릴리스 파일 호스트 `release-assets.githubusercontent.com` 또는 `objects.githubusercontent.com`에 대한 HTTPS outbound 연결이 필요합니다. 조회나 검증이 실패하면 기존 버전으로 시작합니다.
-4. 릴리스를 고정하려면 `SCULK_VERSION=v0.2.0`처럼 공개된 정확한 버전을 입력하세요. 개발 빌드도 `v0.2.0+dev.42.1` 형식의 전체 이름으로 고정할 수 있습니다. 기존 커밋 방식은 `SCULK_COMMIT`에 전체 소문자 SHA를 입력합니다. 두 값을 동시에 설정하면 설치와 시작이 거부됩니다. 이미 활성화된 버전 고정 또는 설치된 커밋 고정은 시작 시 네트워크를 사용하지 않습니다. 다운로드나 검증이 실패하면 설치는 실패로 표시되고 기존 실행 파일과 데이터는 보존됩니다.
+설치와 업데이트는 `start.sh`에서 같은 검증을 거칩니다. 최신 매니페스트는
+[GitHub Releases](https://github.com/kkaemok/Sculk/releases/latest/download/distribution.json)에서
+확인하며, 바이너리는 확인한 정식 버전의 태그에서 받습니다. 버전 순서, 용량,
+SHA-256, 아키텍처, 바이너리에 내장된 릴리스 ID와 로컬 실행을 검사한 뒤
+`sculk`를 교체합니다. 설치 버전은 `version.json`, 이전 실행 파일은
+`sculk.previous`에 남습니다. 다운로드 오류는 검증된 기존 실행 파일에
+영향을 주지 않습니다. 기존 실행 파일이 없는 경우 콘솔에 설치 오류가 표시됩니다.
 
-이전 Egg의 런처에서 버전 고정을 사용하려면 새 Egg로 데이터 보존 재설치를
-한 번 실행하세요. 새 설치 스크립트는 해시를 고정한 기존 부트스트랩으로
-최신 호환 설치기를 임시 공간에 받아 현재 서버 볼륨에 적용합니다.
-설치기와 최신 릴리스는 모두 GitHub에서 검증합니다. 기존 커밋 기반 배포도
-계속 선택할 수 있습니다. 웹 패널 **설정 → 업데이트**와 호스팅 콘솔의
-`sculk version`, `sculk update check`, `sculk update apply`에서 버전과
-업데이트 상태를 확인할 수 있습니다. 준비된 업데이트는 다음 시작에 활성화됩니다.
-
-완성된 릴리스는 `.sculk/releases/<SHA>`에 저장됩니다. `.sculk/current`는
-원자적으로 교체되고 `.sculk/previous`는 직전 설치를 가리킵니다. 서버를 중지한
-뒤 패널에서 `SCULK_AUTO_UPDATE=false`와 이전 SHA를 `SCULK_COMMIT`으로 지정해
-재설치 없이 롤백할 수 있습니다. 호스트의 신뢰된 셸을 사용하는 경우 서버
-볼륨에서 웹과 같은 UID로 아래 명령을 실행할 수도 있습니다. 이전 고정값이
-있으면 롤백 전에 패널에서 비워 주세요.
-
-```sh
-cd /home/container
-./.sculk/launcher panel-release rollback
-# 자동 업데이트를 다시 허용할 때 서버를 중지한 상태에서 실행
-./.sculk/launcher panel-release resume
-```
-
-런처는 시작 시 한 번만 갱신을 검사하며 자체 재시작을 하지 않습니다.
-`rollback`은 다음 시작에서 같은 업데이트가 다시 적용되지 않도록 자동
-업데이트를 일시 중지합니다. 새 버전에서 운영 문제가 생겼다면 패널의 반복
-재시작을 중지하고 위 절차로 롤백하세요. 업데이트와 코드 롤백은
-`sculk.toml`, 스크립트, 관리자 검증 파일, 기기 ID, 기기 파일 옆
-`.recovery.json`, SQLite, 방 체크포인트를 그대로 사용합니다. 카카오 계정
-재승인은 기존 절차에 따릅니다. [체크포인트 복구](../../docs/recovery.md)
+GitHub와 릴리스 파일 호스트로 HTTPS 송신을 허용하세요. 계정 인증 및 LOCO
+경로는 별도로 관리됩니다. 업데이트와 롤백은 설정, 스크립트, 관리자 검증 파일,
+기기 ID, 복구 원장, SQLite, 채팅방 체크포인트를 그대로 사용합니다.
+[체크포인트 복구](../../docs/recovery.md)
 
 ### 배포 검증
 
-GitHub Actions는 기본 오프라인 검사와 두 네이티브 아키텍처의 테스트를
-통과한 뒤 Debian 런타임 컨테이너에서 바이너리를 실행합니다. 배포에는
-커밋, 워크플로 실행 번호와 시도 번호가 들어간 전용 태그, 의미 버전과 빌드 번호가 들어간 `distribution.json`,
-아키텍처별 바이너리, `egg-sculk.json`과 GitHub 빌드 증명이 포함됩니다. 기존 태그나 배포
-파일은 워크플로에서 덮어쓰지 않습니다. 재실행이 필요하면 두 바이너리를
-같은 시도에서 만들도록 **전체 작업 재실행**을 사용하세요.
+GitHub Actions는 네이티브 x86-64 및 AArch64 Debian에서 바이너리, Egg 설치와
+시작 명령을 검사합니다. 정식 릴리스에는 두 바이너리, `distribution.json`,
+`egg-sculk.json`, Git 이력으로 생성한 변경 내역과 빌드 증명이 포함됩니다.
+기존 릴리스 태그와 자산은 유지합니다. 같은 워크스페이스 버전의 후속 개발
+빌드는 별도 사전 릴리스로 게시됩니다.
 
-Docker가 있는 개발 환경에서 `python3 scripts/hydrodactyl-install-smoke.py`를
-실행하면 새 설치, 고정 버전으로 이전, 다운로드 중단, 시작 시 업데이트와
-롤백을 임시 볼륨에서 재현합니다. 이 검사는 공개 GitHub 릴리스를 사용합니다.
-
-Egg는 먼저 JSON에 고정된 부트스트랩 릴리스의 바이너리를 내려받고 파일 크기,
-SHA-256, 내장 커밋을 확인합니다. 설치와 업데이트는 동일한 검증 코드를 사용합니다.
-이 코드는 HTTPS로 받은 GitHub의 성공 실행 기록과 Git 태그 객체에서 해시와
-크기를 읽고, 릴리스 파일 서버에서 따로 받은 바이너리와 비교합니다.
-아키텍처와 내장 커밋을 확인하고 제한 시간 안에 로컬 실행 검사도 합니다.
-이 자동 확인은 GitHub 저장소 및 API를 신뢰합니다. 별도로 빌드 증명을
-확인하려면 관리 워크스테이션에서 GitHub CLI를 사용하세요.
-
-워크스페이스 버전을 바꾸려면 개발 환경에서 `Cargo.toml`의
-`workspace.package.version`을 올린 뒤 `python3 scripts/release-metadata.py sync`로
-내부 의존성과 잠금 파일을 동기화하세요. 해당 버전의 첫 검증된 `main`
-빌드에 정식 버전 태그가 붙고, 이후 빌드에는 GitHub의 증가하는 실행 번호와
-시도 번호가 붙습니다. 릴리스 노트와 함께 배포되는 변경 이력은 Git에서 생성됩니다.
-자동 업데이트는 커밋의 후손 여부와 버전·빌드 순서를 모두 검사합니다.
-이전 릴리스는 명시적인 핀이나 롤백으로 선택할 수 있습니다.
+Docker가 있는 개발 환경에서 `python3 scripts/hydrodactyl-install-smoke.py /path/to/sculk`를
+실행하면 내보낸 Egg를 임시 볼륨과 릴리스 응답을 재현한 테스트 환경에서
+검증합니다. 별도로 빌드 증명을 확인할 수 있습니다.
 
 ```sh
-gh attestation verify sculk-linux-x86_64 --repo kkaemok/Sculk   --signer-workflow kkaemok/Sculk/.github/workflows/distribution.yml   --source-ref refs/heads/main
+gh attestation verify sculk-linux-x86_64 --repo kkaemok/Sculk \
+  --signer-workflow kkaemok/Sculk/.github/workflows/distribution.yml --source-ref refs/heads/main
 ```
+
+새 정식 버전은 `Cargo.toml`의 `workspace.package.version`을 올리고 개발
+환경에서 `python3 scripts/release-metadata.py sync`로 내부 의존성과 잠금 파일을
+동기화한 뒤 `main`에 반영합니다. 서버는 최신 정식 릴리스의 SemVer만 비교합니다.
 
 CLI 작업이나 Ubuntu/systemd 배포에는 기존 명령을 계속 사용합니다. 호스팅의 연동 콘솔에 실제 TTY가 필요하다는 가정 없이 웹에서 관리자와 계정 승인을 진행할 수 있습니다. [Ubuntu 배포](../../docs/ubuntu.md)
 

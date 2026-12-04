@@ -160,7 +160,7 @@ pub(super) async fn execute(
         }
         (Command::Update, _, []) => {
             #[cfg(target_os = "linux")]
-            crate::panel_release::console_update(action == "apply").await?;
+            crate::panel_release::console_update(action).await?;
             #[cfg(not(target_os = "linux"))]
             return Err("startup updates require a managed Linux deployment".into());
         }

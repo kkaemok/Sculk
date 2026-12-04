@@ -104,7 +104,7 @@ jobs:
       - name: Verify account diagnostics through Egg stdin
         run: python3 scripts/hydrodactyl-account-smoke.py "dist/sculk-linux-$ARCH" --image "$RUNTIME_IMAGE"
       - name: Install, migrate and update the exported Egg in native Debian
-        run: python3 scripts/hydrodactyl-install-smoke.py --runtime-image "$RUNTIME_IMAGE"
+        run: python3 scripts/hydrodactyl-install-smoke.py "dist/sculk-linux-$ARCH" --runtime-image "$RUNTIME_IMAGE"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: sculk-${{ github.run_attempt }}-linux-${{ matrix.arch }}
@@ -135,7 +135,7 @@ jobs:
           pattern: sculk-${{ github.run_attempt }}-linux-*
           path: dist
           merge-multiple: true
-      - name: Generate commit-bound manifests and changelog
+      - name: Generate the release manifest and changelog
         run: |
           cp deploy/hydrodactyl/egg-sculk.json dist/egg-sculk.json
           python3 scripts/release-metadata.py publish
@@ -150,24 +150,65 @@ jobs:
       - name: Publish a new versioned release without replacing existing assets
         shell: bash
         run: |
-          tag="sculk-main-$GITHUB_SHA-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
-          build_tag="sculk-build-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
-          create_tag() {
-            jq -n --arg tag "$1" --arg commit "$GITHUB_SHA" --rawfile message "$2" \
-              '{tag:$tag,object:$commit,type:"commit",message:$message}' \
-              | gh api "repos/$GITHUB_REPOSITORY/git/tags" --input - --jq .sha
-          }
-          publish_ref() {
-            gh api "repos/$GITHUB_REPOSITORY/git/refs" \
-              -f ref="refs/tags/$1" -f sha="$2" >/dev/null
-          }
-          legacy_sha=$(create_tag "$tag" dist/legacy-tag.json)
-          version_sha=$(create_tag "$build_tag" dist/distribution.json)
-          publish_ref "$tag" "$legacy_sha"
-          publish_ref "$build_tag" "$version_sha"
+          tag="$SCULK_RELEASE_LABEL"
+          tag_sha=$(jq -n --arg tag "$tag" --arg commit "$GITHUB_SHA" \
+            --rawfile message dist/distribution.json \
+            '{tag:$tag,object:$commit,type:"commit",message:$message}' \
+            | gh api "repos/$GITHUB_REPOSITORY/git/tags" --input - --jq .sha)
+          gh api "repos/$GITHUB_REPOSITORY/git/refs" \
+            -f ref="refs/tags/$tag" -f sha="$tag_sha" >/dev/null
+          release_flags=()
+          if [[ "$SCULK_RELEASE_KIND" == stable ]]; then
+            latest=--latest
+          else
+            release_flags+=(--prerelease)
+            latest=--latest=false
+          fi
           gh release create "$tag" dist/sculk-linux-x86_64 dist/sculk-linux-aarch64 \
             dist/distribution.json dist/egg-sculk.json dist/CHANGELOG.md \
-            --repo "$GITHUB_REPOSITORY" --verify-tag --draft --latest=false \
-            --title "Sculk $SCULK_RELEASE_LABEL" --notes-file dist/CHANGELOG.md
-          gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false --latest=false
-          publish_ref "$SCULK_RELEASE_LABEL" "$version_sha"
+            --repo "$GITHUB_REPOSITORY" --verify-tag --draft "${release_flags[@]}" \
+            --title "Sculk $tag" --notes-file dist/CHANGELOG.md
+          gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false "$latest"
+
+  published:
+    if: needs.plan.outputs.kind == 'stable'
+    needs: [plan, publish]
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    env:
+      RELEASE: ${{ needs.plan.outputs.label }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Install the published stable Egg in a fresh Debian volume
+        shell: bash
+        run: |
+          fixture=$(mktemp -d)
+          trap 'rm -rf -- "$fixture"' EXIT
+          mkdir "$fixture/volume"
+          downloads="https://github.com/$GITHUB_REPOSITORY/releases"
+          for attempt in {1..10}; do
+            if curl -fsSL --max-time 8 "$downloads/latest/download/distribution.json" \
+              | jq -e --arg tag "$RELEASE" '.tag == $tag and .stable' >/dev/null; then
+              break
+            fi
+            test "$attempt" -lt 10
+            sleep 3
+          done
+          curl -fsSL --max-time 20 "$downloads/download/$RELEASE/egg-sculk.json" -o "$fixture/egg.json"
+          cmp deploy/hydrodactyl/egg-sculk.json "$fixture/egg.json"
+          jq -r '.scripts.installation.script' "$fixture/egg.json" > "$fixture/install.sh"
+          image=$(jq -r '.scripts.installation.container' "$fixture/egg.json")
+          docker run --rm --entrypoint /bin/bash \
+            -v "$fixture/volume:/mnt/server" -v "$fixture/install.sh:/mnt/install/install.sh:ro" \
+            "$image" /mnt/install/install.sh
+          jq -e --arg version "$RELEASE" '.tag == $version' "$fixture/volume/version.json"
+          printf '!ping\n:quit\n' | docker run --rm -i --network none \
+            --user "$(id -u):$(id -g)" --entrypoint /bin/bash \
+            -v "$fixture/volume:/home/container" -w /home/container \
+            -e SCULK_MODE=offline -e SCULK_AUTO_UPDATE=false "$image" start.sh | grep -F 'Pong!'

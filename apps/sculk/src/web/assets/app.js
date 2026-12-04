@@ -162,7 +162,8 @@ function drawRelease() {
   const list = q("release-status");
   list.replaceChildren();
   for (const [label,value] of [
-    [text("Installed version","설치된 버전"),status?.build?.version],
+    [text("Installed version","설치된 버전"),releaseStatus?.installed || status?.build?.version],
+    [text("Running version","실행 중인 버전"),releaseStatus?.installed && releaseStatus.installed !== status?.build?.version ? status?.build?.version : null],
     [text("Release channel","릴리스 채널"),releaseStatus?.channel],
     [text("Automatic updates","자동 업데이트"),releaseStatus?.managed
       ? (releaseStatus.auto ? text("Enabled","켜짐") : text("Paused","중지됨")) : null],

@@ -482,7 +482,6 @@ async fn route(state: Arc<State>, request: Request) -> Api<Response> {
                 #[cfg(target_os = "linux")]
                 {
                     crate::panel_release::status()
-                        .map_err(|_| ApiError::unavailable("update-unavailable"))?
                 }
                 #[cfg(not(target_os = "linux"))]
                 {
