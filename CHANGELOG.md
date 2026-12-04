@@ -26,6 +26,10 @@ future improvements. [Account recovery and upgrade notes](docs/recovery.md)
 
 ### Platform and tooling
 
+- Set the workspace version to `v0.2.0`. Use immutable GitHub build identities,
+  semantic version pins, generated release notes, and verified stable-release updates.
+- Install and update the Hydrodactyl/Pterodactyl Egg from GitHub Releases using
+  a shared startup script, atomic binary replacement, and console rollback.
 - Install the Hydrodactyl/Pterodactyl Egg from verified GitHub release binaries
   on x86-64 and AArch64. Preserve panel volumes, commit pins and rollback while
   removing source compilation from panel installation.

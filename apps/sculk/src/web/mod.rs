@@ -158,7 +158,10 @@ pub(super) fn launch(path: &Path) -> Result<ExitCode> {
                 started: Instant::now(),
                 shutdown: cancel.clone(),
             });
-            println!("Sculk Web listening on {bind}.");
+            println!(
+                "Sculk Web listening on {bind} ({}).",
+                crate::build_version::display()
+            );
             if let Some(setup) = setup_token {
                 println!(
                     "Private console only. Administrator setup token (10 minutes, one use): {}",
@@ -475,6 +478,16 @@ async fn route(state: Arc<State>, request: Request) -> Api<Response> {
         let value = match path.as_str() {
             "/api/session" => json!({"csrf":&*user.csrf}),
             "/api/status" => status(&state, user.epoch),
+            "/api/update" => {
+                #[cfg(target_os = "linux")]
+                {
+                    crate::panel_release::status()
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    json!({"managed":false})
+                }
+            }
             "/api/account/status" => {
                 tokio::task::spawn_blocking(move || account_report(&state, user.epoch))
                     .await
@@ -512,6 +525,13 @@ async fn route(state: Arc<State>, request: Request) -> Api<Response> {
             _ => return Err(ApiError(StatusCode::NOT_FOUND, "not-found")),
         };
         return Ok(Json(value).into_response());
+    }
+    #[cfg(target_os = "linux")]
+    if matches!(path.as_str(), "/api/update/check" | "/api/update/apply") {
+        let outcome = crate::panel_release::update_status(path == "/api/update/apply")
+            .await
+            .map_err(|_| ApiError::unavailable("update-unavailable"))?;
+        return Ok(Json(outcome).into_response());
     }
     let _changes = match state.changes.try_lock() {
         Ok(guard) => guard,
@@ -1052,6 +1072,7 @@ fn status(state: &State, epoch: u64) -> Value {
         });
     json!({
         "uptime_seconds":state.started.elapsed().as_secs(),"rss_kib":rss,
+        "build":{"version":crate::build_version::display(),"commit":crate::build_version::COMMIT},
         "profile_configured":state.files.private.exists(PROFILE).unwrap_or(false),
         "write_policy":state.runtime_config().is_ok_and(|config|config.live.enable_write),
         "member_directory":state.runtime_config().is_ok_and(|config|config.live.member_directory),

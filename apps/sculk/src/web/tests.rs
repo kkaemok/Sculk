@@ -728,38 +728,53 @@ fn panel_egg_matches_install_script_and_has_no_credential_variables() {
     ))
     .unwrap();
     assert_eq!(egg["meta"]["version"], "PTDL_v2");
-    assert_eq!(
-        egg["startup"],
-        "if [ -x ./.sculk/launcher ]; then exec ./.sculk/launcher panel-release launch; fi; exec ./.sculk/current/start"
-    );
+    assert_eq!(egg["startup"], "bash start.sh");
     assert_eq!(egg["config"]["stop"], "^C");
-    assert_eq!(
-        egg["scripts"]["installation"]["script"],
-        include_str!("../../../../deploy/hydrodactyl/install.sh")
-    );
     let installer = &egg["scripts"]["installation"];
-    assert!(installer["container"]
-        .as_str()
-        .unwrap()
-        .starts_with("debian:bookworm-slim@sha256:"));
+    assert_eq!(installer["container"], egg["docker_images"]["Debian"]);
     let script = installer["script"].as_str().unwrap();
+    assert!(script.contains(include_str!("../../../../deploy/hydrodactyl/start.sh")));
     assert!(script.contains("sha256sum --check"));
-    assert!(script.contains("panel-release install"));
+    assert!(script.contains("--install"));
     for source_tool in ["git clone", "git fetch", "cargo ", "rustup"] {
         assert!(!script.contains(source_tool));
     }
     assert!(egg["variables"].as_array().unwrap().iter().all(|variable| {
         let name = variable["env_variable"].as_str().unwrap();
-        !name.contains("PASSWORD") && !name.contains("SECRET") && !name.contains("TOKEN")
+        matches!(
+            name,
+            "SCULK_AUTO_UPDATE"
+                | "SCULK_VERSION"
+                | "SCULK_MODE"
+                | "SCULK_PUBLIC_ORIGIN"
+                | "SCULK_TRUSTED_PROXY"
+        )
     }));
-    for (name, default) in [
-        ("SCULK_AUTO_UPDATE", "true"),
-        ("SCULK_UPDATE_CHANNEL", "main"),
-    ] {
+    for (name, default) in [("SCULK_AUTO_UPDATE", "true"), ("SCULK_VERSION", "")] {
         assert!(egg["variables"].as_array().unwrap().iter().any(|variable| {
             variable["env_variable"] == name && variable["default_value"] == default
         }));
     }
+}
+
+#[tokio::test]
+async fn version_and_update_controls_require_administrator_access() {
+    let fixture = Fixture::open().await;
+    let (cookie, _, origin) = fixture.setup().await;
+    let trusted = [("Origin", origin.as_str()), ("Cookie", cookie.as_str())];
+    let status = fixture.http("/api/status", None, &trusted).await;
+    assert_eq!(
+        status.value["build"]["version"],
+        crate::build_version::display()
+    );
+    let rejected = fixture
+        .http("/api/update/check", Some(json!({})), &trusted)
+        .await;
+    assert_eq!(rejected.code, 403);
+    let allowed = fixture.http("/api/update", None, &trusted).await;
+    assert_eq!(allowed.code, 200);
+    assert!(allowed.value["managed"].is_boolean());
+    fixture.finish().await;
 }
 
 #[tokio::test]

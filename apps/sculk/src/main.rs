@@ -1,6 +1,7 @@
 #[cfg(all(unix, feature = "live-validation"))]
 mod account_status;
 mod admin_command;
+mod build_version;
 mod config;
 mod fixtures;
 mod http;
@@ -277,7 +278,7 @@ fn local_update(action: &str, args: &[&str]) -> Result<ExitCode> {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?
-            .block_on(panel_release::console_update(action == "apply"))?;
+            .block_on(panel_release::console_update(action))?;
         Ok(ExitCode::SUCCESS)
     }
     #[cfg(not(all(target_os = "linux", feature = "web")))]
@@ -400,6 +401,10 @@ fn script_diagnostics(path: &Path) -> Result<ExitCode> {
 
 #[cfg(all(unix, feature = "live-validation"))]
 fn run_live(path: &Path, mode: &str, auth: &str, options: &[&str]) -> Result<ExitCode> {
+    eprintln!(
+        "Starting the Sculk {} live runtime.",
+        build_version::display()
+    );
     live::launch(path, mode == "--live-service", Path::new(auth), options)
 }
 
@@ -594,7 +599,10 @@ impl<'a> Host<'a> {
         let (mut completed, mut commands, mut failures) = (0_u64, 0_u64, 0_u64);
         let mut room = self.config.bot.offline_room;
         let mut bytes = Vec::new();
-        println!("Sculk scripts loaded in offline mode. Enter a message or :quit.");
+        println!(
+            "Sculk scripts loaded in offline mode ({}). Enter a message or :quit.",
+            build_version::display()
+        );
         loop {
             if interactive {
                 print!("> ");

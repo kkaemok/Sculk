@@ -79,15 +79,15 @@ const SPECS: &[Spec] = specs![
     "run --live-service", Run, "live-service", "PRIVATE_JSON [OWNER_OPTIONS]", "native CLI, requires staged service approval";
     "update check", Update, "check", "", "managed Linux deployment";
     "update apply", Update, "apply", "", "managed Linux deployment, stages for the next restart";
-    "panel-release install", Release, "install", "", "managed Linux deployment, while stopped";
-    "panel-release launch", Release, "launch", "", "native deployment launcher";
-    "panel-release rollback", Release, "rollback", "", "managed Linux deployment, while stopped";
-    "panel-release resume", Release, "resume", "", "managed Linux deployment, while stopped";
+    "update rollback", Update, "rollback", "", "restore the previous verified release for the next restart";
+    "update resume", Update, "resume", "", "resume startup updates after rollback";
     "panel-release probe", Release, "probe", "[COMMIT]", "";
 ];
 
 const ALIASES: &[(&str, &str)] = &[
     ("--help", "help"),
+    ("panel-release rollback", "update rollback"),
+    ("panel-release resume", "update resume"),
     ("-h", "help"),
     ("--version", "version"),
     ("-V", "version"),
@@ -208,13 +208,18 @@ pub(crate) fn help(invocation: Invocation<'_>) -> Result<()> {
 }
 
 pub(crate) fn version() {
+    use crate::build_version;
     println!(
-        "Sculk {} ({}/{}){}",
-        env!("CARGO_PKG_VERSION"),
+        "Sculk {} ({}/{}){}{}",
+        build_version::display(),
         std::env::consts::OS,
         std::env::consts::ARCH,
-        option_env!("SCULK_DISTRIBUTION_COMMIT")
-            .map_or_else(String::new, |commit| format!(" {commit}"))
+        build_version::BUILD
+            .zip(build_version::ATTEMPT)
+            .map_or_else(String::new, |(build, attempt)| format!(
+                " build {build}.{attempt}"
+            )),
+        build_version::COMMIT.map_or_else(String::new, |commit| format!(" commit {commit}"))
     );
 }
 
