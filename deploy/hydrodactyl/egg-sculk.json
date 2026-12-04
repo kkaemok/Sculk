@@ -10,7 +10,7 @@
   "description": "Native OpenChat script bot installed from verified Sculk releases for Linux x86-64 and AArch64. Use a trusted HTTPS reverse proxy and private panel console.",
   "features": [],
   "docker_images": {
-    "Debian (Pelican yolks)": "ghcr.io/pelican-eggs/yolks:debian"
+    "Debian (Pelican yolks)": "ghcr.io/pelican-eggs/yolks:debian@sha256:f4e18fadc9b2f2d1a300bffee78e5b87cccde4544e512acc36a1d370c1340121"
   },
   "file_denylist": [],
   "startup": "if [ -x ./.sculk/launcher ]; then exec ./.sculk/launcher panel-release launch; fi; exec ./.sculk/current/start",

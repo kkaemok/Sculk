@@ -122,7 +122,7 @@ cd /home/container
 
 서버를 중지하고 `sculk.toml`, `scripts/`, `private/`, `data/`를 권한을 포함해 함께 백업합니다. `private/`에는 공개키 설정, 관리자 검증자, 기기 ID와 결과 불명 테스트 전송 기록이 있으므로 접근을 제한합니다. 백업 파일을 관리 페이지에 게시하지 않습니다.
 
-1. 기존 서버는 중지하고 새 Egg를 가져온 뒤 **기존 서버 볼륨을 보존**하는 옵션으로 한 번 재설치합니다. 이전 Egg가 `No space left on device`로 실패한 경우에도 같은 볼륨으로 재설치할 수 있습니다. 기존 시작 명령을 사용자 지정했다면 새 Egg의 명령을 적용하세요. 설치 단계는 `SCULK_BRANCH`를 사용하지 않습니다. 설정과 스크립트, 관리자 검증 파일, 기기 ID, 계정 복구 원장, SQLite, 방 체크포인트는 설치 프로그램이 읽거나 변경하지 않습니다.
+1. 기존 서버는 중지하고 새 Egg를 가져온 뒤 **기존 서버 볼륨을 보존**하는 옵션으로 한 번 재설치합니다. 이전 Egg가 `No space left on device`로 실패한 경우에도 같은 볼륨으로 재설치할 수 있습니다. 기존 서버에 이미지나 시작 명령을 지정했다면 둘 다 새 Egg의 값으로 바꾸세요. 일부 오래된 Pterodactyl Debian 이미지에는 릴리스에 필요한 glibc가 없습니다. 설치 단계는 `SCULK_BRANCH`를 사용하지 않습니다. 설정과 스크립트, 관리자 검증 파일, 기기 ID, 계정 복구 원장, SQLite, 방 체크포인트는 설치 프로그램이 읽거나 변경하지 않습니다.
 2. 일반 자동 업데이트에는 `SCULK_REPOSITORY=https://github.com/kkaemok/Sculk`, `SCULK_AUTO_UPDATE=true`, `SCULK_UPDATE_CHANNEL=main`을 사용하고 `SCULK_COMMIT`을 비워 둡니다. 자동 업데이트를 끄려면 `SCULK_AUTO_UPDATE=false`를 지정합니다.
 3. 서버를 시작합니다. 런처는 성공한 `main` 배포를 조회하며 현재 커밋의 후속 커밋에서만 Linux x86-64 또는 AArch64 바이너리를 받습니다. GitHub 조회와 다운로드를 합쳐 30초로 제한하며 실행 파일 상한은 64 MiB입니다. 업데이트에는 `api.github.com`, `github.com`, GitHub 릴리스 파일 호스트 `release-assets.githubusercontent.com` 또는 `objects.githubusercontent.com`에 대한 HTTPS outbound 연결이 필요합니다. 조회나 검증이 실패하면 기존 버전으로 시작합니다.
 4. 버전을 고정하려면 `SCULK_COMMIT`에 전체 소문자 커밋 SHA를 입력합니다. 고정이 자동 업데이트 설정보다 우선합니다. 재설치 시에는 해당 커밋의 공식 배포를 검색하고 검증합니다. 아직 배포되지 않은 커밋이나 사용자 지정 저장소는 이 Egg로 설치할 수 없습니다. 시작할 때 이미 설치된 고정 버전은 네트워크 없이 선택할 수 있습니다. 다운로드나 검증이 실패하면 설치는 실패로 표시되고 기존 실행 파일과 데이터는 보존됩니다. 네트워크 또는 디스크 문제를 해결한 뒤 설치를 다시 실행하세요.

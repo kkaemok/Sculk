@@ -737,10 +737,17 @@ fn panel_egg_matches_install_script_and_has_no_credential_variables() {
         egg["scripts"]["installation"]["script"],
         include_str!("../../../../deploy/hydrodactyl/install.sh")
     );
-    assert_eq!(
-        egg["scripts"]["installation"]["container"],
-        "rust:1.100.0-bookworm"
-    );
+    let installer = &egg["scripts"]["installation"];
+    assert!(installer["container"]
+        .as_str()
+        .unwrap()
+        .starts_with("debian:bookworm-slim@sha256:"));
+    let script = installer["script"].as_str().unwrap();
+    assert!(script.contains("sha256sum --check"));
+    assert!(script.contains("panel-release install"));
+    for source_tool in ["git clone", "git fetch", "cargo ", "rustup"] {
+        assert!(!script.contains(source_tool));
+    }
     assert!(egg["variables"].as_array().unwrap().iter().all(|variable| {
         let name = variable["env_variable"].as_str().unwrap();
         !name.contains("PASSWORD") && !name.contains("SECRET") && !name.contains("TOKEN")
