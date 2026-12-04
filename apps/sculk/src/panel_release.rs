@@ -23,6 +23,7 @@ const WORKFLOW: &str = ".github/workflows/distribution.yml";
 const METADATA_LIMIT: usize = 128 * 1024;
 const BINARY_LIMIT: u64 = 64 * 1024 * 1024;
 const NETWORK_BUDGET: Duration = Duration::from_secs(30);
+const PANEL_START: &[u8] = include_bytes!("../../../deploy/hydrodactyl/start.sh");
 
 pub(super) fn run(args: &[&str]) -> Result<ExitCode> {
     if let ["probe", args @ ..] = args {
@@ -36,9 +37,26 @@ pub(super) fn run(args: &[&str]) -> Result<ExitCode> {
     if rustix::process::geteuid().is_root() {
         return Err("run the panel launcher as its non-root service user".into());
     }
-    let store = Store::open(Path::new(".sculk"))?;
+    let root = Path::new(".sculk");
+    let store = if args == ["install"] {
+        Store::initialize(root)?
+    } else {
+        Store::open(root)?
+    };
     let lock = store.lock()?;
     match args {
+        ["install"] => {
+            let policy = Policy::from_env();
+            let commit = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?
+                .block_on(install_published(&store, &policy, GitHub::new))?;
+            println!(
+                "Installed verified Sculk {commit} for {}.",
+                host_arch()?.name()
+            );
+            Ok(ExitCode::SUCCESS)
+        }
         ["launch"] => {
             let policy = Policy::from_env();
             let current = store.current()?;
@@ -65,8 +83,42 @@ pub(super) fn run(args: &[&str]) -> Result<ExitCode> {
             println!("Removed the local rollback hold. Startup settings still apply.");
             Ok(ExitCode::SUCCESS)
         }
-        _ => Err("use panel-release launch, rollback or resume".into()),
+        _ => Err("use panel-release install, launch, rollback or resume".into()),
     }
+}
+
+async fn install_published(
+    store: &Store<'_>,
+    policy: &Policy,
+    connect: impl FnOnce() -> Result<GitHub>,
+) -> Result<String> {
+    if !policy.official || policy.channel != "main" {
+        return Err("installation requires the official Sculk main distribution channel".into());
+    }
+    let pin = if policy.pin.is_empty() {
+        None
+    } else if hex(&policy.pin, 40) {
+        Some(policy.pin.as_str())
+    } else {
+        return Err("SCULK_COMMIT must be a full lowercase Git commit SHA".into());
+    };
+    let _stage = store.lock_named("stage.lock")?;
+    let current = store.installed()?;
+    let arch = host_arch()?;
+    let github = connect()?;
+    let candidate = tokio::time::timeout(NETWORK_BUDGET, async {
+        let candidate = github
+            .candidate(None, pin, arch)
+            .await?
+            .ok_or("no verified installation candidate")?;
+        github.install(store, None, arch, &candidate).await?;
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(candidate)
+    })
+    .await
+    .map_err(|_| "release installation download timed out")??;
+    store.install_launcher(&candidate.commit)?;
+    store.activate(current.as_deref(), &candidate.commit)?;
+    Ok(candidate.commit)
 }
 
 pub(super) async fn console_update(apply: bool) -> Result<()> {
@@ -100,12 +152,14 @@ async fn stage_update(store: &Store<'_>, github: &GitHub, apply: bool) -> Result
     let _stage = apply.then(|| store.lock_named("stage.lock")).transpose()?;
     let current = store.current()?;
     let arch = host_arch()?;
-    let Some(candidate) = github.candidate(&current, None, arch).await? else {
+    let Some(candidate) = github.candidate(Some(&current), None, arch).await? else {
         println!("Sculk is current at {current}.");
         return Ok(());
     };
     if apply {
-        github.install(store, &current, arch, &candidate).await?;
+        github
+            .install(store, Some(&current), arch, &candidate)
+            .await?;
         let commit = candidate.commit.clone();
         store.save_stage(&Staged {
             from: current,
@@ -153,7 +207,7 @@ async fn startup(
             return Err("SCULK_COMMIT must be a full lowercase Git commit SHA".into());
         }
         if store.release(&policy.pin).is_ok() {
-            return store.activate(current, &policy.pin);
+            return store.activate(Some(current), &policy.pin);
         }
         if !policy.official || policy.channel != "main" {
             return Err("install the pinned commit before starting this deployment".into());
@@ -195,6 +249,20 @@ struct Store<'a> {
 }
 
 impl<'a> Store<'a> {
+    fn initialize(root: &'a Path) -> Result<Self> {
+        for dir in [root.to_path_buf(), root.join("releases")] {
+            match fs::DirBuilder::new().mode(0o750).create(&dir) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error.into()),
+            }
+            if !fs::symlink_metadata(dir)?.is_dir() {
+                return Err("unsafe panel release directories".into());
+            }
+        }
+        Self::open(root)
+    }
+
     fn open(root: &'a Path) -> Result<Self> {
         if !fs::symlink_metadata(root)?.is_dir()
             || !fs::symlink_metadata(root.join("releases"))?.is_dir()
@@ -231,13 +299,31 @@ impl<'a> Store<'a> {
     }
 
     fn link(&self, name: &str) -> Result<String> {
+        let commit = self.read_link(name)?;
+        self.release(&commit)?;
+        Ok(commit)
+    }
+
+    fn read_link(&self, name: &str) -> Result<String> {
         let link = fs::read_link(self.root.join(name))?;
         let commit = link
             .to_str()
             .and_then(|link| link.strip_prefix("releases/"))
+            .filter(|commit| hex(commit, 40))
             .ok_or("invalid release link")?;
-        self.release(commit)?;
         Ok(commit.into())
+    }
+
+    fn installed(&self) -> Result<Option<String>> {
+        let current = self.read_link("current").and_then(|commit| {
+            self.release(&commit)?;
+            Ok(commit)
+        });
+        match current {
+            Ok(commit) => Ok(Some(commit)),
+            Err(error) if missing_file(error.as_ref()) => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 
     fn release(&self, commit: &str) -> Result<PathBuf> {
@@ -245,15 +331,7 @@ impl<'a> Store<'a> {
             return Err("invalid release commit".into());
         }
         let path = self.root.join("releases").join(commit);
-        if !fs::symlink_metadata(&path)?.is_dir() {
-            return Err("unsafe release directory".into());
-        }
-        for name in ["sculk", "start"] {
-            let metadata = fs::symlink_metadata(path.join(name))?;
-            if !metadata.is_file() || metadata.permissions().mode() & 0o111 == 0 {
-                return Err("release is incomplete or unsafe".into());
-            }
-        }
+        check_release(&path)?;
         Ok(path)
     }
 
@@ -284,20 +362,31 @@ impl<'a> Store<'a> {
         Ok(())
     }
 
-    fn activate(&self, current: &str, commit: &str) -> Result<()> {
+    fn install_launcher(&self, commit: &str) -> Result<()> {
+        let stage = tempfile::tempdir_in(self.root)?;
+        let launcher = stage.path().join("launcher");
+        fs::hard_link(self.release(commit)?.join("sculk"), &launcher)?;
+        fs::rename(launcher, self.root.join("launcher"))?;
+        File::open(self.root)?.sync_all()?;
+        Ok(())
+    }
+
+    fn activate(&self, current: Option<&str>, commit: &str) -> Result<()> {
         self.release(commit)?;
-        if commit != current {
+        if current != Some(commit) {
             let stage = tempfile::tempdir_in(self.root)?;
-            symlink(
-                Path::new("releases").join(current),
-                stage.path().join("previous"),
-            )?;
             symlink(
                 Path::new("releases").join(commit),
                 stage.path().join("current"),
             )?;
-            fs::rename(stage.path().join("previous"), self.root.join("previous"))?;
-            File::open(self.root)?.sync_all()?;
+            if let Some(current) = current {
+                symlink(
+                    Path::new("releases").join(current),
+                    stage.path().join("previous"),
+                )?;
+                fs::rename(stage.path().join("previous"), self.root.join("previous"))?;
+                File::open(self.root)?.sync_all()?;
+            }
             fs::rename(stage.path().join("current"), self.root.join("current"))?;
             // If the final fsync fails the pointer has already changed. The
             // target is still complete and the launcher re-reads the pointer.
@@ -348,7 +437,7 @@ impl<'a> Store<'a> {
         let binary = self.release(&staged.commit)?.join("sculk");
         staged.artifact.verify(&binary)?;
         host_arch()?.probe(&binary, &staged.commit)?;
-        self.activate(current, &staged.commit)?;
+        self.activate(Some(current), &staged.commit)?;
         self.clear_stage()?;
         Ok(true)
     }
@@ -371,9 +460,15 @@ impl<'a> Store<'a> {
         }
         self.hold(true)?;
         self.clear_stage()?;
-        self.activate(&current, &previous)?;
+        self.activate(Some(&current), &previous)?;
         Ok(previous)
     }
+}
+
+fn missing_file(error: &(dyn std::error::Error + 'static)) -> bool {
+    error
+        .downcast_ref::<io::Error>()
+        .is_some_and(|error| error.kind() == io::ErrorKind::NotFound)
 }
 
 fn hex(value: &str, len: usize) -> bool {
@@ -591,16 +686,16 @@ impl GitHub {
         arch: Arch,
     ) -> Result<()> {
         let _stage = store.lock_named("stage.lock")?;
-        if let Some(candidate) = self.candidate(current, pin, arch).await? {
-            self.install(store, current, arch, &candidate).await?;
-            store.activate(current, &candidate.commit)?;
+        if let Some(candidate) = self.candidate(Some(current), pin, arch).await? {
+            self.install(store, Some(current), arch, &candidate).await?;
+            store.activate(Some(current), &candidate.commit)?;
         }
         Ok(())
     }
 
     async fn candidate(
         &self,
-        current: &str,
+        current: Option<&str>,
         pin: Option<&str>,
         arch: Arch,
     ) -> Result<Option<Candidate>> {
@@ -628,10 +723,10 @@ impl GitHub {
         {
             return Err("release workflow provenance did not match".into());
         }
-        if run.head_sha == current {
+        if current == Some(&run.head_sha) {
             return Ok(None);
         }
-        if pin.is_none() {
+        if let Some(current) = current.filter(|_| pin.is_none()) {
             // GitHub includes the changed files only on page 1. Only the
             // comparison status is needed here, even for a large update.
             let compare: Comparison = self
@@ -682,7 +777,7 @@ impl GitHub {
     async fn install(
         &self,
         store: &Store<'_>,
-        current: &str,
+        current: Option<&str>,
         arch: Arch,
         candidate: &Candidate,
     ) -> Result<()> {
@@ -693,11 +788,29 @@ impl GitHub {
         } = candidate;
         let releases = store.root.join("releases");
         let target = releases.join(commit);
-        if target.symlink_metadata().is_ok() {
-            let binary = store.release(commit)?.join("sculk");
-            artifact.verify(&binary)?;
-            arch.probe(&binary, commit)?;
-            return Ok(());
+        let replaced = match target.symlink_metadata() {
+            Ok(metadata) if metadata.is_dir() => {
+                let verified = verify_release(&target, artifact, arch, commit);
+                if verified.is_ok() || current.is_some() {
+                    return verified;
+                }
+                // An older Egg can have built this exact revision locally.
+                // Keep that directory intact until the published copy is ready.
+                Some(releases.join(format!(".legacy-{commit}")))
+            }
+            Ok(_) => return Err("unsafe release directory".into()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error.into()),
+        };
+        if let Some(replaced) = &replaced {
+            match replaced.symlink_metadata() {
+                Ok(_) => {
+                    verify_release(replaced, artifact, arch, commit)?;
+                    return swap_release(&releases, replaced, &target);
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
         }
         // The shared stage lock excludes another download. Bound
         // abandoned downloads to one staging area across abrupt termination.
@@ -711,18 +824,36 @@ impl GitHub {
         fs::DirBuilder::new().mode(0o700).create(&pending)?;
         let stage = tempfile::tempdir_in(&pending)?;
         let binary = stage.path().join("sculk");
-        self.download(name, arch, artifact, &binary).await?;
+        if current.is_none() && option_env!("SCULK_DISTRIBUTION_COMMIT") == Some(commit) {
+            let bootstrap = env::current_exe()?;
+            artifact.verify(&bootstrap)?;
+            fs::copy(bootstrap, &binary)?;
+        } else {
+            self.download(name, arch, artifact, &binary).await?;
+        }
         artifact.verify(&binary)?;
         fs::set_permissions(&binary, fs::Permissions::from_mode(0o700))?;
         arch.probe(&binary, commit)?;
         let launcher = stage.path().join("start");
-        fs::copy(store.release(current)?.join("start"), &launcher)?;
+        if let Some(current) = current {
+            fs::copy(store.release(current)?.join("start"), &launcher)?;
+        } else {
+            let mut start = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o700)
+                .open(&launcher)?;
+            start.write_all(PANEL_START)?;
+        }
         File::open(&binary)?.sync_all()?;
         File::open(&launcher)?.sync_all()?;
         File::open(stage.path())?.sync_all()?;
-        fs::rename(stage.path(), target)?;
+        fs::rename(stage.path(), replaced.as_ref().unwrap_or(&target))?;
         File::open(&pending)?.sync_all()?;
         File::open(&releases)?.sync_all()?;
+        if let Some(replaced) = &replaced {
+            swap_release(&releases, replaced, &target)?;
+        }
         Ok(())
     }
 
@@ -769,6 +900,40 @@ impl GitHub {
         }
         Ok(())
     }
+}
+
+fn check_release(path: &Path) -> Result<()> {
+    if !fs::symlink_metadata(path)?.is_dir() {
+        return Err("unsafe release directory".into());
+    }
+    for name in ["sculk", "start"] {
+        let metadata = fs::symlink_metadata(path.join(name))?;
+        if !metadata.is_file() || metadata.permissions().mode() & 0o111 == 0 {
+            return Err("release is incomplete or unsafe".into());
+        }
+    }
+    Ok(())
+}
+
+fn verify_release(path: &Path, artifact: &Artifact, arch: Arch, commit: &str) -> Result<()> {
+    check_release(path)?;
+    let binary = path.join("sculk");
+    artifact.verify(&binary)?;
+    arch.probe(&binary, commit)
+}
+
+fn swap_release(releases: &Path, staged: &Path, target: &Path) -> Result<()> {
+    // Both names share a parent. A legacy installation can contain
+    // root-owned directories, even when the volume belongs to the bot UID.
+    rustix::fs::renameat_with(
+        rustix::fs::CWD,
+        staged,
+        rustix::fs::CWD,
+        target,
+        rustix::fs::RenameFlags::EXCHANGE,
+    )?;
+    File::open(releases)?.sync_all()?;
+    Ok(())
 }
 
 impl Artifact {

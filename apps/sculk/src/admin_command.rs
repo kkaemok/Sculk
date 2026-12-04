@@ -79,6 +79,7 @@ const SPECS: &[Spec] = specs![
     "run --live-service", Run, "live-service", "PRIVATE_JSON [OWNER_OPTIONS]", "native CLI, requires staged service approval";
     "update check", Update, "check", "", "managed Linux deployment";
     "update apply", Update, "apply", "", "managed Linux deployment, stages for the next restart";
+    "panel-release install", Release, "install", "", "managed Linux deployment, while stopped";
     "panel-release launch", Release, "launch", "", "native deployment launcher";
     "panel-release rollback", Release, "rollback", "", "managed Linux deployment, while stopped";
     "panel-release resume", Release, "resume", "", "managed Linux deployment, while stopped";

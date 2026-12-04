@@ -84,6 +84,7 @@ enum Mode {
     Healthy,
     Unchanged,
     Pinned,
+    PinnedOld,
     WrongPin,
     Unavailable,
     Corrupt,
@@ -158,15 +159,19 @@ impl Drop for Fixture {
 async fn serve(State(peer): State<Arc<Peer>>, uri: Uri) -> axum::response::Response {
     let mode = peer.mode;
     peer.requests.fetch_add(1, Ordering::Relaxed);
-    let commit = if mode == Mode::WrongPin { OLD } else { NEW };
+    let commit = if matches!(mode, Mode::PinnedOld | Mode::WrongPin) {
+        OLD
+    } else {
+        NEW
+    };
     let name = format!("sculk-main-{commit}-123-1");
     let path = uri.path();
     let canonical_query = "branch=main&event=push&status=success&per_page=1";
     if path == "/actions/workflows/distribution.yml/runs" {
-        let query = if matches!(mode, Mode::Pinned | Mode::WrongPin) {
-            format!("{canonical_query}&head_sha={NEW}")
-        } else {
-            canonical_query.into()
+        let query = match mode {
+            Mode::Pinned | Mode::WrongPin => format!("{canonical_query}&head_sha={NEW}"),
+            Mode::PinnedOld => format!("{canonical_query}&head_sha={OLD}"),
+            _ => canonical_query.into(),
         };
         assert_eq!(uri.query(), Some(query.as_str()));
         if mode == Mode::Unavailable {
@@ -225,6 +230,129 @@ fn automatic() -> Policy {
         channel: "main".into(),
         pin: String::new(),
     }
+}
+
+#[tokio::test]
+async fn installs_fresh_release_and_recovers_from_an_interrupted_download() {
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path().join(".sculk");
+    let store = Store::initialize(&root).unwrap();
+    let _lock = store.lock().unwrap();
+    let interrupted = Fixture::start(Mode::Interrupted).await;
+    assert!(
+        install_published(&store, &automatic(), || Ok(interrupted.github.clone()))
+            .await
+            .is_err()
+    );
+    assert_eq!(interrupted.peer.downloads.load(Ordering::Relaxed), 1);
+    assert!(store.installed().unwrap().is_none());
+    assert!(!root.join("launcher").exists());
+    assert!(!root.join("releases").join(NEW).exists());
+
+    let peer = Fixture::start(Mode::Healthy).await;
+    let commit = install_published(&store, &automatic(), || Ok(peer.github.clone()))
+        .await
+        .unwrap();
+    assert_eq!(commit, NEW);
+    assert_eq!(store.current().unwrap(), NEW);
+    assert!(!root.join("previous").exists());
+    assert!(!home.path().join("sculk.toml").exists());
+    assert_eq!(peer.peer.downloads.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        fs::read(store.release(NEW).unwrap().join("start")).unwrap(),
+        PANEL_START
+    );
+    assert_eq!(fs::read(root.join("launcher")).unwrap(), peer.peer.binary);
+}
+
+#[tokio::test]
+async fn migrates_a_failed_and_then_a_pinned_source_installation_and_updates() {
+    let installation = Installation::new();
+    let root = installation.root();
+    let store = Store::initialize(&root).unwrap();
+    let _lock = store.lock().unwrap();
+    fs::remove_file(store.release(OLD).unwrap().join("start")).unwrap();
+    assert!(store.installed().unwrap().is_none());
+    let mut policy = automatic();
+    policy.pin = OLD.into();
+    let pinned = Fixture::start(Mode::PinnedOld).await;
+    assert_eq!(
+        install_published(&store, &policy, || Ok(pinned.github.clone()))
+            .await
+            .unwrap(),
+        OLD
+    );
+    assert_eq!(store.current().unwrap(), OLD);
+    assert_eq!(pinned.peer.downloads.load(Ordering::Relaxed), 1);
+    let archived = root.join(format!("releases/.legacy-{OLD}/sculk"));
+    assert_eq!(fs::read(&archived).unwrap(), b"previous installation");
+
+    let revision = store.release(OLD).unwrap().join("sculk");
+    let expected = fs::read(&revision).unwrap();
+    install_published(&store, &policy, || Ok(pinned.github.clone()))
+        .await
+        .unwrap();
+    assert_eq!(pinned.peer.downloads.load(Ordering::Relaxed), 1);
+    assert_eq!(fs::read(revision).unwrap(), expected);
+
+    let peer = Fixture::start(Mode::Healthy).await;
+    startup(&store, OLD, &policy, || {
+        panic!("installed pin must skip network")
+    })
+    .await
+    .unwrap();
+    startup(&store, OLD, &automatic(), || Ok(peer.github.clone()))
+        .await
+        .unwrap();
+    assert_eq!(store.current().unwrap(), NEW);
+    assert_eq!(store.rollback().unwrap(), OLD);
+    assert_eq!(fs::read(&archived).unwrap(), b"previous installation");
+    for path in [
+        "sculk.toml",
+        "scripts/chat.sc",
+        "private/web-admin.json",
+        "private/device.json",
+        "private/device.json.recovery.json",
+        "data/sculk.db",
+        "data/checkpoint/test",
+    ] {
+        assert_eq!(
+            fs::read(installation.home.path().join(path)).unwrap(),
+            path.as_bytes()
+        );
+    }
+}
+
+#[tokio::test]
+async fn reinstall_leaves_the_existing_release_on_failed_verification() {
+    let installation = Installation::new();
+    let root = installation.root();
+    let store = Store::initialize(&root).unwrap();
+    let _lock = store.lock().unwrap();
+    for mode in [
+        Mode::Unavailable,
+        Mode::Corrupt,
+        Mode::WrongArch,
+        Mode::WrongProvenance,
+        Mode::Interrupted,
+    ] {
+        let peer = Fixture::start(mode).await;
+        assert!(
+            install_published(&store, &automatic(), || Ok(peer.github.clone()))
+                .await
+                .is_err()
+        );
+        assert_eq!(store.current().unwrap(), OLD);
+        assert!(!root.join("launcher").exists());
+        installation.check_untouched();
+    }
+    let peer = Fixture::start(Mode::Healthy).await;
+    install_published(&store, &automatic(), || Ok(peer.github.clone()))
+        .await
+        .unwrap();
+    assert_eq!(store.current().unwrap(), NEW);
+    assert_eq!(store.link("previous").unwrap(), OLD);
+    installation.check_untouched();
 }
 
 #[tokio::test]
