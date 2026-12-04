@@ -824,9 +824,12 @@ impl GitHub {
         fs::DirBuilder::new().mode(0o700).create(&pending)?;
         let stage = tempfile::tempdir_in(&pending)?;
         let binary = stage.path().join("sculk");
-        if current.is_none() && option_env!("SCULK_DISTRIBUTION_COMMIT") == Some(commit) {
-            let bootstrap = env::current_exe()?;
-            artifact.verify(&bootstrap)?;
+        let bootstrap = (current.is_none()
+            && option_env!("SCULK_DISTRIBUTION_COMMIT") == Some(commit))
+        .then(|| env::current_exe().ok())
+        .flatten()
+        .filter(|path| artifact.verify(path).is_ok());
+        if let Some(bootstrap) = bootstrap {
             fs::copy(bootstrap, &binary)?;
         } else {
             self.download(name, arch, artifact, &binary).await?;
