@@ -208,13 +208,18 @@ pub(crate) fn help(invocation: Invocation<'_>) -> Result<()> {
 }
 
 pub(crate) fn version() {
+    use crate::build_version;
     println!(
-        "Sculk {} ({}/{}){}",
-        env!("CARGO_PKG_VERSION"),
+        "Sculk {} ({}/{}){}{}",
+        build_version::display(),
         std::env::consts::OS,
         std::env::consts::ARCH,
-        option_env!("SCULK_DISTRIBUTION_COMMIT")
-            .map_or_else(String::new, |commit| format!(" {commit}"))
+        build_version::BUILD
+            .zip(build_version::ATTEMPT)
+            .map_or_else(String::new, |(build, attempt)| format!(
+                " build {build}.{attempt}"
+            )),
+        build_version::COMMIT.map_or_else(String::new, |commit| format!(" commit {commit}"))
     );
 }
 

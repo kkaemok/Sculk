@@ -15,6 +15,10 @@ pub(super) fn run(host: &Host<'_>) -> Result<()> {
     if let Some(activity) = host.config.statistics.open(&host.offline_rooms()?)? {
         bot.activity(activity);
     }
+    eprintln!(
+        "Starting the Sculk {} offline scheduler.",
+        crate::build_version::display()
+    );
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?

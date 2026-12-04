@@ -45,6 +45,8 @@ HTTPS reverse proxy is required for remote use.
 The Hydrodactyl/Pterodactyl Egg downloads a verified native x86-64 or AArch64
 binary from GitHub Releases. Install the latest verified `main` build or set
 `SCULK_COMMIT` to a published commit. The panel host needs no Rust toolchain.
+Use `sculk version` to see the installed release and its build identity, or
+pin a published version with `SCULK_VERSION=v0.2.0`.
 [Web deployment](docs/web.md) · [Hydrodactyl and Korean setup](deploy/hydrodactyl/README.md) ·
 [Importable Egg](deploy/hydrodactyl/egg-sculk.json).
 

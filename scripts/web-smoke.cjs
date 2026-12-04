@@ -20,6 +20,7 @@ async function freePort() {
 async function run() {
   if (process.argv.length !== 3) throw new Error("Usage: node scripts/web-smoke.cjs /path/to/sculk");
   const binary = path.resolve(process.argv[2]);
+  const version = execFileSync(binary, ["version"], { encoding: "utf8" }).split(" ")[1];
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "sculk-browser-"));
   let server, browser;
   try {
@@ -85,6 +86,7 @@ async function run() {
     assert.ok(!report.includes(password) && !report.includes(setup));
     await page.setViewportSize({ width: 390, height: 844 });
     await page.locator('[data-view="overview"]').click();
+    await page.locator("#runtime").getByText(version, { exact: true }).waitFor();
     const horizontal = await page.evaluate(() => document.documentElement.scrollWidth);
     assert.ok(horizontal <= 391, `Mobile layout overflows at ${horizontal}px`);
     const states = await page.evaluate(async () => {
@@ -97,6 +99,8 @@ async function run() {
       return (performance.now() - start) / 20;
     });
     await page.locator('[data-view="configuration"]').click();
+    await page.locator("#release-status").getByText(version, { exact: true }).waitFor();
+    assert.equal(await page.locator("#check-update").isDisabled(), true);
     await page.locator('details:has(#change-password) summary').click();
     const replacement = crypto.randomBytes(24).toString("hex");
     const changePassword = page.locator("#change-password");

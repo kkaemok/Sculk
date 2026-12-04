@@ -175,6 +175,15 @@
     </section>
     <section id="configuration" class="view" hidden>
       <h1 data-i="configuration">Configuration</h1>
+      <section class="surface">
+        <h2 data-i="updates">Updates</h2>
+        <dl id="release-status" class="status-list"></dl>
+        <div class="actions">
+          <button id="check-update" data-i="checkUpdate" disabled>Check for update</button>
+          <button id="stage-update" data-i="stageUpdate" disabled>Stage for restart</button>
+        </div>
+        <p id="update-result" role="status"></p>
+      </section>
       <details class="surface">
         <summary data-i="changeAdminPassword">Administrator password</summary>
         <form id="change-password">

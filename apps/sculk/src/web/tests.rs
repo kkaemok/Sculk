@@ -755,11 +755,32 @@ fn panel_egg_matches_install_script_and_has_no_credential_variables() {
     for (name, default) in [
         ("SCULK_AUTO_UPDATE", "true"),
         ("SCULK_UPDATE_CHANNEL", "main"),
+        ("SCULK_VERSION", ""),
     ] {
         assert!(egg["variables"].as_array().unwrap().iter().any(|variable| {
             variable["env_variable"] == name && variable["default_value"] == default
         }));
     }
+}
+
+#[tokio::test]
+async fn version_and_update_controls_require_administrator_access() {
+    let fixture = Fixture::open().await;
+    let (cookie, _, origin) = fixture.setup().await;
+    let trusted = [("Origin", origin.as_str()), ("Cookie", cookie.as_str())];
+    let status = fixture.http("/api/status", None, &trusted).await;
+    assert_eq!(
+        status.value["build"]["version"],
+        crate::build_version::display()
+    );
+    let rejected = fixture
+        .http("/api/update/check", Some(json!({})), &trusted)
+        .await;
+    assert_eq!(rejected.code, 403);
+    let allowed = fixture.http("/api/update", None, &trusted).await;
+    assert_eq!(allowed.code, 200);
+    assert!(allowed.value["managed"].is_boolean());
+    fixture.finish().await;
 }
 
 #[tokio::test]

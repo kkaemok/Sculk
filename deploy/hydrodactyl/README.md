@@ -123,9 +123,17 @@ cd /home/container
 서버를 중지하고 `sculk.toml`, `scripts/`, `private/`, `data/`를 권한을 포함해 함께 백업합니다. `private/`에는 공개키 설정, 관리자 검증자, 기기 ID와 결과 불명 테스트 전송 기록이 있으므로 접근을 제한합니다. 백업 파일을 관리 페이지에 게시하지 않습니다.
 
 1. 기존 서버는 중지하고 새 Egg를 가져온 뒤 **기존 서버 볼륨을 보존**하는 옵션으로 한 번 재설치합니다. 이전 Egg가 `No space left on device`로 실패한 경우에도 같은 볼륨으로 재설치할 수 있습니다. 기존 서버에 이미지나 시작 명령을 지정했다면 둘 다 새 Egg의 값으로 바꾸세요. 일부 오래된 Pterodactyl Debian 이미지에는 릴리스에 필요한 glibc가 없습니다. 설치 단계는 `SCULK_BRANCH`를 사용하지 않습니다. 설정과 스크립트, 관리자 검증 파일, 기기 ID, 계정 복구 원장, SQLite, 방 체크포인트는 설치 프로그램이 읽거나 변경하지 않습니다.
-2. 일반 자동 업데이트에는 `SCULK_REPOSITORY=https://github.com/kkaemok/Sculk`, `SCULK_AUTO_UPDATE=true`, `SCULK_UPDATE_CHANNEL=main`을 사용하고 `SCULK_COMMIT`을 비워 둡니다. 자동 업데이트를 끄려면 `SCULK_AUTO_UPDATE=false`를 지정합니다.
+2. 일반 자동 업데이트에는 `SCULK_REPOSITORY=https://github.com/kkaemok/Sculk`, `SCULK_AUTO_UPDATE=true`, `SCULK_UPDATE_CHANNEL=main`을 사용하고 `SCULK_VERSION`과 `SCULK_COMMIT`을 비워 둡니다. 자동 업데이트를 끄려면 `SCULK_AUTO_UPDATE=false`를 지정합니다.
 3. 서버를 시작합니다. 런처는 성공한 `main` 배포를 조회하며 현재 커밋의 후속 커밋에서만 Linux x86-64 또는 AArch64 바이너리를 받습니다. GitHub 조회와 다운로드를 합쳐 30초로 제한하며 실행 파일 상한은 64 MiB입니다. 업데이트에는 `api.github.com`, `github.com`, GitHub 릴리스 파일 호스트 `release-assets.githubusercontent.com` 또는 `objects.githubusercontent.com`에 대한 HTTPS outbound 연결이 필요합니다. 조회나 검증이 실패하면 기존 버전으로 시작합니다.
-4. 버전을 고정하려면 `SCULK_COMMIT`에 전체 소문자 커밋 SHA를 입력합니다. 고정이 자동 업데이트 설정보다 우선합니다. 재설치 시에는 해당 커밋의 공식 배포를 검색하고 검증합니다. 아직 배포되지 않은 커밋이나 사용자 지정 저장소는 이 Egg로 설치할 수 없습니다. 시작할 때 이미 설치된 고정 버전은 네트워크 없이 선택할 수 있습니다. 다운로드나 검증이 실패하면 설치는 실패로 표시되고 기존 실행 파일과 데이터는 보존됩니다. 네트워크 또는 디스크 문제를 해결한 뒤 설치를 다시 실행하세요.
+4. 릴리스를 고정하려면 `SCULK_VERSION=v0.2.0`처럼 공개된 정확한 버전을 입력하세요. 개발 빌드도 `v0.2.0+dev.42.1` 형식의 전체 이름으로 고정할 수 있습니다. 기존 커밋 방식은 `SCULK_COMMIT`에 전체 소문자 SHA를 입력합니다. 두 값을 동시에 설정하면 설치와 시작이 거부됩니다. 이미 활성화된 버전 고정 또는 설치된 커밋 고정은 시작 시 네트워크를 사용하지 않습니다. 다운로드나 검증이 실패하면 설치는 실패로 표시되고 기존 실행 파일과 데이터는 보존됩니다.
+
+이전 Egg의 런처에서 버전 고정을 사용하려면 새 Egg로 데이터 보존 재설치를
+한 번 실행하세요. 새 설치 스크립트는 해시를 고정한 기존 부트스트랩으로
+최신 호환 설치기를 임시 공간에 받아 현재 서버 볼륨에 적용합니다.
+설치기와 최신 릴리스는 모두 GitHub에서 검증합니다. 기존 커밋 기반 배포도
+계속 선택할 수 있습니다. 웹 패널 **설정 → 업데이트**와 호스팅 콘솔의
+`sculk version`, `sculk update check`, `sculk update apply`에서 버전과
+업데이트 상태를 확인할 수 있습니다. 준비된 업데이트는 다음 시작에 활성화됩니다.
 
 완성된 릴리스는 `.sculk/releases/<SHA>`에 저장됩니다. `.sculk/current`는
 원자적으로 교체되고 `.sculk/previous`는 직전 설치를 가리킵니다. 서버를 중지한
@@ -153,7 +161,7 @@ cd /home/container
 
 GitHub Actions는 기본 오프라인 검사와 두 네이티브 아키텍처의 테스트를
 통과한 뒤 Debian 런타임 컨테이너에서 바이너리를 실행합니다. 배포에는
-커밋, 워크플로 실행 번호와 시도 번호가 들어간 전용 태그, `distribution.json`,
+커밋, 워크플로 실행 번호와 시도 번호가 들어간 전용 태그, 의미 버전과 빌드 번호가 들어간 `distribution.json`,
 아키텍처별 바이너리, `egg-sculk.json`과 GitHub 빌드 증명이 포함됩니다. 기존 태그나 배포
 파일은 워크플로에서 덮어쓰지 않습니다. 재실행이 필요하면 두 바이너리를
 같은 시도에서 만들도록 **전체 작업 재실행**을 사용하세요.
@@ -169,6 +177,14 @@ SHA-256, 내장 커밋을 확인합니다. 설치와 업데이트는 동일한 �
 아키텍처와 내장 커밋을 확인하고 제한 시간 안에 로컬 실행 검사도 합니다.
 이 자동 확인은 GitHub 저장소 및 API를 신뢰합니다. 별도로 빌드 증명을
 확인하려면 관리 워크스테이션에서 GitHub CLI를 사용하세요.
+
+워크스페이스 버전을 바꾸려면 개발 환경에서 `Cargo.toml`의
+`workspace.package.version`을 올린 뒤 `python3 scripts/release-metadata.py sync`로
+내부 의존성과 잠금 파일을 동기화하세요. 해당 버전의 첫 검증된 `main`
+빌드에 정식 버전 태그가 붙고, 이후 빌드에는 GitHub의 증가하는 실행 번호와
+시도 번호가 붙습니다. 릴리스 노트와 함께 배포되는 변경 이력은 Git에서 생성됩니다.
+자동 업데이트는 커밋의 후손 여부와 버전·빌드 순서를 모두 검사합니다.
+이전 릴리스는 명시적인 핀이나 롤백으로 선택할 수 있습니다.
 
 ```sh
 gh attestation verify sculk-linux-x86_64 --repo kkaemok/Sculk   --signer-workflow kkaemok/Sculk/.github/workflows/distribution.yml   --source-ref refs/heads/main

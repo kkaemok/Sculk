@@ -24,7 +24,7 @@ tempfile = { version = "3", optional = true }
 toml_edit = { version = "0.25", optional = true }
 zeroize = { version = "1", optional = true, features = ["serde"] }
 sculk-client = { workspace = true, optional = true }
-sculk-auth-client = { path = "../../examples/auth-client", features = ["live"], optional = true }
+sculk-auth-client = { workspace = true, features = ["live"], optional = true }
 bson.workspace = true
 sculk-bot.workspace = true
 sculk-protocol.workspace = true

@@ -1,5 +1,5 @@
 //! Hydrodactyl/Pterodactyl release selection. This code never loads bot configuration.
-use crate::Result;
+use crate::{build_version, Result};
 use reqwest::{redirect, Client, Response};
 use ring::digest::{Context, SHA256};
 use serde::{Deserialize, Serialize};
@@ -28,8 +28,13 @@ const PANEL_START: &[u8] = include_bytes!("../../../deploy/hydrodactyl/start.sh"
 pub(super) fn run(args: &[&str]) -> Result<ExitCode> {
     if let ["probe", args @ ..] = args {
         match args {
-            [] => {}
-            [commit] if Some(*commit) == option_env!("SCULK_DISTRIBUTION_COMMIT") => {}
+            [] | ["--versioned"] => {}
+            [commit] if Some(*commit) == build_version::COMMIT => {}
+            [commit, version, build, attempt]
+                if Some(*commit) == build_version::COMMIT
+                    && *version == build_version::display()
+                    && Some(*build) == build_version::BUILD
+                    && Some(*attempt) == build_version::ATTEMPT => {}
             _ => return Err("unexpected distribution commit".into()),
         }
         return Ok(ExitCode::SUCCESS);
@@ -38,21 +43,22 @@ pub(super) fn run(args: &[&str]) -> Result<ExitCode> {
         return Err("run the panel launcher as its non-root service user".into());
     }
     let root = Path::new(".sculk");
-    let store = if args == ["install"] {
+    let store = if matches!(args, ["install"] | ["install", "--versioned"]) {
         Store::initialize(root)?
     } else {
         Store::open(root)?
     };
     let lock = store.lock()?;
     match args {
-        ["install"] => {
+        ["install"] | ["install", "--versioned"] => {
             let policy = Policy::from_env();
-            let commit = tokio::runtime::Builder::new_current_thread()
+            let (commit, version) = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?
                 .block_on(install_published(&store, &policy, GitHub::new))?;
             println!(
-                "Installed verified Sculk {commit} for {}.",
+                "Installed verified Sculk {} for {}.",
+                release_label(&commit, version.as_ref()),
                 host_arch()?.name()
             );
             Ok(ExitCode::SUCCESS)
@@ -65,7 +71,7 @@ pub(super) fn run(args: &[&str]) -> Result<ExitCode> {
                 .build()?
                 .block_on(startup(&store, &current, &policy, GitHub::new))?;
             let selected = store.current()?;
-            eprintln!("Sculk panel starting {selected}.");
+            eprintln!("Sculk panel starting {}.", store.log_label(&selected));
             // Keep the lock in the versioned start script and its final exec.
             // Both the installer and subsequent launches use the same flock.
             rustix::io::fcntl_setfd(&lock, rustix::io::FdFlags::empty())?;
@@ -75,7 +81,10 @@ pub(super) fn run(args: &[&str]) -> Result<ExitCode> {
         }
         ["rollback"] => {
             let previous = store.rollback()?;
-            println!("Selected {previous}. Automatic updates are paused.");
+            println!(
+                "Selected {}. Automatic updates are paused.",
+                store.log_label(&previous)
+            );
             Ok(ExitCode::SUCCESS)
         }
         ["resume"] => {
@@ -91,37 +100,101 @@ async fn install_published(
     store: &Store<'_>,
     policy: &Policy,
     connect: impl FnOnce() -> Result<GitHub>,
-) -> Result<String> {
+) -> Result<(String, Option<ReleaseVersion>)> {
     if !policy.official || policy.channel != "main" {
         return Err("installation requires the official Sculk main distribution channel".into());
     }
-    let pin = if policy.pin.is_empty() {
-        None
-    } else if hex(&policy.pin, 40) {
-        Some(policy.pin.as_str())
-    } else {
-        return Err("SCULK_COMMIT must be a full lowercase Git commit SHA".into());
-    };
+    let pin = policy.selection()?;
     let _stage = store.lock_named("stage.lock")?;
     let current = store.installed()?;
     let arch = host_arch()?;
     let github = connect()?;
     let candidate = tokio::time::timeout(NETWORK_BUDGET, async {
         let candidate = github
-            .candidate(None, pin, arch)
+            .candidate(None, pin.as_ref(), arch)
             .await?
             .ok_or("no verified installation candidate")?;
+        if let (None, Some(current)) = (&pin, current.as_deref()) {
+            if current == candidate.commit {
+                let installed = store.version(current)?;
+                if installed != candidate.version {
+                    require_monotonic(installed.as_ref(), candidate.version.as_ref())?;
+                }
+            } else {
+                github.require_upgrade(store, current, &candidate).await?;
+            }
+        }
         github.install(store, None, arch, &candidate).await?;
         Ok::<_, Box<dyn std::error::Error + Send + Sync>>(candidate)
     })
     .await
     .map_err(|_| "release installation download timed out")??;
-    store.install_launcher(&candidate.commit)?;
+    store.install_launcher(&candidate.commit, candidate.version.is_some())?;
     store.activate(current.as_deref(), &candidate.commit)?;
-    Ok(candidate.commit)
+    Ok((candidate.commit, candidate.version))
 }
 
 pub(super) async fn console_update(apply: bool) -> Result<()> {
+    let outcome = update_status(apply).await?;
+    match outcome.available {
+        Some(version) if outcome.staged => {
+            println!("Verified {version} staged for the next restart.")
+        }
+        Some(version) => println!(
+            "Verified update available: {version} (installed {}).",
+            outcome.installed
+        ),
+        None => println!("Sculk is current at {}.", outcome.installed),
+    }
+    Ok(())
+}
+
+#[derive(Serialize)]
+pub(super) struct UpdateStatus {
+    installed: String,
+    available: Option<String>,
+    staged: bool,
+}
+
+pub(super) fn status() -> Result<serde_json::Value> {
+    let policy = Policy::from_env();
+    let pin = policy.selection()?.map(|pin| match pin {
+        Pin::Version(version) => version,
+        Pin::Commit(commit) => commit.into(),
+    });
+    let store = Store::open(Path::new(".sculk")).ok();
+    let managed = store.as_ref().is_some_and(|store| store.current().is_ok())
+        && policy.official
+        && policy.channel == "main";
+    let held = store
+        .as_ref()
+        .map(Store::held)
+        .transpose()?
+        .unwrap_or(false);
+    let pending = store
+        .as_ref()
+        .map(|store| -> Result<Option<String>> {
+            let Some(staged) = store.staged()? else {
+                return Ok(None);
+            };
+            if store.current()? == staged.from {
+                return Ok(Some(store.label(&staged.commit)?));
+            }
+            Ok(None)
+        })
+        .transpose()?
+        .flatten();
+    Ok(serde_json::json!({
+        "managed": managed,
+        "auto": managed && policy.auto && pin.is_none() && !held,
+        "channel": managed.then_some(policy.channel),
+        "held": held,
+        "pin": pin,
+        "pending": pending,
+    }))
+}
+
+pub(super) async fn update_status(apply: bool) -> Result<UpdateStatus> {
     // Filesystem hashing and executable probes are isolated from the bot's
     // heartbeat scheduler, including when the panel uses a one-thread runtime.
     tokio::task::spawn_blocking(move || {
@@ -130,7 +203,7 @@ pub(super) async fn console_update(apply: bool) -> Result<()> {
         }
         let store = Store::open(Path::new(".sculk"))?;
         let policy = Policy::from_env();
-        if !policy.official || policy.channel != "main" || !policy.pin.is_empty() {
+        if !policy.official || policy.channel != "main" || policy.selection()?.is_some() {
             return Err("updates require the official main channel without a commit pin".into());
         }
         if apply && store.held()? {
@@ -148,32 +221,35 @@ pub(super) async fn console_update(apply: bool) -> Result<()> {
     .await?
 }
 
-async fn stage_update(store: &Store<'_>, github: &GitHub, apply: bool) -> Result<()> {
-    let _stage = apply.then(|| store.lock_named("stage.lock")).transpose()?;
+async fn stage_update(store: &Store<'_>, github: &GitHub, apply: bool) -> Result<UpdateStatus> {
+    let _stage = store.lock_named("stage.lock")?;
     let current = store.current()?;
+    let installed = store.label(&current)?;
     let arch = host_arch()?;
     let Some(candidate) = github.candidate(Some(&current), None, arch).await? else {
-        println!("Sculk is current at {current}.");
-        return Ok(());
+        return Ok(UpdateStatus {
+            installed,
+            available: None,
+            staged: false,
+        });
     };
+    github.require_upgrade(store, &current, &candidate).await?;
+    let label = release_label(&candidate.commit, candidate.version.as_ref());
     if apply {
         github
             .install(store, Some(&current), arch, &candidate)
             .await?;
-        let commit = candidate.commit.clone();
         store.save_stage(&Staged {
             from: current,
             commit: candidate.commit,
             artifact: candidate.artifact,
         })?;
-        println!("Verified {commit} staged for the next restart.");
-    } else {
-        println!(
-            "Verified update available: {} (installed {current}).",
-            candidate.commit
-        );
     }
-    Ok(())
+    Ok(UpdateStatus {
+        installed,
+        available: Some(label),
+        staged: apply,
+    })
 }
 
 #[derive(Default)]
@@ -182,6 +258,12 @@ struct Policy {
     official: bool,
     channel: String,
     pin: String,
+    version: String,
+}
+
+enum Pin<'a> {
+    Commit(&'a str),
+    Version(String),
 }
 
 impl Policy {
@@ -191,7 +273,24 @@ impl Policy {
             official: env::var("SCULK_REPOSITORY")
                 .map_or(true, |value| value == "https://github.com/kkaemok/Sculk"),
             channel: env::var("SCULK_UPDATE_CHANNEL").unwrap_or_else(|_| "main".into()),
-            pin: env::var("SCULK_COMMIT").unwrap_or_default(),
+            pin: env::var_os("SCULK_COMMIT")
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned(),
+            version: env::var_os("SCULK_VERSION")
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned(),
+        }
+    }
+
+    fn selection(&self) -> Result<Option<Pin<'_>>> {
+        match (self.pin.as_str(), self.version.as_str()) {
+            ("", "") => Ok(None),
+            (commit, "") if hex(commit, 40) => Ok(Some(Pin::Commit(commit))),
+            (_, "") => Err("SCULK_COMMIT must be a full lowercase Git commit SHA".into()),
+            ("", version) => Ok(Some(Pin::Version(version_tag(version)?))),
+            _ => Err("set only one of SCULK_VERSION and SCULK_COMMIT".into()),
         }
     }
 }
@@ -202,12 +301,19 @@ async fn startup(
     policy: &Policy,
     connect: impl FnOnce() -> Result<GitHub>,
 ) -> Result<()> {
-    if !policy.pin.is_empty() {
-        if !hex(&policy.pin, 40) {
-            return Err("SCULK_COMMIT must be a full lowercase Git commit SHA".into());
-        }
-        if store.release(&policy.pin).is_ok() {
-            return store.activate(Some(current), &policy.pin);
+    if let Some(pin) = policy.selection()? {
+        match &pin {
+            Pin::Commit(commit) if store.release(commit).is_ok() => {
+                return store.activate(Some(current), commit);
+            }
+            Pin::Version(version)
+                if store
+                    .version(current)?
+                    .is_some_and(|installed| installed.label() == *version) =>
+            {
+                return Ok(());
+            }
+            _ => {}
         }
         if !policy.official || policy.channel != "main" {
             return Err("install the pinned commit before starting this deployment".into());
@@ -215,7 +321,7 @@ async fn startup(
         let github = connect()?;
         tokio::time::timeout(
             NETWORK_BUDGET,
-            github.update(store, current, Some(&policy.pin), host_arch()?),
+            github.update(store, current, Some(&pin), host_arch()?),
         )
         .await
         .map_err(|_| "pinned release download timed out")??;
@@ -362,13 +468,50 @@ impl<'a> Store<'a> {
         Ok(())
     }
 
-    fn install_launcher(&self, commit: &str) -> Result<()> {
+    fn install_launcher(&self, commit: &str, versioned: bool) -> Result<()> {
         let stage = tempfile::tempdir_in(self.root)?;
         let launcher = stage.path().join("launcher");
-        fs::hard_link(self.release(commit)?.join("sculk"), &launcher)?;
+        if !versioned && build_version::BUILD.is_some() {
+            // Keep a version-aware launcher when explicitly selecting a legacy binary.
+            fs::copy(env::current_exe()?, &launcher)?;
+            File::open(&launcher)?.sync_all()?;
+        } else {
+            fs::hard_link(self.release(commit)?.join("sculk"), &launcher)?;
+        }
         fs::rename(launcher, self.root.join("launcher"))?;
         File::open(self.root)?.sync_all()?;
         Ok(())
+    }
+
+    fn version(&self, commit: &str) -> Result<Option<ReleaseVersion>> {
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(
+                (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32,
+            )
+            .open(self.release(commit)?.join("version.json"));
+        let file = match file {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(ReleaseVersion::embedded(commit))
+            }
+            other => other?,
+        };
+        let metadata = file.metadata()?;
+        if !metadata.is_file() || metadata.len() > 4096 {
+            return Err("invalid installed version metadata".into());
+        }
+        let version: ReleaseVersion = serde_json::from_reader(file.take(4096))?;
+        version.validate()?;
+        Ok(Some(version))
+    }
+
+    fn label(&self, commit: &str) -> Result<String> {
+        Ok(release_label(commit, self.version(commit)?.as_ref()))
+    }
+
+    fn log_label(&self, commit: &str) -> String {
+        self.label(commit)
+            .unwrap_or_else(|_| release_label(commit, None))
     }
 
     fn activate(&self, current: Option<&str>, commit: &str) -> Result<()> {
@@ -409,22 +552,32 @@ impl<'a> Store<'a> {
         Ok(())
     }
 
-    fn activate_staged(&self, current: &str) -> Result<bool> {
-        if !self.root.join("staged.json").try_exists()? {
-            return Ok(false);
-        }
-        let _stage = self.lock_named("stage.lock")?;
+    fn staged(&self) -> Result<Option<Staged>> {
         let file = OpenOptions::new()
             .read(true)
             .custom_flags(
                 (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32,
             )
-            .open(self.root.join("staged.json"))?;
+            .open(self.root.join("staged.json"));
+        let file = match file {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            other => other?,
+        };
         let metadata = file.metadata()?;
         if !metadata.is_file() || metadata.len() > 4096 {
             return Err("invalid staged release metadata".into());
         }
-        let staged: Staged = serde_json::from_reader(file.take(4096))?;
+        Ok(Some(serde_json::from_reader(file.take(4096))?))
+    }
+
+    fn activate_staged(&self, current: &str) -> Result<bool> {
+        if !self.root.join("staged.json").try_exists()? {
+            return Ok(false);
+        }
+        let _stage = self.lock_named("stage.lock")?;
+        let Some(staged) = self.staged()? else {
+            return Ok(false);
+        };
         if staged.from != current {
             self.clear_stage()?;
             return Ok(false);
@@ -436,7 +589,9 @@ impl<'a> Store<'a> {
         }
         let binary = self.release(&staged.commit)?.join("sculk");
         staged.artifact.verify(&binary)?;
-        host_arch()?.probe(&binary, &staged.commit)?;
+        let version = self.version(&staged.commit)?;
+        require_monotonic(self.version(current)?.as_ref(), version.as_ref())?;
+        host_arch()?.probe(&binary, &staged.commit, version.as_ref())?;
         self.activate(Some(current), &staged.commit)?;
         self.clear_stage()?;
         Ok(true)
@@ -478,6 +633,102 @@ fn hex(value: &str, len: usize) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
+fn release_label(commit: &str, version: Option<&ReleaseVersion>) -> String {
+    version.map_or_else(|| format!("commit {commit}"), ReleaseVersion::label)
+}
+
+fn number(value: &str) -> Option<u64> {
+    let parsed: u64 = value.parse().ok()?;
+    (parsed.to_string() == value).then_some(parsed)
+}
+
+fn semver(value: &str) -> Option<[u64; 3]> {
+    let mut parts = value.split('.');
+    let version = [
+        number(parts.next()?)?,
+        number(parts.next()?)?,
+        number(parts.next()?)?,
+    ];
+    parts.next().is_none().then_some(version)
+}
+
+fn version_tag(value: &str) -> Result<String> {
+    let value = value.strip_prefix('v').unwrap_or(value);
+    let valid = match value.split_once("+dev.") {
+        Some((base, suffix)) => {
+            semver(base).is_some()
+                && suffix.split_once('.').is_some_and(|(build, attempt)| {
+                    number(build).is_some_and(|build| build > 0)
+                        && number(attempt).is_some_and(|attempt| attempt > 0)
+                })
+        }
+        None => semver(value).is_some(),
+    };
+    if !valid {
+        return Err(
+            "SCULK_VERSION must be an exact published version such as v0.2.0 or v0.2.0+dev.42.1"
+                .into(),
+        );
+    }
+    Ok(format!("v{value}"))
+}
+
+#[derive(Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct ReleaseVersion {
+    version: String,
+    build_number: u64,
+    run_attempt: u64,
+    stable: bool,
+}
+
+impl ReleaseVersion {
+    fn embedded(commit: &str) -> Option<Self> {
+        if Some(commit) != build_version::COMMIT {
+            return None;
+        }
+        Some(Self {
+            version: build_version::VERSION.into(),
+            build_number: number(build_version::BUILD?)?,
+            run_attempt: number(build_version::ATTEMPT?)?,
+            stable: option_env!("SCULK_RELEASE_KIND") == Some("stable"),
+        })
+    }
+
+    fn validate(&self) -> Result<[u64; 3]> {
+        semver(&self.version)
+            .filter(|_| self.build_number > 0 && self.run_attempt > 0)
+            .ok_or_else(|| "invalid distribution version".into())
+    }
+
+    fn label(&self) -> String {
+        if self.stable {
+            format!("v{}", self.version)
+        } else {
+            format!(
+                "v{}+dev.{}.{}",
+                self.version, self.build_number, self.run_attempt
+            )
+        }
+    }
+}
+
+fn require_monotonic(
+    current: Option<&ReleaseVersion>,
+    next: Option<&ReleaseVersion>,
+) -> Result<()> {
+    if let Some(current) = current {
+        let next =
+            next.ok_or("automatic update cannot replace a versioned release with a legacy build")?;
+        if next.validate()? < current.validate()?
+            || (next.build_number, next.run_attempt) <= (current.build_number, current.run_attempt)
+        {
+            return Err("automatic update would downgrade the installed release or build".into());
+        }
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy)]
 enum Arch {
     X86_64,
@@ -515,12 +766,21 @@ impl Arch {
         Ok(())
     }
 
-    fn probe(self, binary: &Path, commit: &str) -> Result<()> {
+    fn probe(self, binary: &Path, commit: &str, version: Option<&ReleaseVersion>) -> Result<()> {
         self.verify_elf(binary)?;
-        let compatible = Command::new("/usr/bin/timeout")
+        let mut probe = Command::new("/usr/bin/timeout");
+        probe
             .args(["--kill-after=1s", "5s"])
             .arg(fs::canonicalize(binary)?)
-            .args(["panel-release", "probe", commit])
+            .args(["panel-release", "probe", commit]);
+        if let Some(version) = version {
+            probe.args([
+                version.label(),
+                version.build_number.to_string(),
+                version.run_attempt.to_string(),
+            ]);
+        }
+        let compatible = probe
             .env_clear()
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -549,6 +809,7 @@ struct Runs {
 struct Run {
     id: u64,
     run_attempt: u64,
+    run_number: Option<u64>,
     head_sha: String,
     head_branch: String,
     event: String,
@@ -594,14 +855,35 @@ struct Manifest {
     commit: String,
     run_id: u64,
     run_attempt: u64,
+    version: Option<String>,
+    build_number: Option<u64>,
+    stable: Option<bool>,
     x86_64: Artifact,
     aarch64: Artifact,
+}
+
+impl Manifest {
+    fn matches(&self, run: &Run) -> bool {
+        self.commit == run.head_sha && self.run_id == run.id && self.run_attempt == run.run_attempt
+    }
+
+    fn version(&self) -> Result<ReleaseVersion> {
+        let result = ReleaseVersion {
+            version: self.version.clone().ok_or("missing semantic version")?,
+            build_number: self.build_number.ok_or("missing build number")?,
+            run_attempt: self.run_attempt,
+            stable: self.stable.ok_or("missing release kind")?,
+        };
+        result.validate()?;
+        Ok(result)
+    }
 }
 
 struct Candidate {
     name: String,
     commit: String,
     artifact: Artifact,
+    version: Option<ReleaseVersion>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -612,7 +894,7 @@ struct Staged {
     artifact: Artifact,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct Artifact {
     sha256: String,
@@ -654,6 +936,15 @@ impl GitHub {
     }
 
     async fn metadata<T: serde::de::DeserializeOwned>(&self, path: &str) -> Result<T> {
+        self.metadata_optional(path)
+            .await?
+            .ok_or_else(|| "GitHub release metadata unavailable".into())
+    }
+
+    async fn metadata_optional<T: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+    ) -> Result<Option<T>> {
         let mut response = self
             .client
             .get(format!("{}{path}", self.api))
@@ -662,7 +953,12 @@ impl GitHub {
             .timeout(Duration::from_secs(5))
             .send()
             .await
-            .and_then(Response::error_for_status)
+            .map_err(|_| "GitHub release metadata unavailable")?;
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        response = response
+            .error_for_status()
             .map_err(|_| "GitHub release metadata unavailable")?;
         let mut bytes = Vec::new();
         while let Some(chunk) = response
@@ -675,19 +971,60 @@ impl GitHub {
             }
             bytes.extend_from_slice(&chunk);
         }
-        serde_json::from_slice(&bytes).map_err(|_| "invalid GitHub release metadata".into())
+        serde_json::from_slice(&bytes)
+            .map(Some)
+            .map_err(|_| "invalid GitHub release metadata".into())
+    }
+
+    async fn tag(&self, name: &str) -> Result<Option<Tag>> {
+        let Some(reference): Option<GitRef> = self
+            .metadata_optional(&format!("/git/ref/tags/{name}"))
+            .await?
+        else {
+            return Ok(None);
+        };
+        if reference.object.kind != "tag" || !hex(&reference.object.sha, 40) {
+            return Err("expected an annotated distribution tag".into());
+        }
+        self.metadata(&format!("/git/tags/{}", reference.object.sha))
+            .await
+            .map(Some)
+    }
+
+    async fn require_upgrade(
+        &self,
+        store: &Store<'_>,
+        current: &str,
+        candidate: &Candidate,
+    ) -> Result<()> {
+        require_monotonic(store.version(current)?.as_ref(), candidate.version.as_ref())?;
+        // The comparison must use full commit IDs. Omitting page one also omits its changed-file list.
+        let comparison: Comparison = self
+            .metadata(&format!(
+                "/compare/{current}...{}?per_page=1&page=2",
+                candidate.commit
+            ))
+            .await?;
+        if comparison.status != "ahead" {
+            return Err("published commit is not a descendant of the installed release".into());
+        }
+        Ok(())
     }
 
     async fn update(
         &self,
         store: &Store<'_>,
         current: &str,
-        pin: Option<&str>,
+        pin: Option<&Pin<'_>>,
         arch: Arch,
     ) -> Result<()> {
         let _stage = store.lock_named("stage.lock")?;
         if let Some(candidate) = self.candidate(Some(current), pin, arch).await? {
-            self.install(store, Some(current), arch, &candidate).await?;
+            if pin.is_none() {
+                self.require_upgrade(store, current, &candidate).await?;
+            }
+            self.install(store, pin.is_none().then_some(current), arch, &candidate)
+                .await?;
             store.activate(Some(current), &candidate.commit)?;
         }
         Ok(())
@@ -696,20 +1033,44 @@ impl GitHub {
     async fn candidate(
         &self,
         current: Option<&str>,
-        pin: Option<&str>,
+        pin: Option<&Pin<'_>>,
         arch: Arch,
     ) -> Result<Option<Candidate>> {
-        let pin_filter = pin.map_or_else(String::new, |pin| format!("&head_sha={pin}"));
-        let runs: Runs = self
-            .metadata(&format!(
+        let named = match pin {
+            Some(Pin::Version(label)) => {
+                let tag = self
+                    .tag(label)
+                    .await?
+                    .ok_or("this Sculk version has no published distribution")?;
+                let manifest: Manifest = serde_json::from_str(&tag.message)?;
+                let run = self
+                    .metadata(&format!(
+                        "/actions/runs/{}/attempts/{}",
+                        manifest.run_id, manifest.run_attempt
+                    ))
+                    .await?;
+                Some((tag, manifest, run))
+            }
+            _ => None,
+        };
+        let (run, named_manifest) = if let Some((tag, manifest, run)) = named {
+            (run, Some((tag, manifest)))
+        } else {
+            let pin_filter = match pin {
+                Some(Pin::Commit(commit)) => format!("&head_sha={commit}"),
+                _ => String::new(),
+            };
+            let runs: Runs = self.metadata(&format!(
                 "/actions/workflows/distribution.yml/runs?branch=main&event=push&status=success&per_page=1{pin_filter}"
-            ))
-            .await?;
-        let run = runs
-            .workflow_runs
-            .into_iter()
-            .next()
-            .ok_or("no verified main distribution was found")?;
+            )).await?;
+            (
+                runs.workflow_runs
+                    .into_iter()
+                    .next()
+                    .ok_or("no verified main distribution was found")?,
+                None,
+            )
+        };
         if run.path != WORKFLOW
             || run.event != "push"
             || run.head_branch != "main"
@@ -719,46 +1080,52 @@ impl GitHub {
             || run.id == 0
             || run.run_attempt == 0
             || !hex(&run.head_sha, 40)
-            || pin.is_some_and(|pin| pin != run.head_sha)
+            || matches!(pin, Some(Pin::Commit(commit)) if *commit != run.head_sha)
         {
             return Err("release workflow provenance did not match".into());
         }
-        if current == Some(&run.head_sha) {
+        if current == Some(&run.head_sha) && !matches!(pin, Some(Pin::Version(_))) {
             return Ok(None);
         }
-        if let Some(current) = current.filter(|_| pin.is_none()) {
-            // GitHub includes the changed files only on page 1. Only the
-            // comparison status is needed here, even for a large update.
-            let compare: Comparison = self
-                .metadata(&format!(
-                    "/compare/{current}...{}?per_page=1&page=2",
-                    run.head_sha
-                ))
-                .await?;
-            if compare.status != "ahead" {
-                return Err("published commit is not a descendant of the installed release".into());
-            }
-        }
         let name = format!("sculk-main-{}-{}-{}", run.head_sha, run.id, run.run_attempt);
-        let git_ref: GitRef = self.metadata(&format!("/git/ref/tags/{name}")).await?;
-        if git_ref.object.kind != "tag" || !hex(&git_ref.object.sha, 40) {
-            return Err("expected an annotated distribution tag".into());
-        }
-        let tag: Tag = self
-            .metadata(&format!("/git/tags/{}", git_ref.object.sha))
-            .await?;
+        let tag = self.tag(&name).await?.ok_or("missing distribution tag")?;
         if tag.tag != name || tag.object.kind != "commit" || tag.object.sha != run.head_sha {
             return Err("distribution tag does not match the workflow commit".into());
         }
         let manifest: Manifest =
             serde_json::from_str(&tag.message).map_err(|_| "invalid distribution manifest")?;
-        if manifest.schema != 1
-            || manifest.commit != run.head_sha
-            || manifest.run_id != run.id
-            || manifest.run_attempt != run.run_attempt
-        {
+        if manifest.schema != 1 || !manifest.matches(&run) {
             return Err("manifest does not match the workflow run".into());
         }
+        let metadata_name = format!("sculk-build-{}-{}", run.id, run.run_attempt);
+        let versioned = if let Some((tag, manifest)) = named_manifest {
+            Some((tag, manifest))
+        } else if let Some(tag) = self.tag(&metadata_name).await? {
+            let manifest = serde_json::from_str(&tag.message)?;
+            Some((tag, manifest))
+        } else {
+            None
+        };
+        let version = if let Some((tag, versioned)) = versioned {
+            if tag.tag != metadata_name
+                || tag.object.kind != "commit"
+                || tag.object.sha != run.head_sha
+                || versioned.schema != 2
+                || !versioned.matches(&run)
+                || versioned.build_number != run.run_number
+                || versioned.x86_64 != manifest.x86_64
+                || versioned.aarch64 != manifest.aarch64
+            {
+                return Err("versioned manifest does not match the verified distribution".into());
+            }
+            let version = versioned.version()?;
+            if matches!(pin, Some(Pin::Version(label)) if *label != version.label()) {
+                return Err("version pin does not match the verified release".into());
+            }
+            Some(version)
+        } else {
+            None
+        };
         let artifact = match arch {
             Arch::X86_64 => manifest.x86_64,
             Arch::Aarch64 => manifest.aarch64,
@@ -771,6 +1138,7 @@ impl GitHub {
             name,
             commit: run.head_sha,
             artifact,
+            version,
         }))
     }
 
@@ -785,13 +1153,17 @@ impl GitHub {
             name,
             commit,
             artifact,
+            version,
         } = candidate;
         let releases = store.root.join("releases");
         let target = releases.join(commit);
         let replaced = match target.symlink_metadata() {
             Ok(metadata) if metadata.is_dir() => {
-                let verified = verify_release(&target, artifact, arch, commit);
-                if verified.is_ok() || current.is_some() {
+                let verified = verify_release(&target, artifact, arch, commit, version.as_ref());
+                if verified.is_ok() {
+                    return write_version(&target, version.as_ref());
+                }
+                if current.is_some() {
                     return verified;
                 }
                 // An older Egg can have built this exact revision locally.
@@ -805,7 +1177,7 @@ impl GitHub {
         if let Some(replaced) = &replaced {
             match replaced.symlink_metadata() {
                 Ok(_) => {
-                    verify_release(replaced, artifact, arch, commit)?;
+                    verify_release(replaced, artifact, arch, commit, version.as_ref())?;
                     return swap_release(&releases, replaced, &target);
                 }
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -836,7 +1208,7 @@ impl GitHub {
         }
         artifact.verify(&binary)?;
         fs::set_permissions(&binary, fs::Permissions::from_mode(0o700))?;
-        arch.probe(&binary, commit)?;
+        arch.probe(&binary, commit, version.as_ref())?;
         let launcher = stage.path().join("start");
         if let Some(current) = current {
             fs::copy(store.release(current)?.join("start"), &launcher)?;
@@ -850,6 +1222,7 @@ impl GitHub {
         }
         File::open(&binary)?.sync_all()?;
         File::open(&launcher)?.sync_all()?;
+        write_version(stage.path(), version.as_ref())?;
         File::open(stage.path())?.sync_all()?;
         fs::rename(stage.path(), replaced.as_ref().unwrap_or(&target))?;
         File::open(&pending)?.sync_all()?;
@@ -918,11 +1291,28 @@ fn check_release(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn verify_release(path: &Path, artifact: &Artifact, arch: Arch, commit: &str) -> Result<()> {
+fn verify_release(
+    path: &Path,
+    artifact: &Artifact,
+    arch: Arch,
+    commit: &str,
+    version: Option<&ReleaseVersion>,
+) -> Result<()> {
     check_release(path)?;
     let binary = path.join("sculk");
     artifact.verify(&binary)?;
-    arch.probe(&binary, commit)
+    arch.probe(&binary, commit, version)
+}
+
+fn write_version(path: &Path, version: Option<&ReleaseVersion>) -> Result<()> {
+    if let Some(version) = version {
+        let mut file = tempfile::NamedTempFile::new_in(path)?;
+        serde_json::to_writer(file.as_file_mut(), version)?;
+        file.as_file().sync_all()?;
+        file.persist(path.join("version.json"))?;
+        File::open(path)?.sync_all()?;
+    }
+    Ok(())
 }
 
 fn swap_release(releases: &Path, staged: &Path, target: &Path) -> Result<()> {

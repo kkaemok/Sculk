@@ -40,6 +40,7 @@ const language = { current: navigator.language.startsWith("ko") ? "ko" : "en" };
 const original = new Map(all("[data-i]").map(element => [element.dataset.i,element.textContent]));
 const text = (en, korean) => language.current === "ko" ? korean : en;
 const local = key => (language.current === "ko" && ko[key]) || original.get(key) || key;
+let releaseStatus = null, releaseResult = null, releaseBusy = false;
 let csrf = null, setupRequired = false, view = "overview", editor = { name:null, version:null, dirty:false }, review = null;
 let profile = null, status = null, accountView = null, timer = null, polling = false, noticeTimer = null;
 let authReport = null, authSubmitting = false, authNotice = null, authStale = false, awaitedAttempt = null, awaitingReview = false, accountRefresh = 0;
@@ -52,6 +53,7 @@ function notify(message) {
   noticeTimer = setTimeout(() => { q("notice").textContent = ""; }, 4400);
 }
 const errors = {
+  "update-unavailable":["The update could not be verified or staged. Check the deployment configuration and network, or review the hosting console.","업데이트를 확인하거나 준비하지 못했습니다. 배포 설정과 네트워크 또는 호스팅 콘솔을 확인하세요."],
   "invalid-room-scope":["Choose 1–16 listed rooms. Controlled commands must use the verified room.","조회한 채팅방을 1~16개 선택하세요. 명령어 검증은 검증 대상 방만 사용합니다."],
   "room-not-approved":["Room is outside this run's approved scope.","이번 실행에서 승인되지 않은 채팅방입니다."],
   "multi-room-runtime-not-active":["Multi-room runtime is not active.","다중 채팅방 런타임이 실행 중이지 않습니다."],
@@ -79,14 +81,14 @@ const errors = {
   "test-send-review-missing-or-expired":["Review the exact message again before sending.","보낼 메시지를 다시 확인하세요."],
 };
 function describe(code) { const pair = errors[code]; return pair ? text(...pair) : String(code || "request-failed"); }
-async function api(path, data, anonymous = false) {
+async function api(path, data, anonymous = false, timeout = 12000) {
   const method = data === undefined ? "GET" : "POST";
   const headers = data === undefined ? {} : {"Content-Type":"application/json"};
   if (!anonymous && csrf && data !== undefined) headers["X-Sculk-CSRF"] = csrf;
   let reply, value;
   try {
   reply = await fetch(path, {method, headers, credentials:"same-origin", cache:"no-store", redirect:"error",
-    signal:AbortSignal.timeout(12000), body:data === undefined ? undefined : JSON.stringify(data)});
+    signal:AbortSignal.timeout(timeout), body:data === undefined ? undefined : JSON.stringify(data)});
   value = await reply.json();
   } catch {
     throw Object.assign(new Error(describe("request-uncertain")),{code:"request-uncertain"});
@@ -113,6 +115,7 @@ function updateLanguage() {
   q("find-script").placeholder = text("Find in script","스크립트에서 찾기");
   fill(q("location"),local(view));
   draw();
+  if (view === "configuration") drawRelease();
 }
 function dropReview() {
   review = null;
@@ -123,6 +126,7 @@ function dropReview() {
 async function showGate() {
   csrf = null;
   status = null;
+  releaseStatus = null; releaseResult = null; fill(q("update-result"),"");
   authReport = null; authNotice = null; authStale = false; awaitedAttempt = null; awaitingReview = false;
   ++accountRefresh;
   profile = null;
@@ -151,7 +155,61 @@ async function showGate() {
   q("login").elements.password.autocomplete = setupRequired ? "new-password" : "current-password";
   updateLanguage();
 }
+function drawRelease() {
+  fill(q("check-update"),text("Check for update","업데이트 확인"));
+  fill(q("stage-update"),text("Stage for restart","다음 시작에 적용"));
+  fill(q("release-status").previousElementSibling,text("Updates","업데이트"));
+  const list = q("release-status");
+  list.replaceChildren();
+  for (const [label,value] of [
+    [text("Installed version","설치된 버전"),status?.build?.version],
+    [text("Release channel","릴리스 채널"),releaseStatus?.channel],
+    [text("Automatic updates","자동 업데이트"),releaseStatus?.managed
+      ? (releaseStatus.auto ? text("Enabled","켜짐") : text("Paused","중지됨")) : null],
+    [text("Version pin","버전 고정"),releaseStatus?.pin],
+    [text("Available version","사용 가능 버전"),releaseResult?.available],
+    [text("Pending restart","재시작 대기"),releaseStatus?.pending],
+    [text("Commit","커밋"),status?.build?.commit],
+  ]) {
+    if (value == null) continue;
+    const row = document.createElement("div");
+    const term = document.createElement("dt"), info = document.createElement("dd");
+    fill(term,label); fill(info,value); row.append(term,info); list.append(row);
+  }
+  const blocked = releaseBusy || !releaseStatus?.managed || Boolean(releaseStatus.pin);
+  q("check-update").disabled = blocked;
+  q("stage-update").disabled = blocked || releaseStatus?.held || !releaseResult?.available || releaseResult?.staged;
+}
+async function loadRelease() {
+  try { releaseStatus = await api("/api/update"); }
+  catch { releaseStatus = null; }
+  drawRelease();
+}
+async function requestUpdate(apply) {
+  if (releaseBusy) return;
+  releaseBusy = true;
+  drawRelease();
+  try {
+    releaseResult = await api(apply ? "/api/update/apply" : "/api/update/check",{},false,35000);
+    await loadRelease();
+    fill(q("update-result"),releaseResult.staged
+      ? text("Verified update staged. Restart to activate it.","검증된 업데이트가 준비됐습니다. 활성화하려면 재시작하세요.")
+      : releaseResult.available ? text("Verified update available.","검증된 업데이트가 있습니다.")
+      : text("Sculk is up to date.","최신 버전입니다."));
+  } catch (error) {
+    await loadRelease();
+    fill(q("update-result"),error.message);
+  } finally {
+    releaseBusy = false;
+    drawRelease();
+  }
+}
+q("check-update").onclick = () => requestUpdate(false);
+q("stage-update").onclick = () => requestUpdate(true);
+
 async function enter() {
+  releaseStatus = null;
+  releaseResult = null;
   const session = await api("/api/session");
   csrf = session.csrf;
   q("gate").hidden = true;
@@ -171,12 +229,14 @@ async function selectView(selected) {
   if (selected === "scripts" || selected === "overview") await listScripts();
   if (selected === "diagnostics") await loadTrace();
   if (selected === "configuration") {
+    await loadRelease();
     await loadProfile();
     q("policy").elements.writes.checked = Boolean(status?.write_policy);
     q("policy").elements.member_directory.checked = Boolean(status?.member_directory);
     kickPolicy = await api("/api/permissions/kick");
     await poll();
     draw();
+    drawRelease();
   }
   if (selected === "authentication") { drawAccount(); await refreshAccount(); }
   if (selected === "rooms" || selected === "authentication") await poll();
@@ -214,6 +274,7 @@ function draw() {
   const label = stable?.status === "reconnecting" || stable?.status === "lagged" ? stable.status : operation?.phase || "disconnected";
   fill(q("connection"),phases[label] ? text(...phases[label]) : label);
   q("runtime").replaceChildren();
+  if (status.build) metric(q("runtime"),text("Version","버전"),status.build.version);
   metric(q("runtime"),text("Uptime","가동 시간"),`${status.uptime_seconds} s`);
   metric(q("runtime"),text("Resident memory","상주 메모리"),status.rss_kib == null ? "—" : `${(status.rss_kib/1024).toFixed(1)} MiB`);
   metric(q("runtime"),text("Dispatched events","처리한 이벤트"),stable?.generation ? stable.dispatched : "—");

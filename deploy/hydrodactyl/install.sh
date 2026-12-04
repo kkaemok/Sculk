@@ -11,6 +11,14 @@ if [[ -n ${SCULK_COMMIT:-} && ! ${SCULK_COMMIT} =~ ^[0-9a-f]{40}$ ]]; then
     echo "SCULK_COMMIT must be a full lowercase Git commit SHA." >&2
     exit 1
 fi
+if [[ -n ${SCULK_VERSION:-} && -n ${SCULK_COMMIT:-} ]]; then
+    echo "Set only one of SCULK_VERSION and SCULK_COMMIT." >&2
+    exit 1
+fi
+if [[ -n ${SCULK_VERSION:-} && ! ${SCULK_VERSION} =~ ^v?[0-9]+\.[0-9]+\.[0-9]+(\+dev\.[0-9]+\.[0-9]+)?$ ]]; then
+    echo "SCULK_VERSION must be an exact published version such as v0.2.0." >&2
+    exit 1
+fi
 
 # Trust anchor for the shared Rust installer. Update only with a verified
 # distribution that supports panel-release install.
@@ -69,4 +77,25 @@ chmod 0711 "$work"
 chmod 0555 "$binary"
 cd "$root"
 "${run[@]}" "$binary" panel-release probe "$commit"
-"${run[@]}" "$binary" panel-release install
+
+# The original bootstrap verifies schema-1 tags. Resolve a current verifier on
+# temporary storage before asking it to install into the real server volume.
+bootstrap="$work/verified"
+if [[ "$EUID" == 0 ]]; then
+    install -d -m 0700 -o "$uid" -g "$gid" "$bootstrap"
+else
+    mkdir "$bootstrap"
+fi
+(
+    cd "$bootstrap"
+    "${run[@]}" env -u SCULK_COMMIT -u SCULK_VERSION "$binary" panel-release install
+)
+installer="$bootstrap/.sculk/current/sculk"
+if "${run[@]}" "$installer" panel-release probe --versioned 2>/dev/null; then
+    "${run[@]}" "$installer" panel-release install --versioned
+elif [[ -n ${SCULK_VERSION:-} || ( -z ${SCULK_COMMIT:-} && ( -e .sculk/current || -L .sculk/current ) ) ]]; then
+    echo "A published version-aware installer is required. Use an explicit published SCULK_COMMIT for a legacy installation." >&2
+    exit 1
+else
+    "${run[@]}" "$binary" panel-release install
+fi

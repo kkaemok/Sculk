@@ -7,12 +7,32 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: sculk-main-distribution
+  cancel-in-progress: false
+
 jobs:
   offline:
     uses: ./.github/workflows/ci.yml
 
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.release.outputs.version }}
+      kind: ${{ steps.release.outputs.kind }}
+      label: ${{ steps.release.outputs.label }}
+      build: ${{ steps.release.outputs.build }}
+      attempt: ${{ steps.release.outputs.attempt }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - id: release
+        run: python3 scripts/release-metadata.py plan
+
   native:
-    needs: offline
+    needs: [offline, plan]
     strategy:
       fail-fast: false
       matrix:
@@ -25,6 +45,10 @@ jobs:
       BUILD_IMAGE: rust:1.100.0-bookworm@sha256:75d26c23c24cc6ea1cdabf0714a6bff8fd7bf3248716043fd7ae86dac7f41b94
       RUNTIME_IMAGE: ghcr.io/pelican-eggs/yolks:debian@sha256:f4e18fadc9b2f2d1a300bffee78e5b87cccde4544e512acc36a1d370c1340121
       ARCH: ${{ matrix.arch }}
+      SCULK_BUILD_NUMBER: ${{ needs.plan.outputs.build }}
+      SCULK_BUILD_ATTEMPT: ${{ needs.plan.outputs.attempt }}
+      SCULK_RELEASE_KIND: ${{ needs.plan.outputs.kind }}
+      SCULK_RELEASE_LABEL: ${{ needs.plan.outputs.label }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -38,6 +62,7 @@ jobs:
             -e HOME=/tmp -e CARGO_HOME=/tmp/sculk-cargo \
             -e CARGO_PROFILE_DEV_DEBUG=0 -e CARGO_PROFILE_TEST_DEBUG=0 \
             -e CARGO_INCREMENTAL=0 -e SCULK_DISTRIBUTION_COMMIT="$GITHUB_SHA" \
+            -e SCULK_BUILD_NUMBER -e SCULK_BUILD_ATTEMPT -e SCULK_RELEASE_KIND \
             -v "$PWD:/src" -w /src "$BUILD_IMAGE" bash -euc '
               cargo fetch --locked
               cargo test --workspace --all-features --offline --locked
@@ -50,8 +75,11 @@ jobs:
           docker run --rm --network none --read-only --tmpfs /tmp \
             --user 1000:1000 --entrypoint /bin/bash \
             -e SCULK_DISTRIBUTION_COMMIT="$GITHUB_SHA" \
+            -e SCULK_BUILD_NUMBER -e SCULK_BUILD_ATTEMPT -e SCULK_RELEASE_LABEL \
             -v "$PWD/dist/sculk-linux-$ARCH:/sculk:ro" "$RUNTIME_IMAGE" -euc '
-              /sculk panel-release probe "$SCULK_DISTRIBUTION_COMMIT"
+              /sculk panel-release probe "$SCULK_DISTRIBUTION_COMMIT" "$SCULK_RELEASE_LABEL" \
+                "$SCULK_BUILD_NUMBER" "$SCULK_BUILD_ATTEMPT"
+              /sculk version | grep -F "$SCULK_RELEASE_LABEL"
               /sculk panel password --help
               cd "$(mktemp -d)"
               /sculk init
@@ -86,7 +114,7 @@ jobs:
 
   publish:
     if: github.repository == 'kkaemok/Sculk' && github.ref == 'refs/heads/main'
-    needs: [offline, native]
+    needs: [offline, native, plan]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -94,40 +122,23 @@ jobs:
       attestations: write
     env:
       GH_TOKEN: ${{ github.token }}
+      SCULK_VERSION_BASE: ${{ needs.plan.outputs.version }}
+      SCULK_RELEASE_KIND: ${{ needs.plan.outputs.kind }}
+      SCULK_RELEASE_LABEL: ${{ needs.plan.outputs.label }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+          fetch-depth: 0
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: sculk-${{ github.run_attempt }}-linux-*
           path: dist
           merge-multiple: true
-      - name: Generate the commit-bound SHA-256 manifest
+      - name: Generate commit-bound manifests and changelog
         run: |
           cp deploy/hydrodactyl/egg-sculk.json dist/egg-sculk.json
-          python3 - <<'PY'
-          import hashlib
-          import json
-          import os
-          from pathlib import Path
-
-          manifest = {
-              'schema': 1,
-              'commit': os.environ['GITHUB_SHA'],
-              'run_id': int(os.environ['GITHUB_RUN_ID']),
-              'run_attempt': int(os.environ['GITHUB_RUN_ATTEMPT']),
-          }
-          for arch in ('x86_64', 'aarch64'):
-              path = Path('dist') / f'sculk-linux-{arch}'
-              size = path.stat().st_size
-              if not 64 <= size <= 64 * 1024 * 1024:
-                  raise SystemExit(f'Invalid binary size for {arch}')
-              with path.open('rb') as binary:
-                  digest = hashlib.file_digest(binary, 'sha256').hexdigest()
-              manifest[arch] = {'sha256': digest, 'bytes': size}
-          Path('dist/distribution.json').write_text(json.dumps(manifest, indent=2) + '\n')
-          PY
+          python3 scripts/release-metadata.py publish
       - uses: actions/attest-build-provenance@62fc1d596301d0ab9914e1fec14dc5c8d93f65cd # v3.2.0
         with:
           subject-path: |-
@@ -135,19 +146,28 @@ jobs:
             dist/sculk-linux-aarch64
             dist/distribution.json
             dist/egg-sculk.json
+            dist/CHANGELOG.md
       - name: Publish a new versioned release without replacing existing assets
         shell: bash
         run: |
           tag="sculk-main-$GITHUB_SHA-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
-          tag_sha=$(jq -n --arg tag "$tag" --arg commit "$GITHUB_SHA" \
-            --rawfile message dist/distribution.json \
-            '{tag:$tag,object:$commit,type:"commit",message:$message}' \
-            | gh api "repos/$GITHUB_REPOSITORY/git/tags" --input - --jq .sha)
-          gh api "repos/$GITHUB_REPOSITORY/git/refs" \
-            -f ref="refs/tags/$tag" -f sha="$tag_sha" >/dev/null
+          build_tag="sculk-build-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          create_tag() {
+            jq -n --arg tag "$1" --arg commit "$GITHUB_SHA" --rawfile message "$2" \
+              '{tag:$tag,object:$commit,type:"commit",message:$message}' \
+              | gh api "repos/$GITHUB_REPOSITORY/git/tags" --input - --jq .sha
+          }
+          publish_ref() {
+            gh api "repos/$GITHUB_REPOSITORY/git/refs" \
+              -f ref="refs/tags/$1" -f sha="$2" >/dev/null
+          }
+          legacy_sha=$(create_tag "$tag" dist/legacy-tag.json)
+          version_sha=$(create_tag "$build_tag" dist/distribution.json)
+          publish_ref "$tag" "$legacy_sha"
+          publish_ref "$build_tag" "$version_sha"
           gh release create "$tag" dist/sculk-linux-x86_64 dist/sculk-linux-aarch64 \
-            dist/distribution.json dist/egg-sculk.json \
+            dist/distribution.json dist/egg-sculk.json dist/CHANGELOG.md \
             --repo "$GITHUB_REPOSITORY" --verify-tag --draft --latest=false \
-            --title "Sculk main $GITHUB_SHA" \
-            --notes "Verified Linux binaries with web support. Source $GITHUB_SHA. Build $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID."
+            --title "Sculk $SCULK_RELEASE_LABEL" --notes-file dist/CHANGELOG.md
           gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false --latest=false
+          publish_ref "$SCULK_RELEASE_LABEL" "$version_sha"

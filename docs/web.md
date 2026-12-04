@@ -260,6 +260,11 @@ docker run --name sculk -p 127.0.0.1:8080:8080 \
 docker stop sculk
 ```
 
+The Overview shows the running Sculk version. Configuration → Updates exposes
+the release channel, pin, verified available version, and any pending restart
+on managed panel deployments. Checking is read-only. Staging uses the same
+verified updater as `sculk update apply` and takes effect after a restart.
+
 In a managed network that requires a private registry CA, supply the independently
 trusted build CA with `docker build --secret id=cargo-root-ca,src=/path/to/ca.pem`.
 The build CA is used only for Cargo dependency downloads and stays out of the

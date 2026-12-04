@@ -92,6 +92,11 @@ enum Mode {
     WrongArch,
     WrongProvenance,
     Behind,
+    Versioned,
+    VersionPin,
+    Downgrade,
+    OldBuild,
+    WrongVersionManifest,
 }
 
 struct Peer {
@@ -165,6 +170,22 @@ async fn serve(State(peer): State<Arc<Peer>>, uri: Uri) -> axum::response::Respo
         NEW
     };
     let name = format!("sculk-main-{commit}-123-1");
+    let build_tag = "sculk-build-123-1";
+    let versioned = matches!(
+        mode,
+        Mode::Versioned
+            | Mode::VersionPin
+            | Mode::Downgrade
+            | Mode::OldBuild
+            | Mode::WrongVersionManifest
+    );
+    let version_object = "4444444444444444444444444444444444444444";
+    let run_number = if mode == Mode::OldBuild { 7 } else { 9 };
+    let run = json!({
+        "id":123,"run_attempt":1,"run_number":run_number,"head_sha":commit,"head_branch":"main",
+        "event":"push","path":WORKFLOW,"status":"completed","conclusion":"success",
+        "head_repository":{"full_name":if mode == Mode::WrongProvenance {"another/Sculk"} else {REPOSITORY}},
+    });
     let path = uri.path();
     let canonical_query = "branch=main&event=push&status=success&per_page=1";
     if path == "/actions/workflows/distribution.yml/runs" {
@@ -177,14 +198,10 @@ async fn serve(State(peer): State<Arc<Peer>>, uri: Uri) -> axum::response::Respo
         if mode == Mode::Unavailable {
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         }
-        return Json(json!({ "workflow_runs": [{
-            "id": 123, "run_attempt": 1, "head_sha": commit, "head_branch": "main",
-            "event": "push", "path": WORKFLOW, "status": "completed", "conclusion": "success",
-            "head_repository": {
-                "full_name": if mode == Mode::WrongProvenance {"another/Sculk"} else {REPOSITORY}
-            }
-        }]}))
-        .into_response();
+        return Json(json!({ "workflow_runs": [run] })).into_response();
+    }
+    if versioned && path == "/actions/runs/123/attempts/1" {
+        return Json(run).into_response();
     }
     if path == format!("/compare/{OLD}...{NEW}") && mode != Mode::Pinned {
         assert_eq!(uri.query(), Some("per_page=1&page=2"));
@@ -193,6 +210,26 @@ async fn serve(State(peer): State<Arc<Peer>>, uri: Uri) -> axum::response::Respo
     }
     if path == format!("/git/ref/tags/{name}") {
         return Json(json!({"object":{"sha":TAG,"type":"tag"}})).into_response();
+    }
+    if versioned
+        && [
+            "/git/ref/tags/v0.2.0",
+            "/git/ref/tags/v0.2.0+dev.9.1",
+            "/git/ref/tags/sculk-build-123-1",
+        ]
+        .contains(&path)
+    {
+        return Json(json!({"object":{"sha":version_object,"type":"tag"}})).into_response();
+    }
+    if versioned && path == format!("/git/tags/{version_object}") {
+        let artifact = json!({"sha256":peer.digest,"bytes":peer.binary.len()});
+        let manifest = json!({
+            "schema":2,"commit":commit,"run_id":123,"run_attempt":1,
+            "version":if mode == Mode::Downgrade { "0.1.9" } else { "0.2.0" },
+            "build_number":if mode == Mode::WrongVersionManifest { 20 } else { run_number },
+            "stable":mode == Mode::VersionPin,"x86_64":artifact,"aarch64":artifact,
+        });
+        return Json(json!({"object":{"sha":commit,"type":"commit"}, "tag":build_tag,"message":manifest.to_string()})).into_response();
     }
     if path == format!("/git/tags/{TAG}") {
         let artifact = json!({"sha256":peer.digest,"bytes":peer.binary.len()});
@@ -229,6 +266,7 @@ fn automatic() -> Policy {
         official: true,
         channel: "main".into(),
         pin: String::new(),
+        version: String::new(),
     }
 }
 
@@ -250,10 +288,11 @@ async fn installs_fresh_release_and_recovers_from_an_interrupted_download() {
     assert!(!root.join("releases").join(NEW).exists());
 
     let peer = Fixture::start(Mode::Healthy).await;
-    let commit = install_published(&store, &automatic(), || Ok(peer.github.clone()))
+    let (commit, version) = install_published(&store, &automatic(), || Ok(peer.github.clone()))
         .await
         .unwrap();
     assert_eq!(commit, NEW);
+    assert!(version.is_none());
     assert_eq!(store.current().unwrap(), NEW);
     assert!(!root.join("previous").exists());
     assert!(!home.path().join("sculk.toml").exists());
@@ -279,7 +318,8 @@ async fn migrates_a_failed_and_then_a_pinned_source_installation_and_updates() {
     assert_eq!(
         install_published(&store, &policy, || Ok(pinned.github.clone()))
             .await
-            .unwrap(),
+            .unwrap()
+            .0,
         OLD
     );
     assert_eq!(store.current().unwrap(), OLD);
@@ -503,5 +543,98 @@ async fn console_stages_without_switching_the_running_release() {
     assert_eq!(store.current().unwrap(), NEW);
     assert_eq!(store.link("previous").unwrap(), OLD);
     assert!(!root.join("staged.json").exists());
+    install.check_untouched();
+}
+
+#[tokio::test]
+async fn installs_an_exact_semantic_pin_and_restarts_without_network() {
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path().join(".sculk");
+    let store = Store::initialize(&root).unwrap();
+    let peer = Fixture::start(Mode::VersionPin).await;
+    let policy = Policy {
+        version: "0.2.0".into(),
+        ..automatic()
+    };
+    let (selected, version) = install_published(&store, &policy, || Ok(peer.github.clone()))
+        .await
+        .unwrap();
+    assert_eq!(selected, NEW);
+    assert_eq!(version.unwrap().label(), "v0.2.0");
+    assert_eq!(store.label(NEW).unwrap(), "v0.2.0");
+    assert_eq!(peer.peer.downloads.load(Ordering::Relaxed), 1);
+    startup(&store, NEW, &policy, || {
+        panic!("active version pin must not resolve again")
+    })
+    .await
+    .unwrap();
+
+    let conflict = Policy {
+        pin: OLD.into(),
+        ..policy
+    };
+    assert!(startup(&store, NEW, &conflict, || panic!(
+        "conflicting pins must not connect"
+    ))
+    .await
+    .is_err());
+    for bad in [
+        "0.2",
+        "02.0.0",
+        "0.2.0/../../main",
+        "0.2.0+dev.0.1",
+        "0.2.0+dev.1.00",
+    ] {
+        assert!(version_tag(bad).is_err(), "{bad}");
+    }
+    assert_eq!(version_tag("v0.2.0+dev.9.1").unwrap(), "v0.2.0+dev.9.1");
+    let peer = Fixture::start(Mode::Versioned).await;
+    let development = Pin::Version("v0.2.0+dev.9.1".into());
+    let candidate = peer
+        .github
+        .candidate(None, Some(&development), host_arch().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(candidate.version.unwrap().label(), "v0.2.0+dev.9.1");
+}
+
+#[tokio::test]
+async fn automatic_updates_require_monotonic_version_and_commit_ancestry() {
+    let install = Installation::new();
+    let root = install.root();
+    let store = Store::open(&root).unwrap();
+    let previous = ReleaseVersion {
+        version: "0.2.0".into(),
+        build_number: 8,
+        run_attempt: 1,
+        stable: true,
+    };
+    write_version(&store.release(OLD).unwrap(), Some(&previous)).unwrap();
+    for mode in [
+        Mode::Healthy,
+        Mode::Downgrade,
+        Mode::OldBuild,
+        Mode::WrongVersionManifest,
+        Mode::Behind,
+    ] {
+        let peer = Fixture::start(mode).await;
+        assert!(stage_update(&store, &peer.github, true).await.is_err());
+        assert_eq!(store.current().unwrap(), OLD);
+        assert_eq!(peer.peer.downloads.load(Ordering::Relaxed), 0);
+    }
+    let peer = Fixture::start(Mode::Versioned).await;
+    let outcome = stage_update(&store, &peer.github, true).await.unwrap();
+    assert_eq!(outcome.available.as_deref(), Some("v0.2.0+dev.9.1"));
+    assert!(outcome.staged);
+    assert_eq!(store.current().unwrap(), OLD);
+    startup(&store, OLD, &automatic(), || {
+        panic!("verified staged update should stay offline")
+    })
+    .await
+    .unwrap();
+    assert_eq!(store.label(NEW).unwrap(), "v0.2.0+dev.9.1");
+    assert_eq!(store.rollback().unwrap(), OLD);
+    assert_eq!(store.label(OLD).unwrap(), "v0.2.0");
     install.check_untouched();
 }
