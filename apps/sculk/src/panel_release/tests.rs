@@ -273,6 +273,19 @@ fn automatic() -> Policy {
     }
 }
 
+#[test]
+fn stage_unlocks_even_if_a_child_still_holds_a_descriptor() {
+    let patch = Installation::new();
+    let root = patch.root();
+    let store = Store::open(&root).unwrap();
+    let lock = store.stage_lock().unwrap();
+    let inherited = lock.0.try_clone().unwrap();
+    assert!(store.stage_lock().is_err());
+    drop(lock);
+    assert!(store.stage_lock().is_ok());
+    drop(inherited);
+}
+
 #[tokio::test]
 async fn installs_fresh_release_and_recovers_from_an_interrupted_download() {
     let home = tempfile::tempdir().unwrap();

@@ -105,7 +105,7 @@ async fn install_published(
         return Err("installation requires the official Sculk main distribution channel".into());
     }
     let pin = policy.selection()?;
-    let _stage = store.lock_named("stage.lock")?;
+    let _stage = store.stage_lock()?;
     let current = store.installed()?;
     let arch = host_arch()?;
     let github = connect()?;
@@ -222,7 +222,7 @@ pub(super) async fn update_status(apply: bool) -> Result<UpdateStatus> {
 }
 
 async fn stage_update(store: &Store<'_>, github: &GitHub, apply: bool) -> Result<UpdateStatus> {
-    let _stage = store.lock_named("stage.lock")?;
+    let _stage = store.stage_lock()?;
     let current = store.current()?;
     let installed = store.label(&current)?;
     let arch = host_arch()?;
@@ -354,6 +354,16 @@ struct Store<'a> {
     root: &'a Path,
 }
 
+struct StageLock(File);
+
+impl Drop for StageLock {
+    fn drop(&mut self) {
+        // A concurrent fork can temporarily hold this descriptor until exec.
+        // Staging locks end here, unlike the deliberately inherited startup lock.
+        let _ = self.0.unlock();
+    }
+}
+
 impl<'a> Store<'a> {
     fn initialize(root: &'a Path) -> Result<Self> {
         for dir in [root.to_path_buf(), root.join("releases")] {
@@ -380,6 +390,10 @@ impl<'a> Store<'a> {
 
     fn lock(&self) -> Result<File> {
         self.lock_named("startup.lock")
+    }
+
+    fn stage_lock(&self) -> Result<StageLock> {
+        self.lock_named("stage.lock").map(StageLock)
     }
 
     fn lock_named(&self, name: &str) -> Result<File> {
@@ -574,7 +588,7 @@ impl<'a> Store<'a> {
         if !self.root.join("staged.json").try_exists()? {
             return Ok(false);
         }
-        let _stage = self.lock_named("stage.lock")?;
+        let _stage = self.stage_lock()?;
         let Some(staged) = self.staged()? else {
             return Ok(false);
         };
@@ -607,7 +621,7 @@ impl<'a> Store<'a> {
     }
 
     fn rollback(&self) -> Result<String> {
-        let _stage = self.lock_named("stage.lock")?;
+        let _stage = self.stage_lock()?;
         let current = self.current()?;
         let previous = self.link("previous")?;
         if previous == current {
@@ -1018,7 +1032,7 @@ impl GitHub {
         pin: Option<&Pin<'_>>,
         arch: Arch,
     ) -> Result<()> {
-        let _stage = store.lock_named("stage.lock")?;
+        let _stage = store.stage_lock()?;
         if let Some(candidate) = self.candidate(Some(current), pin, arch).await? {
             if pin.is_none() {
                 self.require_upgrade(store, current, &candidate).await?;
