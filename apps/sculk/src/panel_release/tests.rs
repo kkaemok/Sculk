@@ -304,7 +304,13 @@ async fn installs_fresh_release_and_recovers_from_an_interrupted_download() {
         fs::read(store.release(NEW).unwrap().join("start")).unwrap(),
         PANEL_START
     );
-    assert_eq!(fs::read(root.join("launcher")).unwrap(), peer.peer.binary);
+    let launcher = fs::read(root.join("launcher")).unwrap();
+    if build_version::BUILD.is_some() {
+        // Installing an old binary keeps the running version-aware launcher.
+        assert!(launcher == fs::read(env::current_exe().unwrap()).unwrap());
+    } else {
+        assert!(launcher == peer.peer.binary);
+    }
 }
 
 #[tokio::test]
