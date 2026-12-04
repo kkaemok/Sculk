@@ -118,6 +118,9 @@ impl Fixture {
         // A tiny native executable that exits successfully for the fixture
         // probe. The official binary's exact commit probe is checked by CI.
         let mut binary = fs::read("/usr/bin/true").unwrap();
+        if mode == Mode::VersionPin {
+            binary[9] ^= 1; // ELF padding is ignored by native execution.
+        }
         if mode == Mode::WrongArch {
             binary[18] = match host_arch().unwrap() {
                 Arch::X86_64 => 183,
@@ -637,4 +640,35 @@ async fn automatic_updates_require_monotonic_version_and_commit_ancestry() {
     assert_eq!(store.rollback().unwrap(), OLD);
     assert_eq!(store.label(OLD).unwrap(), "v0.2.0");
     install.check_untouched();
+}
+
+#[tokio::test]
+async fn pins_another_build_of_the_same_commit_without_discarding_the_archive() {
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path().join(".sculk");
+    let store = Store::initialize(&root).unwrap();
+    let policy = Policy {
+        version: "v0.2.0".into(),
+        ..automatic()
+    };
+    let stable = Fixture::start(Mode::VersionPin).await;
+    install_published(&store, &policy, || Ok(stable.github.clone()))
+        .await
+        .unwrap();
+    let old = store.root.join("releases").join(format!(".legacy-{NEW}"));
+    fs::create_dir(&old).unwrap();
+    fs::write(old.join("sculk"), b"original source build").unwrap();
+    let newer = Fixture::start(Mode::Versioned).await;
+    let policy = Policy {
+        version: "v0.2.0+dev.9.1".into(),
+        ..automatic()
+    };
+    startup(&store, NEW, &policy, || Ok(newer.github.clone()))
+        .await
+        .unwrap();
+    assert_eq!(store.label(NEW).unwrap(), "v0.2.0+dev.9.1");
+    assert_eq!(
+        fs::read(old.join("sculk")).unwrap(),
+        b"original source build"
+    );
 }

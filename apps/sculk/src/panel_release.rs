@@ -1174,12 +1174,27 @@ impl GitHub {
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
             Err(error) => return Err(error.into()),
         };
+        let mut other_archive = None;
         if let Some(replaced) = &replaced {
             match replaced.symlink_metadata() {
-                Ok(_) => {
-                    verify_release(replaced, artifact, arch, commit, version.as_ref())?;
-                    return swap_release(&releases, replaced, &target);
+                Ok(metadata) if metadata.is_dir() => {
+                    let verified =
+                        verify_release(replaced, artifact, arch, commit, version.as_ref());
+                    if verified.is_ok() {
+                        return swap_release(&releases, replaced, &target);
+                    }
+                    if version.is_none() {
+                        return verified;
+                    }
+                    // A new attempt of the same commit has its own immutable
+                    // binary. Preserve both the active and archived copies.
+                    other_archive = Some(
+                        tempfile::Builder::new()
+                            .prefix(&format!(".legacy-{commit}-"))
+                            .tempdir_in(&releases)?,
+                    );
                 }
+                Ok(_) => return Err("unsafe archived release directory".into()),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error.into()),
             }
@@ -1224,11 +1239,16 @@ impl GitHub {
         File::open(&launcher)?.sync_all()?;
         write_version(stage.path(), version.as_ref())?;
         File::open(stage.path())?.sync_all()?;
-        fs::rename(stage.path(), replaced.as_ref().unwrap_or(&target))?;
+        let destination = other_archive
+            .as_ref()
+            .map(tempfile::TempDir::path)
+            .or(replaced.as_deref())
+            .unwrap_or(&target);
+        fs::rename(stage.path(), destination)?;
         File::open(&pending)?.sync_all()?;
         File::open(&releases)?.sync_all()?;
-        if let Some(replaced) = &replaced {
-            swap_release(&releases, replaced, &target)?;
+        if let Some(replaced) = other_archive.map(tempfile::TempDir::keep).or(replaced) {
+            swap_release(&releases, &replaced, &target)?;
         }
         Ok(())
     }
