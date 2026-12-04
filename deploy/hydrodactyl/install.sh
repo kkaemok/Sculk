@@ -1,95 +1,72 @@
 #!/bin/bash
 set -euo pipefail
-umask 022
-case "$(uname -m)" in
-    x86_64|aarch64) ;;
-    *) echo "Sculk requires native x86-64 or AArch64 Linux." >&2; exit 1 ;;
-esac
-root=/mnt/server
-repository=${SCULK_REPOSITORY:-https://github.com/kkaemok/Sculk}
-branch=${SCULK_BRANCH:-main}
-pin=${SCULK_COMMIT:-}
-if [[ ! "$repository" =~ ^https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
-    echo "Configure a public HTTPS GitHub repository." >&2
+umask 077
+
+if [[ ${SCULK_REPOSITORY:-https://github.com/kkaemok/Sculk} != https://github.com/kkaemok/Sculk ||
+      ${SCULK_UPDATE_CHANNEL:-main} != main ]]; then
+    echo "This Egg installs the verified kkaemok/Sculk main distribution." >&2
     exit 1
 fi
-if [[ ! "$branch" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ ]] || ! git check-ref-format "refs/heads/$branch"; then
-    echo "Invalid Sculk branch." >&2
-    exit 1
-fi
-if [[ -n "$pin" && ! "$pin" =~ ^[a-f0-9]{40}$ ]]; then
+if [[ -n ${SCULK_COMMIT:-} && ! ${SCULK_COMMIT} =~ ^[0-9a-f]{40}$ ]]; then
     echo "SCULK_COMMIT must be a full lowercase Git commit SHA." >&2
     exit 1
 fi
-work="$(mktemp -d /tmp/sculk-install.XXXXXX)"
-trap 'rm -rf -- "$work"' EXIT
-git init --quiet "$work/src"
-git -C "$work/src" remote add origin "$repository"
-target="refs/heads/$branch"
-if [[ -n "$pin" ]]; then
-    target="$pin"
-fi
-git -C "$work/src" -c protocol.file.allow=never fetch --no-tags --depth=1 origin "$target"
-git -C "$work/src" checkout --quiet --detach FETCH_HEAD
-revision="$(git -C "$work/src" rev-parse HEAD)"
-if [[ -n "$pin" && "$revision" != "$pin" ]]; then
-    echo "Fetched commit does not match the configured pin." >&2
+
+# Trust anchor for the shared Rust installer. Update only with a verified
+# distribution that supports panel-release install.
+commit=7da3c715dba8a6081aecf220da2bfaa0ef1b0b50
+tag=sculk-main-7da3c715dba8a6081aecf220da2bfaa0ef1b0b50-47329379103-1
+arch="$(uname -m)"
+case "$arch" in
+    x86_64) bytes=20098824; sha256=b36685c4707fbfb129af3780a4ad9087027a7f4ccb422ecf3e0270826183ea3e ;;
+    aarch64) bytes=19136056; sha256=3a7ee28798ccc6783424356fbf21c3c627d8a5960af4f016cadb19ce6aba841e ;;
+    *) echo "Sculk requires native x86-64 or AArch64 Linux." >&2; exit 1 ;;
+esac
+
+root=/mnt/server
+if [[ -L "$root" || ! -d "$root" ]]; then
+    echo "Mount the server volume at /mnt/server before installing Sculk." >&2
     exit 1
 fi
-export CARGO_TARGET_DIR="$work/build"
-(
-    cd "$work/src"
-    cargo +1.100.0 build -p sculk --features web --release --locked -j 2
-)
-install_dir="$root/.sculk"
-if [[ -L "$install_dir" || -L "$install_dir/releases" ]]; then
-    echo "Unsafe Sculk release directory." >&2
-    exit 1
-fi
-mkdir -p "$install_dir/releases"
-# Use the same flock as the panel launcher. Panel installers can run as root
-# while startup and updates use the UID that owns the mounted server volume.
-lock="$install_dir/startup.lock"
-if [[ -L "$lock" || ( -e "$lock" && ! -f "$lock" ) ]]; then
-    echo "Unsafe Sculk startup lock." >&2
-    exit 1
-fi
-exec 9<>"$lock"
-if ! flock -n 9; then
-    echo "Stop Sculk before installing a release." >&2
-    exit 1
-fi
-chmod 0600 "$lock"
+run=()
 if [[ "$EUID" == 0 ]]; then
-    chown --reference="$root" "$install_dir" "$install_dir/releases" "$lock"
+    read -r uid gid < <(stat -c '%u %g' -- "$root")
+    if [[ "$uid" == 0 ]]; then
+        echo "The server volume must belong to the panel's non-root runtime user." >&2
+        exit 1
+    fi
+    run=(setpriv --reuid "$uid" --regid "$gid" --clear-groups --no-new-privs)
 fi
-release="$install_dir/releases/$revision"
-if [[ ! -e "$release" && ! -L "$release" ]]; then
-    staged="$(mktemp -d "$install_dir/releases/.staged.XXXXXX")"
-    chmod 0755 "$staged"
-    install -m 0755 "$work/build/release/sculk" "$staged/sculk"
-    install -m 0755 "$work/src/deploy/hydrodactyl/start.sh" "$staged/start"
-    mv -T -- "$staged" "$release"
+
+if ! command -v curl >/dev/null || [[ ! -s /etc/ssl/certs/ca-certificates.crt ]]; then
+    if [[ "$EUID" != 0 ]]; then
+        echo "The Debian installation container needs curl and ca-certificates." >&2
+        exit 1
+    fi
+    export DEBIAN_FRONTEND=noninteractive
+    timeout --kill-after=5s 90s apt-get -o Acquire::Retries=0 -o Acquire::http::Timeout=12 update
+    timeout --kill-after=5s 90s apt-get -o Acquire::Retries=0 -o Acquire::http::Timeout=12 \
+        install -y --no-install-recommends ca-certificates curl
 fi
-if [[ -L "$release" || -L "$release/sculk" || -L "$release/start" ||
-      ! -f "$release/sculk" || ! -x "$release/sculk" ||
-      ! -f "$release/start" || ! -x "$release/start" ]]; then
-    echo "Installed release is incomplete or unsafe." >&2
+
+work="$(mktemp -d /tmp/sculk-bootstrap.XXXXXX)"
+trap 'rm -rf -- "$work"' EXIT
+binary="$work/sculk"
+(
+    ulimit -f "$(((bytes + 1023) / 1024))"
+    curl --disable --fail --silent --show-error --location --max-redirs 2 \
+        --proto '=https' --proto-redir '=https' --connect-timeout 5 --max-time 30 \
+        --max-filesize "$bytes" --output "$binary" \
+        "https://github.com/kkaemok/Sculk/releases/download/$tag/sculk-linux-$arch"
+)
+if [[ "$(stat -c %s -- "$binary")" != "$bytes" ]] ||
+   ! printf '%s  %s\n' "$sha256" "$binary" | sha256sum --check --status; then
+    echo "Sculk installer binary failed size or SHA-256 verification." >&2
     exit 1
 fi
-if [[ -L "$install_dir/current" ]]; then
-    previous="$(readlink -- "$install_dir/current")"
-    if [[ "$previous" =~ ^releases/[a-f0-9]{40}$ && "$previous" != "releases/$revision" ]]; then
-        ln -s -- "$previous" "$install_dir/.previous-$$"
-        mv -Tf -- "$install_dir/.previous-$$" "$install_dir/previous"
-    fi
-fi
-if "$release/sculk" panel-release probe >/dev/null 2>&1; then
-    # The launcher remains usable when current is pinned or rolled back to
-    # a release that predates the startup updater.
-    ln -- "$release/sculk" "$install_dir/.launcher-$$"
-    mv -Tf -- "$install_dir/.launcher-$$" "$install_dir/launcher"
-fi
-ln -s -- "releases/$revision" "$install_dir/.current-$$"
-mv -Tf -- "$install_dir/.current-$$" "$install_dir/current"
-printf 'Installed Sculk %s for %s. Existing configuration and bot data were preserved.\n' "$revision" "$(uname -m)"
+
+chmod 0711 "$work"
+chmod 0555 "$binary"
+cd "$root"
+"${run[@]}" "$binary" panel-release probe "$commit"
+"${run[@]}" "$binary" panel-release install

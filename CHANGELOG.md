@@ -26,6 +26,9 @@ future improvements. [Account recovery and upgrade notes](docs/recovery.md)
 
 ### Platform and tooling
 
+- Install the Hydrodactyl/Pterodactyl Egg from verified GitHub release binaries
+  on x86-64 and AArch64. Preserve panel volumes, commit pins and rollback while
+  removing source compilation from panel installation.
 - Share the CLI command registry with terminal and hosting-panel stdin.
   Support read-only bot lifecycle controls, script reload, authenticated
   browser password rotation, one-use console recovery and staged updates.

@@ -75,6 +75,8 @@ jobs:
             '
       - name: Verify account diagnostics through Egg stdin
         run: python3 scripts/hydrodactyl-account-smoke.py "dist/sculk-linux-$ARCH" --image "$RUNTIME_IMAGE"
+      - name: Install, migrate and update the exported Egg in native Debian
+        run: python3 scripts/hydrodactyl-install-smoke.py --runtime-image "$RUNTIME_IMAGE"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: sculk-${{ github.run_attempt }}-linux-${{ matrix.arch }}
@@ -93,6 +95,9 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: sculk-${{ github.run_attempt }}-linux-*
@@ -100,6 +105,7 @@ jobs:
           merge-multiple: true
       - name: Generate the commit-bound SHA-256 manifest
         run: |
+          cp deploy/hydrodactyl/egg-sculk.json dist/egg-sculk.json
           python3 - <<'PY'
           import hashlib
           import json
@@ -128,6 +134,7 @@ jobs:
             dist/sculk-linux-x86_64
             dist/sculk-linux-aarch64
             dist/distribution.json
+            dist/egg-sculk.json
       - name: Publish a new versioned release without replacing existing assets
         shell: bash
         run: |
@@ -139,7 +146,8 @@ jobs:
           gh api "repos/$GITHUB_REPOSITORY/git/refs" \
             -f ref="refs/tags/$tag" -f sha="$tag_sha" >/dev/null
           gh release create "$tag" dist/sculk-linux-x86_64 dist/sculk-linux-aarch64 \
-            dist/distribution.json --repo "$GITHUB_REPOSITORY" --verify-tag --draft --latest=false \
+            dist/distribution.json dist/egg-sculk.json \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --draft --latest=false \
             --title "Sculk main $GITHUB_SHA" \
             --notes "Verified Linux binaries with web support. Source $GITHUB_SHA. Build $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID."
           gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false --latest=false

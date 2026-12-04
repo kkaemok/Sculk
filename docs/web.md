@@ -110,7 +110,7 @@ sculk bot restart
 | `bot start [ROOM_ID ...]`, `bot stop/restart` | Controls the web runtime on its existing verified connection. Console starts and restarts are read-only. Restart retains the enabled room scope. |
 | `password status/set/reset` | Reports panel password state and directs setup or changes to the browser. |
 | `update check/apply` | For managed native Linux deployments. Checks for an update or stages a verified release for the next restart without switching the running executable. |
-| `init`, `run ...`, `web`, `panel-release launch/rollback/resume` | Use the native CLI or hosting panel for these process and release boundaries. The internal release probe remains packaging-only. |
+| `init`, `run ...`, `web`, `panel-release install/launch/rollback/resume` | Use the native CLI or hosting panel for these process and release boundaries. The internal release probe remains packaging-only. |
 
 A fresh KakaoTalk login, device registration, live test writes and write
 approval still use the owner-authorized browser or dedicated native CLI flow.
@@ -243,7 +243,11 @@ or page and belongs to the trust boundary.
 
 ## Container without a hosting panel
 
-From a clean checkout, run the optional Docker build. Mount an owner-private
+For Hydrodactyl or Pterodactyl, import the Egg to install a verified precompiled
+Linux binary without building on the deployment host. Use a full published
+`SCULK_COMMIT` for a version pin. [Panel installation and migration](../deploy/hydrodactyl/README.md)
+
+For standalone Docker, run the optional build from a clean checkout. Mount an owner-private
 state directory writable by UID 1000. Configure the HTTPS proxy as described
 above. Use the same volume for initialization and start.
 
