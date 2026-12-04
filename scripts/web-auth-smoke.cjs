@@ -146,7 +146,19 @@ async function main() {
       assert.equal(await form.locator('button[type="submit"]').isDisabled(),true);
       assert.ok(await page.evaluate(async () => {
         await document.fonts.ready;
-        return document.fonts.check('14px "JetBrains Mono"') && getComputedStyle(document.querySelector(".account-status")).borderRadius === "0px";
+        const panel = getComputedStyle(document.querySelector(".account-status"));
+        const logo = [...document.querySelectorAll(".rail .brand-mark > span")];
+        const monochrome = color => {
+          const channels = (color.match(/\d+/g) || []).slice(0,3);
+          return channels.length === 3 && channels.every(channel => channel === channels[0]);
+        };
+        return document.fonts.check('14px "JetBrains Mono"')
+          && panel.fontFamily.startsWith('"JetBrains Mono"')
+          && panel.borderRadius === "0px"
+          && monochrome(panel.borderLeftColor)
+          && logo.length === 5
+          && logo.every(block => block.offsetWidth > 0 && block.offsetWidth === block.offsetHeight
+            && monochrome(getComputedStyle(block).backgroundColor));
       }));
       const license = await page.request.get(origin + "/fonts/OFL.txt");
       assert.equal(license.status(),200);

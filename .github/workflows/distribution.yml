@@ -73,6 +73,8 @@ jobs:
               curl -fsS --max-time 2 http://127.0.0.1:8080/app.js -o app.js
               test -s index.html && test -s style.css && test -s app.js
             '
+      - name: Verify account diagnostics through Egg stdin
+        run: python3 scripts/hydrodactyl-account-smoke.py "dist/sculk-linux-$ARCH" --image "$RUNTIME_IMAGE"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: sculk-${{ github.run_attempt }}-linux-${{ matrix.arch }}

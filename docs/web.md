@@ -74,6 +74,11 @@ with `--features web` and run
 `CHROMIUM_PATH=/usr/bin/chromium node scripts/web-auth-smoke.cjs target/release/sculk`
 with Playwright installed.
 
+With the Debian Egg image installed locally, run
+`python3 scripts/hydrodactyl-account-smoke.py target/release/sculk` to check
+both account status commands through the Egg's non-TTY stdin. The test uses
+a temporary fixture and runs the container with networking disabled.
+
 ## Administrative console
 
 Enter `sculk help` in the **running** process's stdin. The Egg uses its
