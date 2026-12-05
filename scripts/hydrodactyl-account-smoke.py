@@ -131,14 +131,14 @@ def run(binary, image_override):
             ]
             assert account["operation"] is None
             assert account["recovery"] == recovery
-            assert recovery["state"] == "blocked"
+            assert recovery["state"] == "available"
             assert recovery["intervention"] == "rejected"
             assert recovery["origin"]["stage"] == "loginlist"
             assert recovery["origin"]["server_status"] == -329
             assert recovery["passwords"]["within_window"] == 1
             assert recovery["connections"]["within_window"] == 1
-            assert recovery["official_account_verification_required"]
-            assert recovery["operator_intervention_required"]
+            assert not recovery["official_account_verification_required"]
+            assert not recovery["operator_intervention_required"]
             assert record.read_bytes() == original
             assert not (home / "private/device").exists()
             assert not (home / "private/device.session.lock").exists()

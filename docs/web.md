@@ -69,33 +69,26 @@ the process running and displays which version is waiting for restart.
 
 ## Account authentication status
 
-The Account page keeps the last submission, current stage, timestamps, LOGINLIST
-write state, and durable recovery restriction visible while it polls. Use
-**Refresh** if the last status read failed. If a submission response was lost,
-check status before deciding whether to give a new approval. Passwords are
-submitted only once per approved browser action. Once the account is verified,
-use **Manage rooms** to continue to room selection.
+The Account page distinguishes the current HTTPS request, whether LOGINLIST
+was written, the recorded restriction and the admission result. It shows
+provider codes exactly as received. HTTPS code 12 is historically documented
+as password mismatch. A rejection code alone does not identify a registered
+device conflict. The panel re-enables manual authentication after ordinary
+failure and keeps the earlier record visible.
 
-The local administrator sign-in cooldown, network preflight cooldown, account
-start cooldown, and durable recovery intervention have separate labels. A
-provider HTTP status or LOCO code is shown separately when available. The recovery
-ledger remains read-only in the Account page and the console. Use
-`sculk account status` or `sculk account recovery status` to inspect it.
-[Recovery and operator procedure](recovery.md)
+The 90-second panel consent window precedes the provider’s code request.
+Once it is authorized, enter the code in the official app within the separate
+provider/local window. The dashboard displays the current stage and its upper
+bound. If the official app asks to log out another device, inspect the
+registered devices there. If the browser session expires during approval,
+sign in again. Sculk cancels the unfinished operation and clears the code.
 
-The panel embeds JetBrains Mono v2.304 under the SIL Open Font License and uses a
-local system fallback for glyphs such as Korean. The browser uses no remote font
-service. [Font license](../apps/sculk/src/web/assets/JetBrainsMono-OFL.txt)
-
-To reproduce the Account-page regression tests with local fixtures, build
-with `--features web` and run
-`CHROMIUM_PATH=/usr/bin/chromium node scripts/web-auth-smoke.cjs target/release/sculk`
-with Playwright installed.
-
-With the Debian Egg image installed locally, run
-`python3 scripts/hydrodactyl-account-smoke.py target/release/sculk` to check
-both account status commands through the Egg's non-TTY stdin. The test uses
-a temporary fixture and runs the container with networking disabled.
+If the original identity is missing after migration, restore it and its saved
+profile from the previous server volume or an authorized backup. For an
+explicit provider restriction, complete the official app’s recovery first,
+then acknowledge it on Account and authorize one manual attempt with the
+saved identity. Sculk archives the restriction after it verifies LOGINLIST.
+See [operator recovery](recovery.md#operator-intervention-and-restart).
 
 ## Administrative console
 

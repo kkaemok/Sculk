@@ -1012,3 +1012,57 @@ async fn provider_reported_expiration_and_unreported_local_cap_are_independent()
         peer.await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn provider_can_shorten_the_challenge_and_code_twelve_stops_post_registration_login() {
+    for shortened in [false, true] {
+        let (base, task) = server(
+            vec![
+                response(-100),
+                r#"{"status":0,"passcode":"123456","remainingSeconds":90}"#.to_owned(),
+                if shortened {
+                    r#"{"status":-100,"nextRequestIntervalInSeconds":2,"remainingSeconds":1}"#
+                        .to_owned()
+                } else {
+                    response(0)
+                },
+            ]
+            .into_iter()
+            .chain((!shortened).then(|| response(12)))
+            .collect(),
+        )
+        .await;
+        let mut provider = provider(base);
+        let (_tx, cancel) = watch::channel(false);
+        let args = ("owner@example.invalid", "synthetic-password");
+        assert!(provider
+            .login(args.0, args.1, cancel.clone())
+            .await
+            .unwrap()
+            .is_none());
+        provider.approve_device_registration().unwrap();
+        provider
+            .request_challenge(args.0, args.1, cancel.clone())
+            .await
+            .unwrap();
+        assert!(provider.challenge_remaining().unwrap() <= Duration::from_secs(90));
+        let result = provider
+            .confirm_device(args.0, args.1, cancel.clone())
+            .await;
+        if shortened {
+            assert_eq!(result, Err(Error::Timeout));
+        } else {
+            result.unwrap();
+            assert_eq!(
+                provider.login(args.0, args.1, cancel.clone()).await.err(),
+                Some(Error::InvalidCredentials(12))
+            );
+        }
+        assert_eq!(
+            provider.login(args.0, args.1, cancel).await.err(),
+            Some(Error::State)
+        );
+        let requests = task.await.unwrap();
+        assert_eq!(requests.len(), if shortened { 3 } else { 4 });
+    }
+}

@@ -14,6 +14,9 @@ const ko = {
   email:"계정 이메일", accountPassword:"카카오톡 비밀번호", selectedRoom:"전송 대상 채팅방 ID", optionalRoom:"채팅방 ID (선택, 로그인 후 선택 가능)", profile:"프로토콜 프로필",
   approveAccount:"설정한 본인 계정에 접근하도록 승인합니다.", approveRoom:"표시된 채팅방의 확인을 승인합니다.",
   connect:"인증 시작", stop:"인증 해제", registerTitle:"기기 등록",
+  recoveryHelp:"기록된 사유를 확인하고 공식 카카오톡 앱에서 문제를 해결한 뒤 새 시도를 승인하세요.",
+  recoveryConsent:"공식 앱에서 문제를 해결했고 기존 기기로 한 번의 수동 인증을 승인합니다.",
+  registrationOfficial:"카카오톡에서 다른 기기를 로그아웃하라고 요청하면 공식 앱에서 등록 기기를 확인하세요. Sculk이 대신 승인할 수 없습니다.",
   registerInfo:"승인한 기기인지 확인하세요. 코드가 표시되면 공식 카카오톡 앱에서 등록을 완료하세요.",
   register:"기기 등록 승인", decline:"취소", controlledTests:"호환성 테스트", receive:"메시지 수신 테스트",
   attest:"테스트 결과 기록", testMessage:"메시지 전송 테스트", review:"테스트 메시지 보내기", sendOnce:"전송",
@@ -71,6 +74,7 @@ const local = key => (language.current === "ko" && ko[key]) || original.get(key)
 let releaseStatus = null, releaseResult = null, releaseBusy = false;
 let csrf = null, setupRequired = false, view = "overview", editor = { name:null, version:null, dirty:false }, review = null;
 let profile = null, status = null, accountView = null, timer = null, polling = false, noticeTimer = null;
+let originalIdentityMissing = false, reviewRevision = null;
 let authReport = null, authSubmitting = false, authNotice = null, authStale = false, awaitedAttempt = null, awaitingReview = false, accountRefresh = 0;
 let chosenRooms = new Set(), selectionInitialized = false, savedRooms = [], roomUpdating = false;
 let kickPolicy = null, kickSaving = false, kickRequestedRoom = null, kickLoading = false, kickMemberError = null;
@@ -159,6 +163,7 @@ async function showGate() {
   csrf = null;
   status = null;
   releaseStatus = null; releaseResult = null; fill(q("update-result"),"");
+  originalIdentityMissing = false; reviewRevision = null;
   authReport = null; authNotice = null; authStale = false; awaitedAttempt = null; awaitingReview = false;
   ++accountRefresh;
   profile = null;
@@ -261,7 +266,11 @@ async function enter() {
   q("gate").hidden = true;
   q("shell").hidden = false;
   try { await loadProfile(); } catch (error) { authNotice = error.code || "private-profile-unavailable"; }
-  await selectView(profile ? "overview" : "authentication");
+  await refreshAccount();
+  const current = authReport?.operation;
+  await selectView(profile && !authReport?.recovery?.intervention &&
+    !(current?.pending && (!current.milestones?.loginlist || current.registration || current.challenge_available))
+    ? "overview" : "authentication");
   await poll();
 }
 async function selectView(selected) {
@@ -313,7 +322,9 @@ const milestones = [
 ];
 const phases = {
   "awaiting-authorization":["Awaiting authorization","승인 대기"], authenticating:["Authenticating","인증 중"],
-  "awaiting-device-approval":["Device approval","기기 승인 대기"], connecting:["Connecting","연결 중"],
+  "awaiting-device-approval":["Sculk registration consent","패널 등록 동의 대기"],
+  "requesting-device-code":["Requesting a device code","기기 승인 코드 요청 중"],
+  "awaiting-device-confirmation":["Official app confirmation","공식 앱 확인 대기"], connecting:["Connecting","연결 중"],
   "listing-rooms":["Listing account rooms","채팅방 조회 중"], "awaiting-room-selection":["Choose a room","채팅방 선택 대기"],
   ready:["Account connected","계정 연결 완료"], running:["Bot active","봇 실행 중"],
   "controlled-command":["Command validation active","명령어 검증 중"],
@@ -376,10 +387,21 @@ function draw() {
     if (operation.server_status != null) row(q("stages"),text("Server status","서버 상태 코드"),operation.server_status);
     if (operation.http_status != null) row(q("stages"),text("HTTP status","HTTP 상태 코드"),operation.http_status);
   }
-  q("registration").hidden = !(operation?.registration || operation?.challenge_available);
+  const inRegistration = operation?.owner && (operation.registration || operation.challenge_available || operation.phase === "requesting-device-code");
+  q("registration").hidden = !inRegistration;
   q("registration-actions").hidden = !operation?.registration;
-  fill(q("challenge"),accountView?.challenge || "");
-  q("challenge").hidden = !accountView?.challenge || !operation?.challenge_available;
+  const code = view === "authentication" && operation?.challenge_available ? accountView?.challenge : null;
+  fill(q("challenge"),code || "");
+  q("challenge").hidden = !code;
+  fill(q("registration-step"),operation?.registration
+    ? text("Authorize Sculk to request one registration code for this device.","이 기기에 사용할 등록 코드 요청을 Sculk에 승인하세요.")
+    : operation?.challenge_available
+      ? text("Enter the code in the official KakaoTalk app and complete its device prompts.","공식 카카오톡 앱에 코드를 입력하고 기기 안내를 완료하세요.")
+      : text("Requesting a code from the provider.","제공자에게 코드를 요청하고 있습니다."));
+  const seconds = operation?.registration ? operation.registration_seconds : operation?.challenge_seconds;
+  fill(q("registration-window"),seconds == null ? "" :
+    (operation.registration ? text("Panel consent time remaining","패널 동의 남은 시간")
+      : text("Confirmation window, up to","공식 앱 확인 가능 시간, 최대")) + " · " + seconds + " s");
   q("resolve-write").hidden = !status.unresolved_test_write;
   q("controlled-tests").hidden = false;
   const ready = operation?.phase === "ready" && operation.owner && !operation.busy;
@@ -518,8 +540,16 @@ function draw() {
   }
 }
 const accountMessages = {
-  "local-recovery-intervention-required":["Sculk blocked a new login using the saved recovery record. Review the first recorded restriction below.","저장된 복구 기록에 따라 Sculk이 새 로그인을 차단했습니다. 아래의 최초 제한 사유를 확인하세요."],
-  "local-account-start-cooldown":["Sculk is enforcing the local interval between account starts. Wait for the displayed interval.","Sculk의 계정 시작 간격 제한입니다. 표시된 시간이 지나면 다시 시도할 수 있습니다."],
+  "recovery-record-changed":["The record changed. Refresh, review the current restriction and authorize it again.","복구 기록이 바뀌었습니다. 새로고침해 현재 사유를 검토한 뒤 다시 승인하세요."],
+  "original-device-identity-required":["Restore the original device identity and connection profile from the existing volume or a known backup. Sculk cannot recreate the registered identity.","기존 볼륨이나 확인된 백업에서 원래 기기 ID와 연결 설정을 복원하세요. 등록된 기기 ID는 재생성할 수 없습니다."],
+  "registration-attempt-changed":["This approval belongs to an earlier attempt. Review the current status.","이 동의는 이전 시도에 해당합니다. 현재 상태를 확인하세요."],
+  "provider-account-restricted":["The provider reports an account restriction. Resolve it through the official KakaoTalk app or support before trying again.","제공자가 계정 제한을 보고했습니다. 다시 시도하기 전에 공식 앱이나 고객센터에서 문제를 해결하세요."],
+  "registration-consent-expired":["The panel’s 90-second consent window expired before Sculk requested a device code. Start a new attempt only when you are ready.","Sculk이 코드를 요청하기 전에 90초 패널 동의 시간이 끝났습니다. 준비가 되었을 때만 새로 인증하세요."],
+  "registration-consent-declined":["Registration consent was declined. No device code was requested.","등록 동의를 거절했습니다. 기기 코드는 요청하지 않았습니다."],
+  "registration-consent-cancelled":["The browser session or operator cancelled device registration consent.","브라우저 세션 만료 또는 운영자 요청으로 등록 동의가 취소됐습니다."],
+  "registration-code-expired":["The provider did not issue an active device code. Review the device prompts and authentication status in the official app.","제공자가 유효한 기기 코드를 발급하지 않았습니다. 공식 앱에서 기기 및 인증 안내를 확인하세요."],
+  "registration-confirmation-timeout":["Official-app confirmation did not arrive within the permitted window. Review the device prompts in the official app.","허용된 시간 안에 공식 앱의 등록 확인을 받지 못했습니다. 공식 앱의 기기 안내를 확인하세요."],
+  "local-recovery-intervention-required":["The saved recovery record contains a provider restriction. Resolve it in the official app before approving another login.","저장된 복구 기록에 제공자 제한이 있습니다. 공식 앱에서 문제를 해결한 뒤 다시 인증을 승인하세요."],
   "an-account-operation-is-already-active":["An account operation is already active. Follow its status here.","이미 계정 작업이 진행 중입니다. 이 화면에서 상태를 확인하세요."],
   "preflight-in-progress":["Wait for the separate network preflight to finish before authenticating.","별도의 네트워크 사전 확인이 끝난 후 계정을 인증하세요."],
   "network-preflight-cooldown":["The local network preflight interval has not elapsed. This is separate from account authentication.","로컬 네트워크 사전 확인 간격이 지나지 않았습니다. 계정 인증과 별개입니다."],
@@ -532,7 +562,7 @@ const accountMessages = {
   "invalid-account-submission":["Check the saved account, selected room, and password field before submitting.","저장된 계정, 선택한 채팅방, 비밀번호 입력값을 확인하세요."],
   "session-owner-conflict":["Another process owns this account or device. Stop that operation before starting another.","다른 프로세스가 이 계정 또는 기기를 사용 중입니다. 기존 작업을 먼저 종료하세요."],
   "recovery-storage-unavailable":["The private recovery record could not be read or saved safely. Check host storage and permissions.","비공개 복구 기록을 안전하게 읽거나 저장할 수 없습니다. 호스트 저장소와 권한을 확인하세요."],
-  "credentials-rejected":["The provider rejected the supplied credentials. Verify the account in the official KakaoTalk app before further action.","제공자가 자격 증명을 거부했습니다. 공식 카카오톡 앱에서 계정을 먼저 확인하세요."],
+  "credentials-rejected":["The provider rejected the supplied credentials. Check the email and password in the official KakaoTalk app, then you can try again manually.","제공자가 자격 증명을 거부했습니다. 공식 카카오톡 앱에서 이메일과 비밀번호를 확인한 뒤 수동으로 다시 시도할 수 있습니다."],
   "server-rejected":["The remote service rejected a request. Review the stage and numeric code before taking further action.","원격 서비스가 요청을 거부했습니다. 다음 조치를 하기 전에 단계와 응답 코드를 확인하세요."],
   "session-rejected":["The remote service rejected LOCO authorization. Verify the account in the official app.","원격 서비스가 LOCO 인증을 거부했습니다. 공식 앱에서 계정을 확인하세요."],
   "session-revoked":["The remote session was revoked. Verify the account in the official app.","원격 세션이 취소되었습니다. 공식 앱에서 계정을 확인하세요."],
@@ -563,27 +593,45 @@ function drawAccount() {
   const failed = roomFailed || ["failed","reauthorization-required"].includes(operation?.phase);
   const deniedStart = request && request.outcome !== "accepted";
   const blocked = recovery?.state === "blocked";
-  const reason = operation?.http_status === 429 ? "provider-rate-limited" : [401,403].includes(operation?.http_status) ? "provider-http-refused" : operation?.outcome;
+  const confirmedProviderCode = ["https-authentication","post-registration-login","device-challenge","device-confirmation"]
+    .includes(operation?.stage) && [27,-997].includes(operation?.server_status);
+  const reason = confirmedProviderCode ? "provider-account-restricted"
+    : operation?.stage === "device-challenge" && operation?.outcome === "credential-expired" ? "registration-code-expired"
+    : operation?.stage === "device-confirmation" && ["timeout","credential-expired"].includes(operation?.outcome)
+    ? "registration-confirmation-timeout" : operation?.http_status === 429 ? "provider-rate-limited" : [401,403].includes(operation?.http_status) ? "provider-http-refused" : operation?.outcome;
   const submission = operation?.loginlist_submission;
   const form = q("account");
-  const cooldown = authReport?.start_cooldown_seconds;
-  form.querySelector('button[type="submit"]').disabled = Boolean(authSubmitting || awaitedAttempt || awaitingReview || blocked || pending || cooldown || preflight?.state === "in-progress");
+  const revision = blocked && !originalIdentityMissing ? recovery?.review_revision : null;
+  if (reviewRevision !== revision) {
+    reviewRevision = revision;
+    form.elements.recovery_approved.checked = false;
+  }
+  const reviewing = revision && form.elements.recovery_approved.checked;
+  q("account-recovery-review").hidden = !revision || Boolean(pending);
   const locked = Boolean(authSubmitting || awaitedAttempt || awaitingReview || pending);
+  form.querySelector('button[type="submit"]').disabled = Boolean(locked || originalIdentityMissing ||
+    (blocked && !reviewing) || preflight?.state === "in-progress");
   form.elements.email.disabled = locked;
   form.elements.password.disabled = locked;
   form.elements.account_approved.disabled = locked;
+  form.elements.recovery_approved.disabled = locked;
   q("show-password").disabled = locked;
-  q("cancel").disabled = !pending;
+  q("cancel").disabled = !pending || !operation?.owner;
+  const disabledReason = originalIdentityMissing ? accountCopy("original-device-identity-required")
+    : blocked && !reviewing ? accountCopy("local-recovery-intervention-required")
+    : preflight?.state === "in-progress" ? accountCopy("preflight-in-progress") : "";
+  q("login-disabled-reason").hidden = !disabledReason;
+  fill(q("login-disabled-reason"),disabledReason);
   q("account-status-rooms").hidden = !(operation?.owner && ["ready","awaiting-room-selection","room-verification-required","running"].includes(operation.phase));
   q("account-status").dataset.state = blocked ? "blocked" : failed || deniedStart || authNotice ? "failed" : pending ? "pending" : "idle";
   const header = authSubmitting ? text("Submitting the authorized request…","승인된 요청을 제출하는 중…")
-    : blocked ? accountCopy("local-recovery-intervention-required")
+    : originalIdentityMissing ? accountCopy("original-device-identity-required")
     : authNotice ? accountCopy(authNotice, text("The panel could not start authentication. Review the request and saved profile.","인증을 시작할 수 없습니다. 요청과 저장된 프로필을 확인하세요."))
     : roomFailed ? text("The account is connected. The saved room could not be verified. Refresh rooms to check it again or disconnect to reset the saved room.","계정은 연결됐지만 저장된 채팅방을 확인하지 못했습니다. 채팅방을 새로고침해 다시 확인하거나, 연결을 해제한 뒤 저장된 채팅방을 초기화하세요.")
     : pending ? (phases[operation.phase] ? text(...phases[operation.phase]) : operation.phase)
     : failed ? accountCopy(reason, text("Authentication stopped. Review the recorded stage and failure category.","인증이 중단됐습니다. 기록된 단계와 오류 범주를 확인하세요."))
-    : deniedStart && !["local-account-start-cooldown","preflight-in-progress"].includes(request.outcome) ? accountCopy(request.outcome, text("The panel declined the last submission.","패널이 마지막 요청을 거부했습니다."))
-    : cooldown ? accountCopy("local-account-start-cooldown")
+    : blocked ? accountCopy("local-recovery-intervention-required")
+    : deniedStart && request.outcome !== "preflight-in-progress" ? accountCopy(request.outcome, text("The panel declined the last submission.","패널이 마지막 요청을 거부했습니다."))
     : awaitedAttempt ? text("Accepted. Waiting for the account worker…","요청을 받았습니다. 계정 작업을 기다리는 중…")
     : text("Waiting for an authorized account request.","승인된 계정 인증 요청을 기다리는 중입니다.");
   if (q("account-status-message").textContent !== header) fill(q("account-status-message"),header);
@@ -605,36 +653,55 @@ function drawAccount() {
   }[submission]);
   add("Failure category","실패 범주",failed ? operation.outcome : null);
   add("Authentication result","인증 결과",failed && blocked ? accountCopy(reason, null) : null);
-  add("Provider HTTP / LOCO code","제공자 HTTP / LOCO 코드",
+  add("Current operation provider code","현재 작업의 제공자 코드",
     operation?.http_status != null ? "HTTP " + operation.http_status : operation?.server_status ?? (failed ? text("Unknown","알 수 없음") : null));
-  add("Failure source","실패 출처",blocked || deniedStart
-    ? text("Local Sculk policy","Sculk 로컬 정책")
-    : failed ? (operation?.server_status != null || operation?.http_status != null ? text("Provider response","제공자 응답") : text("Unknown","알 수 없음")) : null);
-  add("Local start cooldown","로컬 시작 대기 시간",cooldown ? cooldown + " s" : null);
+  add("Current operation failure source","현재 작업의 실패 출처",failed
+    ? (operation?.server_status != null || operation?.http_status != null ? text("Provider response","제공자 응답")
+      : operation?.outcome?.startsWith("registration-consent-") ? text("Local panel consent","로컬 패널 동의") : text("Unknown","알 수 없음")) : null);
+  add("Local admission","로컬 인증 승인",blocked
+    ? text("Owner review of provider restriction required","제공자 제한에 대한 소유자 확인 필요")
+    : recovery?.intervention ? text("Previous record does not block manual login","이전 기록은 수동 로그인을 차단하지 않음") : null);
+  const last = recovery?.last_failure;
+  if (last?.origin) {
+    add("Last recorded failure stage","최근 실패 기록 단계",last.origin.stage);
+    add("Last recorded failure time","최근 실패 기록 시각",dateText(last.origin.recorded_at));
+    add("Last recorded response code","최근 기록된 응답 코드",
+      last.origin.http_status != null ? "HTTP " + last.origin.http_status : last.origin.server_status);
+  }
+  add("Last manual recovery admission","최근 수동 복구 승인 시각",dateText(recovery?.last_review_admitted_at));
+  const resolved = recovery?.verified_reviews?.at(-1);
+  if (resolved) {
+    add("Last resolved restriction","최근 해결한 제한",resolved.intervention);
+    add("Verified after review","복구 후 인증 시각",dateText(resolved.verified_at));
+  }
   add("Network preflight","네트워크 사전 확인",preflight?.state);
   add("Preflight last started","사전 확인 시작 시각",dateText(preflight?.started_at));
   add("Preflight completed","사전 확인 종료 시각",dateText(preflight?.finished_at));
   add("Preflight cooldown","사전 확인 대기 시간",preflight?.cooldown_seconds ? preflight.cooldown_seconds + " s" : null);
   add("Recovery record","복구 기록",recovery?.state);
   add("First recorded restriction","최초 기록된 제한",recovery?.intervention);
-  if (blocked) {
+  if (recovery?.intervention) {
     const unknown = text("Unavailable in this record","이 기록에는 없음");
     add("Restriction origin","제한이 기록된 단계",recovery.origin?.stage || unknown);
     add("Restriction recorded at","제한 기록 시각",dateText(recovery.origin?.recorded_at) || unknown);
     add("Exhausted budget","소진된 한도",recovery.origin?.budget);
-    add("Recorded provider code","기록된 제공자 코드",recovery.origin?.http_status != null ? "HTTP " + recovery.origin.http_status : recovery.origin?.server_status);
-    add("Required action","필요한 조치",recovery.official_account_verification_required
+    const recordedCode = recovery.origin?.server_status;
+    add("Historical provider code","과거 제공자 코드",recovery.origin?.http_status != null ? "HTTP " + recovery.origin.http_status : recordedCode ?? unknown);
+    if (recordedCode === 12 && ["https-authentication","post-registration-login","explicit-refresh"].includes(recovery.origin?.stage)) {
+      add("Recorded provider reason","과거 제공자 사유",text("Credentials rejected · password mismatch response","자격 증명 거부 · 비밀번호 불일치 응답"));
+    } else if (["https-authentication","post-registration-login"].includes(recovery.origin?.stage) && [27,-997].includes(recordedCode)) {
+      add("Recorded provider reason","과거 제공자 사유",text("Account restriction response","계정 제한 응답"));
+    }
+    if (blocked) add("Required action","필요한 조치",recovery.official_account_verification_required
       ? text("Verify the account in the official app, then have the operator review the saved restriction.","공식 앱에서 계정 상태를 확인한 뒤 운영자가 저장된 제한을 검토해야 합니다.")
       : text("Operator review is required. Inspect the recorded stage and resolve the cause before another approval.","운영자 검토가 필요합니다. 기록된 단계와 원인을 확인한 뒤에만 다시 승인하세요."));
-  } else if (recovery?.state === "budget-exhausted" || recovery?.state === "unavailable") {
-    add("Required action","필요한 조치",recovery.state === "budget-exhausted"
-      ? text("Wait for an attempt to leave the rolling window. Another start now can latch the restriction.","시도가 집계 구간에서 벗어날 때까지 기다리세요. 지금 시작하면 제한이 고정될 수 있습니다.")
-      : accountCopy("recovery-storage-unavailable"));
+  } else if (recovery?.state === "unavailable") {
+    add("Required action","필요한 조치",accountCopy("recovery-storage-unavailable"));
   }
   for (const [key,en,ko] of [["passwords","Password admissions","비밀번호 제출 승인"],["connections","LOCO connection admissions","LOCO 연결 승인"]]) {
     const attempts = recovery?.[key];
     if (!attempts) continue;
-    add(en,ko,attempts.within_window + " / " + attempts.limit + text(" in the last hour"," (최근 1시간)"));
+    add(en,ko,attempts.within_window + text(" recently recorded","건 최근 기록"));
     if (attempts.recorded_at.length) add(en + " recorded at",ko + " 기록 시각",attempts.recorded_at.map(dateText).join(" · "));
   }
 }
@@ -692,12 +759,17 @@ async function poll() {
     else notify(error.message);
   } finally {
     polling = false;
-    if (csrf) timer = setTimeout(() => poll().catch(error => notify(error.message)),document.hidden ? 10000 : 3000);
+    if (csrf) {
+      const checking = view === "authentication" && authReport?.operation?.pending
+        && ["authenticating","connecting","requesting-device-code"].includes(authReport.operation.phase);
+      timer = setTimeout(() => poll().catch(error => notify(error.message)),document.hidden ? 10000 : checking ? 750 : 3000);
+    }
   }
 }
 async function loadProfile() {
   const response = await api("/api/profile");
   profile = response.profile;
+  originalIdentityMissing = Boolean(response.original_identity_missing);
   savedRooms = (response.room_ids || []).map(String);
   q("room-ids").value = savedRooms.join("\n");
   fill(q("device-status"),text("Registered local identity","등록된 로컬 기기") + " · " +
@@ -1013,6 +1085,7 @@ on("account",async () => {
   if (authSubmitting || button.disabled) return;
   const form = q("account"), e = form.elements;
   const fields = {email:e.email.value.trim(),password:e.password.value,account_approved:e.account_approved.checked};
+  if (e.recovery_approved.checked && reviewRevision) fields.recovery_review = reviewRevision;
   if (!fields.account_approved || !fields.password) return;
   authSubmitting = true;
   authNotice = null;
@@ -1063,15 +1136,17 @@ on("account",async () => {
   } finally {
     fields.password = "";
     e.account_approved.checked = false;
+    e.recovery_approved.checked = false;
     authSubmitting = false;
     drawAccount();
     await refreshAccount();
   }
 },"submit");
-on("account-status-refresh",refreshAccount);
+on("account-status-refresh",async () => { await refreshAccount(); if (originalIdentityMissing) await loadProfile(); });
+q("account").elements.recovery_approved.addEventListener("change",drawAccount);
 on("account-status-rooms",() => selectView("rooms"));
 for (const [id,path] of [
-  ["register-yes","/api/account/register"],["receive","/api/test/receive"],
+  ["receive","/api/test/receive"],
   ["members","/api/rooms/members"],["list-rooms","/api/rooms/list"],["attest","/api/profile/attest"],
   ["preflight","/api/preflight"],
 ]) {
@@ -1091,7 +1166,16 @@ on("cancel",async () => {
   if (!ask("Disconnect the KakaoTalk account and stop its bot?","카카오톡 인증을 해제하고 봇을 중지할까요?")) return;
   await api("/api/account/cancel",{confirm:true}); await poll();
 });
-on("register-no",async () => { await api("/api/account/register",{confirm:false}); await poll(); });
+async function registerDecision(confirm) {
+  const id = status?.operation?.attempt_id;
+  if (!id || !status.operation.registration) return;
+  q("registration-actions").hidden = true;
+  try { await api("/api/account/register",{confirm,attempt_id:id}); }
+  catch (error) { authNotice = error.code; }
+  await poll();
+}
+on("register-yes",() => registerDecision(true));
+on("register-no",() => registerDecision(false));
 on("resolve-write",async () => {
   if (ask("Confirm that you reconciled the uncertain attempt outside Sculk. No message will be sent.","결과가 불명확한 전송을 외부에서 확인했습니까? 메시지를 다시 보내지 않습니다.")) {
     await api("/api/test/resolve",{confirm:true}); await poll();

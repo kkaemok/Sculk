@@ -230,7 +230,45 @@ pub struct Prepared {
 pub struct Approved {
     password: Zeroizing<String>,
     registered_only: bool,
+    recovery_review: Option<String>,
 }
+
+impl Approved {
+    /// The authenticated frontend confirmed the exact recorded restriction was
+    /// reviewed in the official app and authorized one manual account flow.
+    pub fn with_recovery_review(mut self, revision: String) -> Self {
+        self.recovery_review = Some(revision);
+        self
+    }
+}
+
+/// Local operator decision outcome. A provider does not report these errors.
+#[derive(Debug)]
+pub enum RegistrationDecision {
+    Declined,
+    TimedOut,
+    Cancelled,
+    Unavailable,
+}
+
+impl RegistrationDecision {
+    pub(crate) fn category(&self) -> &'static str {
+        match self {
+            Self::Declined => "registration-consent-declined",
+            Self::TimedOut => "registration-consent-expired",
+            Self::Cancelled => "registration-consent-cancelled",
+            Self::Unavailable => "registration-consent-unavailable",
+        }
+    }
+}
+
+impl std::fmt::Display for RegistrationDecision {
+    fn fmt(&self, format: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        format.write_str(self.category())
+    }
+}
+
+impl std::error::Error for RegistrationDecision {}
 
 /// Trusted, private human interaction for the shared account workflow.
 /// A challenge must only be delivered to the principal that approved the run.
@@ -240,6 +278,10 @@ pub trait RegistrationUi: Sync {
         cancel: watch::Receiver<bool>,
     ) -> Pin<Box<dyn Future<Output = io::Result<bool>> + Send + '_>>;
     fn challenge(&self, code: &str) -> io::Result<()>;
+    /// Display the code with the provider/local upper bound when available.
+    fn challenge_with_window(&self, code: &str, _window: Duration) -> io::Result<()> {
+        self.challenge(code)
+    }
     fn clear_challenge(&self);
 }
 
@@ -285,6 +327,7 @@ pub struct Authorized {
     route: Route,
     lease: std::sync::Arc<AccountLease>,
     attempt: tokio::sync::Mutex<()>,
+    automatic_reconnects: std::sync::atomic::AtomicU16,
     admission: std::sync::Mutex<Admission>,
     state: watch::Sender<AccountState>,
 }
@@ -526,6 +569,14 @@ impl Prepared {
         self.existing_identity
     }
 
+    /// A previously verified browser profile or existing recovery ledger must
+    /// use its original local identity. The CLI still supports genuine enrollment
+    /// of a new device with a manually configured account ID.
+    pub fn browser_identity_missing(&self) -> bool {
+        !self.existing_identity
+            && (self.config.expected_user_id != 0 || Admission::exists(&self.config.device_file))
+    }
+
     /// The frontend is responsible for verifying its principal and explicit,
     /// single-run account, room and write consent before calling this method.
     pub fn permit_confirmed_browser(
@@ -547,6 +598,7 @@ impl Prepared {
         Ok(Approved {
             password,
             registered_only: false,
+            recovery_review: None,
         })
     }
 
@@ -623,12 +675,25 @@ impl Prepared {
                 return Err(fail("script write authorization declined"));
             }
         }
+        let recovery = Admission::snapshot(&self.config.device_file)?;
+        let recovery_review = if let Some(revision) = recovery.review_revision() {
+            if !ask(
+                "The provider previously restricted this account or session. Review the recorded reason and verify that the issue has been resolved in the official KakaoTalk app. Authorize one manual recovery using the existing device?",
+                "recover",
+            ) {
+                return Err(fail("account recovery was not approved"));
+            }
+            Some(revision.to_owned())
+        } else {
+            None
+        };
         progress.stage.set(Stage::PasswordInput);
         let password = rpassword::prompt_password("Account password (hidden): ")
             .map_err(|_| fail("password prompt failed"))?;
         Ok(Approved {
             password: Zeroizing::new(password),
             registered_only: false,
+            recovery_review,
         })
     }
 
@@ -655,8 +720,14 @@ impl Prepared {
     ) -> Result<Authorized, Failure> {
         ensure_active(&cancel)?;
         progress.stage.set(Stage::DeviceIdentity);
-        let identity = if approval.registered_only {
-            if !self.existing_identity {
+        let identity = if approval.registered_only
+            || approval.recovery_review.is_some()
+            || self.existing_identity
+            || Admission::exists(&self.config.device_file)
+        {
+            if (approval.registered_only || approval.recovery_review.is_some())
+                && !self.existing_identity
+            {
                 return Err(fail(
                     "the service requires a previously approved device identity",
                 ));
@@ -688,7 +759,11 @@ impl Prepared {
         progress.stage.set(Stage::PasswordAdmission);
         provider.validate_login_submission(&email, &approval.password)?;
         ensure_active(&cancel)?;
-        admission.admit(true, Stage::PasswordAdmission)?;
+        if let Some(revision) = approval.recovery_review.as_deref() {
+            admission.admit_reviewed(revision, Stage::PasswordAdmission)?;
+        } else {
+            admission.admit(true, Stage::PasswordAdmission)?;
+        }
         progress.stage.set(Stage::HttpsAuthentication);
         let account_result: Result<Credentials, Failure> = async {
             let mut credentials = match provider
@@ -703,13 +778,19 @@ impl Prepared {
                 }
                 None => {
                     progress.stage.set(Stage::DeviceRegistrationApproval);
-                    if !frontend
-                        .approve(cancel.clone())
-                        .await
-                        .map_err(|_| fail("registration approval unavailable or cancelled"))?
-                    {
-                        return Err(fail("device registration not approved"));
+                    match frontend.approve(cancel.clone()).await {
+                        Ok(true) => {}
+                        Ok(false) => return Err(RegistrationDecision::Declined.into()),
+                        Err(err) => {
+                            return Err(match err.kind() {
+                                io::ErrorKind::TimedOut => RegistrationDecision::TimedOut,
+                                io::ErrorKind::Interrupted => RegistrationDecision::Cancelled,
+                                _ => RegistrationDecision::Unavailable,
+                            }
+                            .into())
+                        }
                     }
+                    ensure_active(&cancel)?;
                     provider.approve_device_registration()?;
                     progress.completed(Stage::DeviceRegistrationApproval);
                     progress.stage.set(Stage::DeviceChallenge);
@@ -718,7 +799,10 @@ impl Prepared {
                         .await?;
                     let clear = ClearChallenge(frontend);
                     frontend
-                        .challenge(challenge.expose_code())
+                        .challenge_with_window(
+                            challenge.expose_code(),
+                            provider.challenge_remaining().unwrap_or_default(),
+                        )
                         .map_err(|_| fail("cannot display approval code privately"))?;
                     drop(challenge);
                     progress.stage.set(Stage::DeviceConfirmation);
@@ -750,21 +834,30 @@ impl Prepared {
         let credentials = match account_result {
             Ok(credentials) => credentials,
             Err(error) => {
-                if let Some(provider_error) = error.downcast_ref::<auth::Error>() {
-                    use auth::Error::*;
-                    if matches!(
-                        provider_error,
-                        InvalidCredentials(_)
-                            | Rejected(_)
-                            | Http(401 | 403 | 429)
-                            | AccountMismatch
-                    ) {
-                        admission.block(
-                            Intervention::Rejected,
-                            progress.stage.get(),
-                            crate::status_codes(&error),
-                        )?;
+                let kind = match error.downcast_ref::<auth::Error>() {
+                    Some(
+                        auth::Error::InvalidCredentials(_)
+                        | auth::Error::Rejected(_)
+                        | auth::Error::Http(_)
+                        | auth::Error::AccountMismatch,
+                    ) => Some(Intervention::Rejected),
+                    Some(auth::Error::Timeout | auth::Error::Expired) => {
+                        Some(Intervention::Timeout)
                     }
+                    Some(auth::Error::Transport | auth::Error::Response) => {
+                        Some(Intervention::Credential)
+                    }
+                    _ if matches!(
+                        error.downcast_ref::<RegistrationDecision>(),
+                        Some(RegistrationDecision::TimedOut)
+                    ) =>
+                    {
+                        Some(Intervention::Timeout)
+                    }
+                    _ => None,
+                };
+                if let Some(kind) = kind {
+                    admission.block(kind, progress.stage.get(), crate::status_codes(&error))?;
                 }
                 return Err(error);
             }
@@ -795,6 +888,7 @@ impl Prepared {
                 _email: email_lock,
             }),
             attempt: tokio::sync::Mutex::new(()),
+            automatic_reconnects: std::sync::atomic::AtomicU16::new(0),
             admission: std::sync::Mutex::new(admission),
             state: watch::channel(AccountState::Disconnected).0,
         })
@@ -864,11 +958,19 @@ impl Authorized {
         stage: Stage,
         codes: (Option<i64>, Option<u16>),
     ) -> Result<(), connect::Error> {
-        self.transition(AccountState::InterventionRequired, "circuit-open");
-        self.admission
+        let mut admission = self
+            .admission
             .lock()
-            .map_err(|_| connect::Error::RecoveryStorage)?
-            .block(intervention, stage, codes)
+            .map_err(|_| connect::Error::RecoveryStorage)?;
+        admission.block(intervention, stage, codes)?;
+        let blocked = admission.check_connection().is_err();
+        drop(admission);
+        if blocked {
+            self.transition(AccountState::InterventionRequired, "provider-restriction");
+        } else {
+            self.transition(AccountState::Stopped, "operation-ended-with-failure");
+        }
+        Ok(())
     }
 
     /// Account owners use the actual terminal session state, not a room request
@@ -1051,6 +1153,10 @@ impl Authorized {
         }
         match &result {
             Ok(_) => {
+                self.admission
+                    .lock()
+                    .map_err(|_| connect::Error::RecoveryStorage)?
+                    .complete_review()?;
                 progress.completed(Stage::Loginlist);
                 self.transition(AccountState::Authenticated, "identity-verified");
             }
@@ -1083,6 +1189,16 @@ impl Authorized {
     ) -> Result<Session, connect::Error> {
         let _owner = self.claim_operation()?;
         let _state = AccountOperation(self);
+        use std::sync::atomic::Ordering::Relaxed;
+        // Shared across all recover() calls within one owner-approved session,
+        // including reconnects split by a temporarily successful transport.
+        const MAX_AUTOMATIC_RECONNECTS: u16 = 5;
+        let attempts =
+            MAX_AUTOMATIC_RECONNECTS.saturating_sub(self.automatic_reconnects.load(Relaxed));
+        if attempts == 0 {
+            self.block(Intervention::Budget, Stage::Recovery, (None, None))?;
+            return Err(connect::Error::RecoveryRequired);
+        }
         self.transition(AccountState::Recovering, "backoff");
         progress.stage.set(Stage::Recovery);
         tokio::select! { biased;
@@ -1091,12 +1207,13 @@ impl Authorized {
         }
         match connect_with_retry(
             RetryPolicy {
-                attempts: 5,
+                attempts,
                 initial: Duration::from_secs(2),
                 maximum: Duration::from_secs(16),
             },
             cancel.clone(),
             || async {
+                self.automatic_reconnects.fetch_add(1, Relaxed);
                 self.connect_once(progress, cancel.clone(), true)
                     .await
                     .map_err(|error| {
@@ -1329,6 +1446,7 @@ pub fn permit_service(
     Ok(Approved {
         password: Zeroizing::new(password.to_owned()),
         registered_only: true,
+        recovery_review: None,
     })
 }
 

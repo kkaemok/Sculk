@@ -30,7 +30,6 @@ use zeroize::Zeroizing;
 
 pub const PROFILE: &str = "auth.json";
 const WRITE_LEDGER: &str = "web-test-write.json";
-const AUTH_DELAY: Duration = Duration::from_secs(30);
 
 #[derive(Default)]
 pub struct Coordinator {
@@ -81,6 +80,8 @@ struct Details {
     denied_port: Option<u16>,
     busy: bool,
     registration: Option<oneshot::Sender<bool>>,
+    registration_deadline: Option<tokio::time::Instant>,
+    challenge_deadline: Option<tokio::time::Instant>,
     challenge: Option<Zeroizing<String>>,
     review: Option<Review>,
     selected: Option<Value>,
@@ -121,6 +122,8 @@ impl Default for Details {
             denied_port: None,
             busy: false,
             registration: None,
+            registration_deadline: None,
+            challenge_deadline: None,
             challenge: None,
             review: None,
             selected: None,
@@ -137,7 +140,6 @@ pub struct Job {
     owner: AtomicU64,
     verified: AtomicBool,
     room: OnceLock<RoomId>,
-    started: Instant,
     started_at: Option<u64>,
     pub profile_stamp: [u8; 32],
     account_profile_stamp: OnceLock<[u8; 32]>,
@@ -184,10 +186,6 @@ impl Coordinator {
         }
     }
 
-    pub fn cooldown(&self) -> Option<u64> {
-        self.get().and_then(|job| job.cooldown())
-    }
-
     pub fn start(&self, state: Arc<State>, start: Start) -> std::result::Result<u64, ApiError> {
         let Start {
             owner,
@@ -198,13 +196,11 @@ impl Coordinator {
             progress,
         } = start;
         let mut slot = self.current.lock().map_err(|_| ApiError::internal())?;
-        if let Some(current) = &*slot {
-            if !current.done.load(Ordering::Acquire) {
-                return Err(ApiError::conflict("an-account-operation-is-already-active"));
-            }
-            if current.cooldown().is_some() {
-                return Err(ApiError::too_soon("local-account-start-cooldown"));
-            }
+        if slot
+            .as_ref()
+            .is_some_and(|current| !current.done.load(Ordering::Acquire))
+        {
+            return Err(ApiError::conflict("an-account-operation-is-already-active"));
         }
         let (stop, cancel) = watch::channel(false);
         let (reload, _) = watch::channel(0);
@@ -218,7 +214,6 @@ impl Coordinator {
             owner: AtomicU64::new(owner),
             verified: AtomicBool::new(false),
             room: room.map_or_else(OnceLock::new, OnceLock::from),
-            started: Instant::now(),
             started_at: super::timestamp(),
             profile_stamp,
             account_profile_stamp: OnceLock::new(),
@@ -286,15 +281,6 @@ impl Drop for Completion {
 }
 
 impl Job {
-    fn cooldown(&self) -> Option<u64> {
-        if !self.done.load(Ordering::Acquire) {
-            return None;
-        }
-        AUTH_DELAY
-            .checked_sub(self.started.elapsed())
-            .filter(|duration| !duration.is_zero())
-            .map(|duration| duration.as_secs() + u64::from(duration.subsec_nanos() > 0))
-    }
     pub(super) fn room(&self) -> Option<RoomId> {
         self.room.get().copied()
     }
@@ -431,8 +417,16 @@ impl Job {
         Ok(())
     }
 
-    pub fn registration(&self, owner: u64, accept: bool) -> std::result::Result<(), ApiError> {
+    pub fn registration(
+        &self,
+        owner: u64,
+        attempt: &str,
+        accept: bool,
+    ) -> std::result::Result<(), ApiError> {
         self.check_owner(owner)?;
+        if attempt.parse::<u64>().ok() != Some(self.id) {
+            return Err(ApiError::conflict("registration-attempt-changed"));
+        }
         self.details
             .lock()
             .map_err(|_| ApiError::internal())?
@@ -700,6 +694,14 @@ impl Job {
             self.progress.stage.get()
         };
         let (generation, heartbeat) = self.monitor.heartbeat_status();
+        let phase_seconds = |deadline: Option<tokio::time::Instant>| {
+            deadline.map(|value| {
+                let remaining = value.saturating_duration_since(tokio::time::Instant::now());
+                remaining.as_secs() + u64::from(remaining.subsec_nanos() > 0)
+            })
+        };
+        let owner = epoch == self.owner.load(Ordering::Acquire);
+
         json!({
             "generation": generation,
             "heartbeat": heartbeat.map(|entry| json!({
@@ -714,8 +716,10 @@ impl Job {
             "action": details.action, "outcome": details.outcome, "busy": details.busy,
             "server_status": details.server_status, "http_status": details.http_status,
             "denied_port": details.denied_port,
-            "owner": epoch == self.owner.load(Ordering::Acquire), "registration": epoch == self.owner.load(Ordering::Acquire) && details.registration.is_some(),
-            "challenge_available": epoch == self.owner.load(Ordering::Acquire) && details.challenge.is_some(),
+            "owner": owner, "registration": owner && details.registration.is_some(),
+            "registration_seconds": (owner && details.registration.is_some()).then(|| phase_seconds(details.registration_deadline)).flatten(),
+            "challenge_available": owner && details.challenge.is_some(),
+            "challenge_seconds": (owner && details.challenge.is_some()).then(|| phase_seconds(details.challenge_deadline)).flatten(),
             "running": self.active.load(Ordering::Acquire) && !self.done.load(Ordering::Acquire),
             "attested": self.attested.load(Ordering::Acquire),
             "runtime": &*runtime
@@ -1495,24 +1499,35 @@ impl RegistrationUi for Job {
     ) -> Pin<Box<dyn Future<Output = io::Result<bool>> + Send + '_>> {
         Box::pin(async move {
             let (sender, receiver) = oneshot::channel();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
             {
                 let mut shared = self.details.lock().map_err(|_| io::ErrorKind::Other)?;
                 shared.registration = Some(sender);
+                shared.registration_deadline = Some(deadline);
                 shared.phase = "awaiting-device-approval";
+                shared.updated_at = super::timestamp();
             }
             let outcome = tokio::select! {biased;
                 _ = crate::live::wait_cancel(&mut cancel) => Err(io::ErrorKind::Interrupted.into()),
-                result = tokio::time::timeout(Duration::from_secs(90), receiver) => result
-                    .map_err(|_|io::ErrorKind::TimedOut)?.map_err(|_|io::ErrorKind::Interrupted.into()),
+                _ = tokio::time::sleep_until(deadline) => Err(io::ErrorKind::TimedOut.into()),
+                result = receiver => result.map_err(|_|io::ErrorKind::Interrupted.into()),
             };
             if let Ok(mut shared) = self.details.lock() {
                 shared.registration.take();
+                shared.registration_deadline = None;
+            }
+            if matches!(outcome, Ok(true)) {
+                self.phase("requesting-device-code");
             }
             outcome
         })
     }
 
     fn challenge(&self, code: &str) -> io::Result<()> {
+        self.challenge_with_window(code, Duration::ZERO)
+    }
+
+    fn challenge_with_window(&self, code: &str, window: Duration) -> io::Result<()> {
         if code.is_empty()
             || code.len() > 128
             || !code.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
@@ -1520,16 +1535,19 @@ impl RegistrationUi for Job {
         {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        self.details
-            .lock()
-            .map_err(|_| io::ErrorKind::Other)?
-            .challenge = Some(Zeroizing::new(code.to_owned()));
+        let mut details = self.details.lock().map_err(|_| io::ErrorKind::Other)?;
+        details.challenge = Some(Zeroizing::new(code.to_owned()));
+        details.challenge_deadline =
+            (!window.is_zero()).then(|| tokio::time::Instant::now() + window);
+        details.phase = "awaiting-device-confirmation";
+        details.updated_at = super::timestamp();
         Ok(())
     }
 
     fn clear_challenge(&self) {
         if let Ok(mut details) = self.details.lock() {
             details.challenge.take();
+            details.challenge_deadline = None;
         }
     }
 }

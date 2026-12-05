@@ -134,7 +134,7 @@ async fn command(
             let state = state.clone();
             tokio::task::spawn_blocking(move || super::validate_profile(&state)).await?.to_string()
         }
-        (Command::Account, "login", _) => return Err("authorize KakaoTalk in the browser. The running console never accepts account credentials.".into()),
+        (Command::Account, "login", _) => return Err("authorize KakaoTalk or review a provider restriction on the browser Account page. Use sculk account recovery status for diagnostics. The running console never accepts account credentials.".into()),
         (Command::Password, "status", []) => super::password::status_text(!state.admin.bootstrap_required()).into(),
         (Command::Password, "set", []) if !state.admin.bootstrap_required() => {
             "Use Settings → Administrator password in the browser. If locked out, use sculk password reset in this private console.".into()

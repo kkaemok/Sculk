@@ -1,5 +1,25 @@
 # Verification record
 
+## v0.3.1 authentication regression checks
+
+The history comparison covers the original browser registration implementation
+(`2f80510`), pre-stability account lifecycle changes (`8ef7d7f`, `f4de081`),
+the durable admission change (`393e3b0`), separation of LOGINLIST diagnostics
+(`dcc9d7b`) and the published panel redesign (`v0.3.0`). The 90-second
+browser consent timer predates the redesign. The saved Tablet preset fields
+and existing device path survived those changes in source and the Egg’s
+volume-preserving tests. That history cannot establish which device file or
+provider state an individual server used.
+
+Loopback fixtures cover the two approval windows and a provider-shortened
+poll deadline. Tests verify that an ordinary rejection remains diagnostic,
+manual submissions are independent of the previous local quota, explicit
+revocation survives restart, and an owner’s reviewed admission cannot be used
+twice. Browser fixtures check the current error, the historical code, the
+manual recovery control and the absence of automatic resubmission. These
+checks use synthetic credentials and local fixtures.
+
+
 ## Pre-merge session review — 2026-12-03
 
 | Offline check | Result |

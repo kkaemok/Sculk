@@ -205,11 +205,24 @@
             <label><span data-i="accountPassword">KakaoTalk password</span><span class="password-field"><input name="password" type="password" required maxlength="1024" autocomplete="current-password"><button type="button" id="show-password" aria-pressed="false">Show</button></span></label>
           </div>
           <label class="check"><input name="account_approved" type="checkbox" required><span data-i="approveAccount">I authorize access to my configured account.</span></label>
+          <div class="note recovery-note" id="account-recovery-review" hidden>
+            <p id="account-recovery-hint" data-i="recoveryHelp">Review the recorded reason and resolve it in the official KakaoTalk app before authorizing another attempt.</p>
+            <label class="check"><input name="recovery_approved" type="checkbox" aria-describedby="account-recovery-hint"><span data-i="recoveryConsent">I resolved the issue in the official app and authorize one manual authentication attempt with the existing device.</span></label>
+          </div>
+          <p class="muted" id="login-disabled-reason" hidden></p>
           <p class="muted" id="account-room-note"></p>
           <p class="muted" id="connection-note"></p>
           <button type="button" id="reset-room" hidden data-i="resetRoom">Reset legacy compatibility test room</button>
           <div class="actions"><button class="primary" type="submit" data-i="connect">Authenticate</button><button type="button" id="cancel" data-i="stop">Disconnect account</button></div>
         </form>
+      <section class="registration-panel" id="registration" hidden>
+        <div class="panelhead"><h2 data-i="registerTitle">Device registration</h2></div><div class="fields">
+          <p id="registration-step" role="status"></p>
+          <p id="registration-window" class="muted"></p>
+          <p class="muted" data-i="registrationOfficial">If KakaoTalk asks you to log out another device, review your devices in the official app. Sculk cannot authorize that step.</p>
+        <div class="actions" id="registration-actions"><button class="primary" id="register-yes" data-i="register">Authorize registration</button><button id="register-no" data-i="decline">Decline</button></div>
+        <output id="challenge" class="code" hidden></output>
+      </div></section>
       <details class="account-advanced" id="advanced-connection">
         <summary data-i="advancedConnection">Advanced connection settings</summary>
         <div class="fields"><p class="muted" data-i="trustHelp">Optional manual configuration. Basic login offers a pinned public-source reference preset with separate consent. Its current live validity is unverified. Use custom settings only if needed.</p>
@@ -256,12 +269,6 @@
       </section>
           </div>
         </div>
-      <section class="panel supplemental" id="registration" hidden>
-        <div class="panelhead"><h2 data-i="registerTitle">Device registration</h2></div><div class="fields">
-        <p data-i="registerInfo">Confirm only for your authorized device. Enter the code in the official KakaoTalk app when prompted.</p>
-        <div class="actions" id="registration-actions"><button class="primary" id="register-yes" data-i="register">Authorize registration</button><button id="register-no" data-i="decline">Decline</button></div>
-        <output id="challenge" class="code" hidden></output>
-      </div></section>
       </section>
       <section id="configuration" class="view" hidden>
         <div class="heading">

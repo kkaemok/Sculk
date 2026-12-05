@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.3.1
+
+- Remove the panel’s KakaoTalk login cooldown and the rolling manual account
+  admission quota. Preserve account locks and a separate, finite automatic
+  reconnect budget.
+- Make historical local latches and ordinary credential failures diagnostic.
+  Require a distinct owner review for explicit provider restrictions, and
+  preserve the original restriction until LOGINLIST verifies recovery.
+- Show device consent and official-app confirmation separately, and require
+  restoration of the original identity when an existing browser profile or
+  recovery record survives a migration without that identity.
+
 ## v0.3.0
 
 - Redesign the embedded web panel around Overview, Console, Rooms, Scripts,

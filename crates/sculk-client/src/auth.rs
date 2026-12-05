@@ -140,6 +140,9 @@ impl DeviceIdentity {
                             file.write_all(uuid.as_bytes())
                                 .map_err(|_| Error::Storage)?;
                             file.sync_all().map_err(|_| Error::Storage)?;
+                            fs::File::open(path.parent().ok_or(Error::Storage)?)
+                                .and_then(|directory| directory.sync_all())
+                                .map_err(|_| Error::Storage)?;
                             Self::from_uuid(uuid)
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -732,6 +735,12 @@ impl Provider {
         }.await;
         self.finish(guard, result, State::AwaitingDeviceConfirmation)
     }
+    /// Time left before the challenge's currently known upper bound.
+    pub fn challenge_remaining(&self) -> Option<Duration> {
+        self.challenge_deadline
+            .map(|deadline| deadline.saturating_duration_since(Instant::now()))
+    }
+
     /// Poll documented registration status while the user confirms on the real
     /// device. Only -100 with a valid server interval permits another poll.
     /// Rejection is terminal. This never solves or bypasses a challenge.
@@ -746,33 +755,52 @@ impl Provider {
         }
         validate_input(email, password)?;
         self.bind_email(email)?;
-        let deadline = self.challenge_deadline.ok_or(Error::State)?;
+        let mut deadline = self.challenge_deadline.ok_or(Error::State)?;
         let guard = self.begin(State::Registering);
         let operation_cancel = cancel.clone();
         let operation = async {
-            for _ in 0..self.limits.registration_polls {
+            for attempt in 0..self.limits.registration_polls {
+                if Instant::now() >= deadline {
+                    return Err(Error::Timeout);
+                }
                 let body = serde_json::json!({"email":email,"password":password,"device":{"uuid":self.device_uuid()}});
-                let reply = self
-                    .send(
-                        self.client
-                            .post(format!("{}passcodeLogin/registerDevice", self.base))
-                            .headers(self.headers(email)?)
-                            .header("Content-Type", "application/json; charset=utf-8")
-                            .json(&body),
-                        operation_cancel.clone(),
-                    )
-                    .await?;
+                let request = self
+                    .client
+                    .post(format!("{}passcodeLogin/registerDevice", self.base))
+                    .headers(self.headers(email)?)
+                    .header("Content-Type", "application/json; charset=utf-8")
+                    .json(&body);
+                let reply =
+                    tokio::time::timeout_at(deadline, self.send(request, operation_cancel.clone()))
+                        .await
+                        .map_err(|_| Error::Timeout)??;
+                // timeout_at may poll the request before observing a simultaneous
+                // timer. A late success cannot authorize a follow-up login.
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(Error::Timeout);
+                }
                 match reply.status.ok_or(Error::Response)? {
                     0 => return Ok(()),
                     -100 => {
-                        if reply.remaining == Some(0) {
-                            return Err(Error::Expired);
+                        if let Some(remaining) = reply.remaining {
+                            if remaining == 0 {
+                                return Err(Error::Expired);
+                            }
+                            deadline = deadline.min(now + Duration::from_secs(remaining.min(300)));
                         }
                         let interval = reply
                             .interval
                             .filter(|n| (1..=30).contains(n))
                             .ok_or(Error::Response)?;
-                        tokio::time::sleep(Duration::from_secs(interval)).await;
+                        if attempt + 1 == self.limits.registration_polls {
+                            return Err(Error::Timeout);
+                        }
+                        let next = now + Duration::from_secs(interval);
+                        tokio::time::sleep_until(next.min(deadline)).await;
+                        if Instant::now() >= deadline {
+                            return Err(Error::Timeout);
+                        }
                     }
                     code => return Err(Error::Rejected(code)),
                 }
@@ -781,7 +809,6 @@ impl Provider {
         };
         let result = tokio::select! {biased;
             _=crate::recovery::cancelled(&mut cancel)=>Err(Error::Cancelled),
-            _=tokio::time::sleep_until(deadline)=>Err(Error::Timeout),
             result=operation=>result,
         };
         self.finish(guard, result, State::Registered)

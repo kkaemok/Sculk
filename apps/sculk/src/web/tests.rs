@@ -169,7 +169,7 @@ async fn account_reports_recovery_before_start_without_mutating_legacy_ledger() 
     assert_eq!(preflight.code, 429);
     assert_eq!(preflight.value["error"], "network-preflight-cooldown");
 
-    let ledger = br#"{"passwords":[100],"connections":[101,102],"intervention":"protocol"}"#;
+    let ledger = br#"{"passwords":[100],"connections":[101,102],"intervention":"revoked"}"#;
     fixture
         .state
         .files
@@ -195,12 +195,12 @@ async fn account_reports_recovery_before_start_without_mutating_legacy_ledger() 
     }
     let report = fixture.http("/api/account/status", None, &headers).await;
     assert_eq!(report.value["operation"], Value::Null);
-    assert_eq!(report.value["start_cooldown_seconds"], Value::Null);
+    assert_eq!(report.value.get("start_cooldown_seconds"), None);
     assert_eq!(
         report.value["request"]["outcome"],
         "local-recovery-intervention-required"
     );
-    assert_eq!(report.value["recovery"]["intervention"], "protocol");
+    assert_eq!(report.value["recovery"]["intervention"], "revoked");
     assert_eq!(report.value["recovery"]["origin"], Value::Null);
     assert_eq!(
         report.value["recovery"]["passwords"]["recorded_at"],
@@ -216,7 +216,7 @@ async fn account_reports_recovery_before_start_without_mutating_legacy_ledger() 
     );
     assert_eq!(
         report.value["recovery"]["official_account_verification_required"],
-        false
+        true
     );
     assert!(!report.value.to_string().contains("fixture@example.invalid"));
     assert!(!report.value.to_string().contains("synthetic-only"));
@@ -925,5 +925,54 @@ async fn browser_console_uses_shared_commands_without_capturing_private_input() 
     let export = fixture.http("/api/diagnostics", None, &headers).await;
     assert_eq!(export.value["activity"][0]["outcome"], "passed");
     assert!(!export.value.to_string().contains("never-record-this"));
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn original_device_is_required_when_history_survives_reinstallation() {
+    let fixture = Fixture::open().await;
+    let (cookie, csrf, origin) = fixture.setup().await;
+    let headers = [
+        ("Origin", origin.as_str()),
+        ("Cookie", cookie.as_str()),
+        ("X-Sculk-Csrf", csrf.as_str()),
+    ];
+    let saved = fixture
+        .http(
+            "/api/profile/reference",
+            Some(json!({"email":"fixture@example.invalid","confirm":true})),
+            &headers,
+        )
+        .await;
+    assert_eq!(saved.value["ok"], true);
+    let ledger = br#"{"passwords":[100],"connections":[101],"intervention":"budget"}"#;
+    fixture
+        .state
+        .files
+        .private
+        .atomic("device.recovery.json", ledger, false)
+        .unwrap();
+    let profile = fixture.http("/api/profile", None, &headers).await;
+    assert_eq!(profile.value["original_identity_missing"], true);
+    let body = json!({"email":"fixture@example.invalid","password":"synthetic-only","room":"","account_approved":true,"room_approved":false});
+    for _ in 0..2 {
+        let response = fixture
+            .http("/api/account/start", Some(body.clone()), &headers)
+            .await;
+        assert_eq!(response.value["error"], "original-device-identity-required");
+    }
+    let diagnostics = fixture.http("/api/account/status", None, &headers).await;
+    assert_eq!(diagnostics.value["recovery"]["state"], "available");
+    assert!(diagnostics.value["operation"].is_null());
+    assert!(!fixture.state.files.private.exists("device").unwrap());
+    assert_eq!(
+        fixture
+            .state
+            .files
+            .private
+            .read("device.recovery.json", 4096)
+            .unwrap(),
+        ledger
+    );
     fixture.finish().await;
 }

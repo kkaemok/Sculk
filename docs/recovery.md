@@ -52,41 +52,47 @@ a profile or endpoint policy during recovery. See [credential lifetime](authenti
 
 ### Operator intervention and restart
 
-The owner checks a private `<device_file>.recovery.json` before submitting a
-password or opening a LOCO sequence. For that configured device there can be at
-most three password submissions and five connection attempts in a rolling hour,
-including the first. The ledger reserves an attempt after local validation and
-before potential network submission. It retains ambiguous attempts. Hitting the
-limit opens the circuit on the next attempted admission. Provider rejection,
-explicit revocation, terminal protocol errors and rejected or ambiguous renewal
-also open it. Ordinary local configuration errors, cancellation and pre-LOGINLIST
-transport timeouts do not latch a new protocol restriction. A timeout or
-interruption after the LOGINLIST write begins remains an ambiguous terminal
-outcome. No process restart clears a latched decision. For newly recorded
-restrictions, the file retains the first reason, stage, timestamp and any typed
-provider code. Older records still show their original reason and attempt
-timestamps. Missing origin fields remain unavailable. Failed or unsafe writes stop
-admission. Systemd retains `Restart=no`. Hosting-panel restarts require explicit
-account approval, and neither supervisor should retry rejected authentication.
+Manual account authentication has no Sculk cooldown or hourly attempt quota.
+The account and device locks still allow one owner at a time. Sculk never
+automatically retries rejected credentials. Automatic transport reconnection
+has a separate limit of five attempts per explicitly authorized account
+session, including across briefly successful reconnects. A stopped account
+requires another explicit owner authorization.
 
-After an intervention, stop Sculk, investigate the sanitized status, and resolve
-any provider restriction through the official account workflow. Keep the private
-ledger for diagnosis. Once the operator has verified that another attempt is
-appropriate, archive that ledger from beside the configured device file while
-Sculk is stopped and give a fresh approval. Leave room checkpoints and write
-fences in place. Restoring an older deployment must retain current private state.
-Account ownership locks coordinate one Unix user in a shared temporary-directory
-namespace and the device lock coordinates processes sharing the same device file,
-including the standard service installation. Cross-host replicas or separate
-namespace/device combinations require operational single-owner coordination.
-The ledger does not contain credentials. Account reauthorization after a host
-restart is explicit because the in-memory credentials are gone.
+Use **Account** or the read-only command `sculk account recovery status` to
+review the current request and earlier failures. A historic local budget,
+transport error, code 12, or generic provider rejection remains visible and
+does not block a new manual login. Code 12 is described as password mismatch
+by a historical public implementation. The code alone does not establish a
+device limit or account suspension. [KiwiTalk status table](https://github.com/KiwiTalk/KiwiTalk/blob/4e565ca6bfff72f6085f1b0a4a767558c78ff450/backend/crates/talk-api-internal/src/auth/status.rs)
 
-The Account page and hosting console expose the same read-only diagnostics.
-Use `sculk account status` for the account operation and local cooldowns, and
-`sculk account recovery status` for the durable record. The standalone recovery
-command accepts an optional private profile path. Reads do not spend attempts,
-create an identity, print paths or credentials, or contact the provider.
+For an explicit provider restriction or revocation:
+
+1. Use the official KakaoTalk app to inspect the account and registered devices.
+   Resolve any verification, sign-out or waiting requirement there. If the app
+   still shows a restriction, complete the provider’s process before retrying.
+2. Keep the original device identity and its connection profile. In the web
+   Account page, check the recovery acknowledgment and submit one manual
+   authentication with your credentials and normal account consent. In the
+   private interactive CLI, use the normal login command and type `recover`
+   when asked to confirm official-app recovery. The hosting console can show
+   the report and directs credential entry to the browser.
+3. A failed or cancelled attempt retains the restriction. After Sculk verifies
+   the same account through LOGINLIST, it archives the restriction and releases
+   the local gate. No automatic attempt follows a rejection.
+
+The private `<device_file>.recovery.json` retains the three most recent password
+submissions and five most recent connection submissions for diagnosis. These
+counts do not limit manual login. `<device_file>.recovery-review.json` retains
+the last eight recorded failure outcomes and last eight verified reviews, with
+stage, time and available numeric codes. Back up both along with the original
+device file. Neither contains credentials. These files should not be deleted
+or edited to recover access. The primary ledger remains readable by older
+versions. Older binaries may still apply their former admission policy.
+
+Systemd retains `Restart=no`. Process restarts do not resubmit credentials or
+dismiss provider restrictions. Session ownership stays tied to the configured
+device and account. Cross-host replicas need separate single-owner coordination.
 
 `credential-expiry=local-cap` identifies the credential age policy. It does not
 prove expiration or provider rejection. A block at password admission means no

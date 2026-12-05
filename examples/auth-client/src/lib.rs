@@ -10,7 +10,7 @@ pub use diagnostics::{Milestones, Progress, Stage};
 pub use owner::{
     browser_attestation, browser_configuration, browser_profile, permit_service, preflight,
     recovery_status, signal_channel, AccountState, Approved, Authorized, ConfigurationIssues,
-    Prepared, RegistrationUi,
+    Prepared, RegistrationDecision, RegistrationUi,
 };
 use sculk_client::{
     auth,
@@ -249,6 +249,9 @@ pub fn failure_category(error: &Failure) -> &'static str {
             sculk_client::ShutdownError::Cancelled => "cancelled",
         };
     }
+    if let Some(error) = error.downcast_ref::<RegistrationDecision>() {
+        return error.category();
+    }
     if let Some(error) = error.downcast_ref::<auth::Error>() {
         return match error {
             auth::Error::InvalidCredentials(_) => "credentials-rejected",
@@ -257,6 +260,7 @@ pub fn failure_category(error: &Failure) -> &'static str {
             auth::Error::Transport => "http-transport-or-tls",
             auth::Error::Response => "invalid-http-response",
             auth::Error::Timeout => "timeout",
+            auth::Error::Expired => "credential-expired",
             auth::Error::Cancelled => "cancelled",
             auth::Error::AccountMismatch => "account-mismatch",
             _ => "authentication-state-or-configuration",

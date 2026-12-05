@@ -21,7 +21,6 @@ fn fixture_with_room(room: Option<RoomId>) -> (Arc<Job>, mpsc::Receiver<Queued>)
             owner: AtomicU64::new(7),
             verified: AtomicBool::new(false),
             room: room.map_or_else(OnceLock::new, OnceLock::from),
-            started: Instant::now(),
             started_at: super::super::timestamp(),
             profile_stamp: [0; 32],
             account_profile_stamp: OnceLock::new(),
@@ -91,10 +90,10 @@ async fn browser_registration_is_private_single_use_and_cancellable() {
     tokio::select! { _=&mut waiting=>panic!("registration must pause"), _=tokio::task::yield_now()=>{} }
     assert_eq!(job.status(7)["phase"], "awaiting-device-approval");
     assert!(!job.status(8)["registration"].as_bool().unwrap());
-    assert!(job.registration(8, true).is_err());
-    job.registration(7, true).unwrap();
+    assert!(job.registration(8, "1", true).is_err());
+    job.registration(7, "1", true).unwrap();
     assert!(waiting.await.unwrap());
-    assert!(job.registration(7, true).is_err());
+    assert!(job.registration(7, "1", true).is_err());
     job.challenge("Synthetic-Code-42").unwrap();
     assert_eq!(
         job.private_status(7).unwrap()["challenge"],
@@ -115,7 +114,26 @@ async fn browser_registration_is_private_single_use_and_cancellable() {
         waiting.await.unwrap_err().kind(),
         io::ErrorKind::Interrupted
     );
-    assert!(job.registration(7, true).is_err());
+    assert!(job.registration(7, "1", true).is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn browser_consent_expires_at_90_seconds_and_removes_the_pending_decision() {
+    let (job, _) = fixture();
+    let (_stop, cancel) = watch::channel(false);
+    let waiting = job.approve(cancel);
+    tokio::pin!(waiting);
+    tokio::select! { _=&mut waiting=>panic!("registration must pause"), _=tokio::task::yield_now()=>{} }
+    assert_eq!(job.status(7)["registration_seconds"], 90);
+    assert!(job.status(8)["registration_seconds"].is_null());
+    assert!(job.registration(7, "2", true).is_err());
+    tokio::time::advance(Duration::from_secs(89)).await;
+    assert_eq!(job.status(7)["registration_seconds"], 1);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert_eq!(waiting.await.unwrap_err().kind(), io::ErrorKind::TimedOut);
+    assert_eq!(job.status(7)["registration"], false);
+    assert!(job.status(7)["registration_seconds"].is_null());
+    assert!(job.registration(7, "1", true).is_err());
 }
 
 #[tokio::test]

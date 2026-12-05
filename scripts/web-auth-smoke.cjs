@@ -62,7 +62,7 @@ async function main() {
       posts++;
       await delayed;
       await route.fulfill({
-        status:429, json:{error:baseline ? "retry-after-cooldown" : "local-account-start-cooldown"}
+        status:baseline ? 429 : 400, json:{error:baseline ? "retry-after-cooldown" : "configured-account-mismatch"}
       });
     });
     const form = page.locator("#account");
@@ -87,10 +87,11 @@ async function main() {
       await page.getByText("Too many attempts. Wait before trying again.",{exact:true}).waitFor();
       assert.equal(await page.locator("#account-status").count(),0);
     } else {
-      await page.locator("#account-status-message").filter({hasText:/local interval/}).waitFor();
+      await page.locator("#account-status-message").filter({hasText:/bound to the saved profile/}).waitFor();
       assert.equal(posts,1);
+      assert.equal(await form.locator('button[type="submit"]').isDisabled(),false);
       await page.waitForTimeout(4550);
-      assert.match(await page.locator("#account-status-message").textContent(), /local interval/);
+      assert.match(await page.locator("#account-status-message").textContent(), /bound to the saved profile/);
       assert.equal(await form.locator('[name="password"]').inputValue(),"");
       // A transport error is ambiguous to the browser. It polls status and
       // never automatically submits the previous password.
@@ -114,6 +115,16 @@ async function main() {
       await page.locator('[data-view="authentication"]').click();
       await page.locator("#account-status-message").filter({hasText:/provider returned HTTP 429/}).waitFor();
       await page.unroute("**/api/account/status");
+      await page.route("**/api/account/status",route => route.fulfill({json:{
+        operation:{phase:"reauthorization-required",pending:false,stage:"https-authentication",
+          server_status:12,outcome:"credentials-rejected",loginlist_submission:"not-submitted"},
+        recovery:{state:"available",intervention:"rejected"}
+      }}));
+      await page.locator("#account-status-refresh").click();
+      await page.locator("#account-status-message").filter({hasText:/provider rejected the supplied credentials/}).waitFor();
+      assert.equal(await form.locator('button[type="submit"]').isDisabled(),false);
+      assert.match(await page.locator("#account-status-details").textContent(), /Not submitted/);
+      await page.unroute("**/api/account/status");
     }
     await page.unroute("**/api/account/start");
 
@@ -121,7 +132,7 @@ async function main() {
       let registration = true, challenge = false, approvals = 0, selectedRoom = null;
       const room = {id:"9007199254740993",name:"테스트 room",type:"open",member_count:12};
       const operation = () => ({phase:registration ? "awaiting-device-approval" : challenge ? "connecting" : "awaiting-room-selection",
-        pending:true,owner:true,busy:false,registration,challenge_available:challenge,milestones:{},runtime:{}});
+        pending:true,owner:true,busy:false,attempt_id:"1",registration,registration_seconds:registration ? 90 : null,challenge_available:challenge,challenge_seconds:challenge ? 75 : null,milestones:{},runtime:{}});
       const statusStub = route => route.fulfill({json:{operation:operation(),uptime_seconds:1,rss_kib:null,room_limit:9}});
       const accountStub = route => route.fulfill({json:{operation:operation(),recovery:{state:"available"}}});
       const privateStub = route => route.fulfill({json:{challenge:challenge ? "042001" : null,rooms:{rooms:[room],complete:false}}});
@@ -129,7 +140,7 @@ async function main() {
       await page.route("**/api/account/status",accountStub);
       await page.route("**/api/private",privateStub);
       await page.route("**/api/account/register",route => {
-        assert.equal(route.request().postDataJSON().confirm,true);
+        assert.deepEqual(route.request().postDataJSON(),{confirm:true,attempt_id:"1"});
         approvals++; registration = false; challenge = true;
         return route.fulfill({json:{ok:true}});
       });
@@ -141,9 +152,11 @@ async function main() {
       });
       await page.reload();
       await page.locator('[data-view="authentication"]').click();
+      await page.locator("#registration-window").getByText(/Panel consent time remaining.*90 s/).waitFor();
       await page.locator("#register-yes").click();
       await page.locator("#challenge").getByText("042001",{exact:true}).waitFor();
       assert.equal(approvals,1);
+      await page.locator("#registration-window").getByText(/Confirmation window.*75 s/).waitFor();
       challenge = false;
       await page.locator('[data-view="rooms"]').click();
       await page.locator("#room-selection-count").getByText("Selected 0 / 9",{exact:true}).waitFor();
@@ -164,10 +177,11 @@ async function main() {
 
     const now = Math.floor(Date.now()/1000);
     const ledger = JSON.stringify({passwords:[now-60],connections:[now-45],intervention:"rejected",
-      origin:{stage:"loginlist",recorded_at:now-40,budget:null,server_status:-329,http_status:null}});
+      origin:{stage:"https-authentication",recorded_at:now-40,budget:null,server_status:-997,http_status:null}});
     // The baseline knows only the legacy record format.
     const diskRecord = baseline ? JSON.stringify({passwords:[now-60],connections:[now-45],intervention:"rejected"}) : ledger;
     const ledgerPath = path.join(root,"private","device.recovery.json");
+    await fs.writeFile(path.join(root,"private","device"),"a".repeat(64),{mode:0o600});
     await fs.writeFile(ledgerPath,diskRecord,{mode:0o600});
     await page.reload();
     await page.locator('[data-view="authentication"]').click();
@@ -185,13 +199,13 @@ async function main() {
     } else {
       await page.locator("#account-status-message").filter({hasText:/saved recovery record/}).waitFor();
       const details = await page.locator("#account-status-details").textContent();
-      for (const expected of ["rejected","loginlist","-329","1 / 3","1 / 5","official app"]) {
+      for (const expected of ["rejected","https-authentication","-997","1 recently recorded","official app"]) {
         assert.ok(details.includes(expected), "missing recovery evidence: " + expected);
       }
       await page.route("**/api/account/status",route => route.abort("timedout"));
       await page.locator("#account-status-refresh").click();
       await page.locator("#account-status-stale").waitFor();
-      assert.match(await page.locator("#account-status-details").textContent(),/-329/);
+      assert.match(await page.locator("#account-status-details").textContent(),/-997/);
       await page.unroute("**/api/account/status");
       await page.locator("#account-status-refresh").click();
       await page.locator("#account-status-stale").waitFor({state:"hidden"});
@@ -233,8 +247,26 @@ async function main() {
         });
         server.stdin.write("sculk account status\nsculk account recovery status\n");
       });
-      assert.equal(reports[0].recovery.origin.server_status,-329);
+      assert.equal(reports[0].recovery.origin.server_status,-997);
       assert.equal(reports[1].official_account_verification_required,true);
+      let reviewed = 0;
+      await page.route("**/api/account/start",route => {
+        const request = route.request().postDataJSON();
+        assert.match(request.recovery_review,/^[a-f0-9]{64}$/);
+        assert.equal(request.account_approved,true);
+        reviewed++;
+        // Terminate at the browser boundary; the fixture never sends provider credentials.
+        return route.fulfill({status:409,json:{error:"recovery-record-changed"}});
+      });
+      await form.locator('[name="password"]').fill("synthetic-reviewed-only");
+      await form.locator('[name="account_approved"]').check();
+      assert.equal(await form.locator('button[type="submit"]').isDisabled(),true);
+      await form.locator('[name="recovery_approved"]').check();
+      await form.locator('button[type="submit"]').click();
+      await page.waitForFunction(() => !document.querySelector('#account [name="recovery_approved"]').checked);
+      assert.equal(reviewed,1);
+      assert.equal(await form.locator('[name="password"]').inputValue(),"");
+      await page.unroute("**/api/account/start");
       await page.setViewportSize({width:390,height:844});
       const dimensions = await page.evaluate(() => ({
         width:document.documentElement.scrollWidth,
@@ -243,7 +275,7 @@ async function main() {
           .slice(0,8).map(node => node.id || node.className || node.tagName)
       }));
       assert.ok(dimensions.width <= 391, JSON.stringify(dimensions));
-      console.log("Account browser checks passed: duplicate suppression, persistent errors, timeout, recovery origin and offline font.");
+      console.log("Account browser checks passed: duplicate suppression, manual retry, separate approval windows, provider review, persistent history and offline font.");
     }
     assert.equal(await fs.readFile(ledgerPath,"utf8"),diskRecord);
     assert.deepEqual(errors,[]);

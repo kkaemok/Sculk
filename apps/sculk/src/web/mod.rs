@@ -285,6 +285,7 @@ struct StartBody {
     room: String,
     account_approved: bool,
     room_approved: bool,
+    recovery_review: Option<String>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -689,12 +690,20 @@ async fn route(state: Arc<State>, request: Request) -> Api<Response> {
         }
         "/api/account/cancel" => {
             confirm(parse(request).await?)?;
-            job(&state)?.cancel();
+            let job = job(&state)?;
+            job.check_controller(Controller::Browser(user.epoch))?;
+            job.cancel();
             json!({"stopping":true})
         }
         "/api/account/register" => {
-            let input: Confirm = parse(request).await?;
-            job(&state)?.registration(user.epoch, input.confirm)?;
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Register {
+                confirm: bool,
+                attempt_id: String,
+            }
+            let input: Register = parse(request).await?;
+            job(&state)?.registration(user.epoch, &input.attempt_id, input.confirm)?;
             json!({"ok":true})
         }
         "/api/rooms/list" | "/api/rooms/members" | "/api/test/receive" => {
@@ -996,8 +1005,21 @@ fn start_account(state: &Arc<State>, epoch: u64, input: StartBody) -> Api<u64> {
     {
         return Err(ApiError::conflict("preflight-in-progress"));
     }
-    if account_recovery(state)["state"] == "blocked" {
-        return Err(ApiError::conflict("local-recovery-intervention-required"));
+    let recovery = account_recovery(state);
+    if recovery["state"] == "unavailable" {
+        return Err(ApiError::conflict("recovery-storage-unavailable"));
+    }
+    let requested_review = input.recovery_review.as_deref();
+    if recovery["state"] == "blocked" {
+        let revision = recovery["review_revision"].as_str();
+        if requested_review.is_none() {
+            return Err(ApiError::conflict("local-recovery-intervention-required"));
+        }
+        if requested_review != revision {
+            return Err(ApiError::conflict("recovery-record-changed"));
+        }
+    } else if requested_review.is_some() {
+        return Err(ApiError::conflict("recovery-record-changed"));
     }
     let room = if input.room.is_empty() {
         None
@@ -1024,12 +1046,18 @@ fn start_account(state: &Arc<State>, epoch: u64, input: StartBody) -> Api<u64> {
         room.is_some(),
     )
     .map_err(|_| ApiError::unavailable("profile-validation-required"))?;
+    if prepared.browser_identity_missing() {
+        return Err(ApiError::conflict("original-device-identity-required"));
+    }
     if !prepared.matches_account(&input.email) {
         return Err(ApiError::bad("configured-account-mismatch"));
     }
-    let approved = prepared
+    let mut approved = prepared
         .permit_confirmed_browser(&input.email, input.password, room)
         .map_err(|_| ApiError::bad("invalid-account-submission"))?;
+    if let Some(revision) = input.recovery_review {
+        approved = approved.with_recovery_review(revision);
+    }
     if !state.admin.active(epoch) {
         return Err(ApiError::denied());
     }
@@ -1092,7 +1120,6 @@ fn account_report(state: &State, epoch: u64) -> Value {
     }));
     json!({
         "operation":state.coordinator.get().map(|job|job.status(epoch)),
-        "start_cooldown_seconds":state.coordinator.cooldown(),
         "request":state.account_request.lock().ok().and_then(|request|*request),
         "recovery":account_recovery(state),
         "preflight":preflight,
@@ -1434,9 +1461,14 @@ fn profile_view(state: &State) -> Api {
     let path = state.files.private_path.join(PROFILE);
     let profile = sculk_auth_client::browser_profile(&path)
         .map_err(|_| ApiError::unavailable("private-profile-unavailable"))?;
-    let identity = Prepared::load_web(&path, &Progress::default(), false)
-        .is_ok_and(|prepared| prepared.has_device_identity());
-    Ok(json!({"profile":profile,"device_identity_present":identity,"room_ids":room_ids}))
+    let prepared = Prepared::load_web(&path, &Progress::default(), false).ok();
+    let identity = prepared.as_ref().is_some_and(Prepared::has_device_identity);
+    let missing = prepared
+        .as_ref()
+        .is_some_and(Prepared::browser_identity_missing);
+    Ok(json!({
+        "profile":profile,"device_identity_present":identity,"original_identity_missing":missing,"room_ids":room_ids,
+    }))
 }
 fn validate_profile(state: &State) -> Value {
     let progress = Progress::default();

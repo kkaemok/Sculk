@@ -208,3 +208,8 @@ tr:last-child td{border-bottom:0}
   th,td{padding:10px 9px}
   .roomicon{display:none}
 }
+
+.registration-panel{border-top:1px solid var(--line)}
+.recovery-note{margin:0}
+.recovery-note .check{margin-top:8px}
+#login-disabled-reason{font-size:11px}
