@@ -103,8 +103,11 @@ jobs:
             '
       - name: Verify account diagnostics through Egg stdin
         run: python3 scripts/hydrodactyl-account-smoke.py "dist/sculk-linux-$ARCH" --image "$RUNTIME_IMAGE"
-      - name: Install, migrate and update the exported Egg in native Debian
-        run: python3 scripts/hydrodactyl-install-smoke.py "dist/sculk-linux-$ARCH" --runtime-image "$RUNTIME_IMAGE"
+      - name: Verify the exported Egg and Wings volume ownership handoff in native Debian
+        run: |
+          scripts/build-wings-permissions-fixture.sh "$RUNNER_TEMP/wings-permissions"
+          python3 scripts/hydrodactyl-install-smoke.py "dist/sculk-linux-$ARCH" \
+            --runtime-image "$RUNTIME_IMAGE" --wings-permissions "$RUNNER_TEMP/wings-permissions"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: sculk-${{ github.run_attempt }}-linux-${{ matrix.arch }}

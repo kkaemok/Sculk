@@ -48,7 +48,7 @@ HTTPS reverse proxy is required for remote use.
 The Hydrodactyl/Pterodactyl Egg downloads a verified native x86-64 or AArch64
 binary from GitHub Releases. The Egg installs the latest stable release by default and starts with `bash start.sh`.
 Use `sculk version` to see the installed release and its build identity, or
-pin a published stable version with `SCULK_VERSION=v0.2.0`.
+pin a published stable version with `SCULK_VERSION=v0.3.0`.
 [Web deployment](docs/web.md) · [Hydrodactyl and Korean setup](deploy/hydrodactyl/README.md) ·
 [Importable Egg](deploy/hydrodactyl/egg-sculk.json).
 

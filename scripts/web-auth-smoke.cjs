@@ -67,6 +67,12 @@ async function main() {
     });
     const form = page.locator("#account");
     await form.locator('[name="password"]').fill("synthetic-browser-fixture");
+    if (!baseline) {
+      await page.locator("#show-password").click();
+      assert.equal(await form.locator('[name="password"]').getAttribute("type"),"text");
+      await page.locator("#show-password").click();
+      assert.equal(await form.locator('[name="password"]').getAttribute("type"),"password");
+    }
     await form.locator('[name="account_approved"]').check();
     await form.locator('button[type="submit"]').click();
     await page.waitForFunction(() => document.querySelector('#account [name="password"]').value === "");

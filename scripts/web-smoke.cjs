@@ -77,6 +77,14 @@ async function run() {
     await page.locator("#script-errors").getByText(/시험/).waitFor();
     const validated = performance.now() - editing;
     assert.equal(await page.locator("#highlight").getByText("command", { exact: true }).count(), 1);
+    await page.locator("#source").fill("# unsaved fixture");
+    const starter = page.locator('#script-list [data-filename="chat.sculk"]');
+    page.once("dialog",dialog => dialog.dismiss());
+    await starter.click();
+    assert.equal(await page.locator("#source").inputValue(),"# unsaved fixture");
+    page.once("dialog",dialog => dialog.accept());
+    await starter.click();
+    await page.locator("#script-list .file[aria-current=true]").filter({hasText:"chat.sculk"}).waitFor();
     await page.screenshot({ path: path.join(root, "editor.png") });
     await page.locator('[data-view="diagnostics"]').click();
     const command = page.locator("#console-input");

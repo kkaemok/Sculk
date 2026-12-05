@@ -19,11 +19,15 @@ URL = "https://github.com/kkaemok/Sculk/releases"
 
 
 def container(home, image, command, *, env=None, mounts=(), user="0:0",
-              at="/mnt/server", stdin=None, expected=0, tmpfs=None):
+              at="/mnt/server", stdin=None, expected=0, tmpfs=None, wings_installer=False):
     args = [
         "docker", "run", "--rm", "--interactive", "--network", "none", "--log-driver=none",
         "--user", user, "--workdir", at, "--entrypoint", "/bin/bash",
     ]
+    if wings_installer:
+        args.extend(["--security-opt", "no-new-privileges", "--tmpfs", "/tmp:rw,exec,nosuid,size=100m"])
+        for capability in ("setpcap", "mknod", "audit_write", "net_raw", "sys_chroot"):
+            args.extend(["--cap-drop", capability])
     if tmpfs:
         args.extend(["--tmpfs", f"{at}:{tmpfs}"])
     else:
@@ -79,7 +83,7 @@ def validate_egg(egg):
     }
 
 
-def run(binary, runtime_image=None):
+def run(binary, runtime_image=None, wings=None):
     egg = json.loads((DEPLOY / "egg-sculk.json").read_text())
     validate_egg(egg)
     image = runtime_image or egg["docker_images"]["Debian"]
@@ -120,6 +124,9 @@ def run(binary, runtime_image=None):
         release(assets, "v500.0.3", Path("/usr/bin/false").read_bytes(), arch)
         release(assets, "v500.0.4", native_true + bytes(2 * 1024 * 1024), arch)
 
+        if wings:
+            release(assets, "v500.0.5", wings.read_bytes(), arch)
+
         fake = root / "curl"
         fake.write_text('''#!/bin/bash
 set -euo pipefail
@@ -144,6 +151,9 @@ cat "$src" > "$out"
 ''')
         fake.chmod(0o755)
         mounts = [(source, "/mnt/install/install.sh"), (assets, "/releases"), (fake, "/fixture/curl")]
+
+        if wings:
+            mounts.append((wings, "/fixture/wings-permissions"))
 
         def invoke(home, command, latest=first, **kwargs):
             flags = {"PATH": "/fixture:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
@@ -237,10 +247,62 @@ cat "$src" > "$out"
         assert "No space left on device" in output, output
         print(f"{arch}: exact pin, failed initial install, and actual ENOSPC passed", flush=True)
 
+        if wings:
+            # Wings binds an existing volume as-is into the root installer.
+            # On pre-boot it calls Filesystem.Chown("/") using its configured IDs.
+            # The helper links the actual Wings implementation, rather than emulating
+            # it with a privileged chmod/chown in the Egg or in the startup process.
+            runtime_uid, runtime_gid = 12347, 12349
+            probe = root / "root-native-probe"
+            probe.mkdir(mode=0o700)
+            invoke(probe, "chown 0:0 .")
+            try:
+                invoke(probe, hook, "v500.0.5", wings_installer=True)
+            finally:
+                invoke(probe, f"/fixture/wings-permissions /mnt/server {account.replace(':', ' ')}")
+            for name in ("root-fresh", "root-migration"):
+                rooted = root / name
+                rooted.mkdir(mode=0o700)
+                migrated = name == "root-migration"
+                if migrated:
+                    invoke(rooted, """mkdir -p .sculk/releases/partial private data/checkpoint scripts
+printf 'offline-fixture' > private/web-admin.json
+printf 'durable-bit' > data/checkpoint/room
+printf '[storage]\nenabled = false\n' > sculk.toml
+printf '# keep this script\n' > scripts/keep.sc
+chmod 0600 private/web-admin.json data/checkpoint/room sculk.toml scripts/keep.sc
+sha256sum private/web-admin.json data/checkpoint/room sculk.toml scripts/keep.sc > .fixture-checksums""")
+                invoke(rooted, 'chown 0:0 . && chmod 0700 .')
+                try:
+                    output = invoke(rooted, hook, wings_installer=True)
+                    assert "root-owned volume" in output and "Installation complete" in output
+                    invoke(rooted, '''test "$(stat -c %u:%a .)" = 0:700
+test "$(stat -c %u:%a start.sh)" = 0:700
+test "$(stat -c %u:%a sculk)" = 0:700
+test "$(stat -c %u:%a version.json)" = 0:600''')
+                    assert "non-root" in invoke(rooted, start, expected=1, at="/home/container")
+                    if migrated:
+                        invoke(rooted, "sha256sum -c .fixture-checksums && test -d .sculk/releases/partial")
+                    invoke(rooted, f"/fixture/wings-permissions /mnt/server {runtime_uid} {runtime_gid}")
+                    invoke(rooted, f'test "$(stat -c %u:%g .)" = {runtime_uid}:{runtime_gid}')
+                    output = invoke(rooted, start, at="/home/container",
+                                    user=f"{runtime_uid}:{runtime_gid}", stdin="!ping\n:quit\n")
+                    if match and not migrated:
+                        assert "Pong!" in output, output
+                    if migrated:
+                        invoke(rooted, "sha256sum -c .fixture-checksums && test -d .sculk/releases/partial",
+                               user=f"{runtime_uid}:{runtime_gid}")
+                finally:
+                    # Return the disposable fixture to its creator for local cleanup.
+                    invoke(rooted, f"/fixture/wings-permissions /mnt/server {account.replace(':', ' ')}")
+            print(f"{arch}: root-owned volumes, non-root probes, the Wings pre-boot ownership handoff, and non-root startup passed", flush=True)
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     parser.add_argument("--runtime-image", help="Run using the exact image specified in CI")
+    parser.add_argument("--wings-permissions", type=Path, help="Native test helper linked to the upstream Wings filesystem")
     args = parser.parse_args()
-    run(args.binary.resolve(strict=True), args.runtime_image)
+    wings = args.wings_permissions.resolve(strict=True) if args.wings_permissions else None
+    run(args.binary.resolve(strict=True), args.runtime_image, wings)

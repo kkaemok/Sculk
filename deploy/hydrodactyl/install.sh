@@ -13,8 +13,11 @@ chmod 0444 "$installer/start.sh"
 runner=()
 if (( EUID == 0 )); then
     read -r uid gid < <(stat -c '%u %g' -- "$volume")
-    (( uid != 0 )) || { echo 'Sculk: The server volume must belong to the non-root runtime user.' >&2; exit 1; }
-    runner=(setpriv --reuid "$uid" --regid "$gid" --clear-groups --no-new-privs)
+    if (( uid == 0 )); then
+        echo 'Sculk: Deferring ownership to Wings. Installing into the root-owned volume.'
+    else
+        runner=(setpriv --reuid "$uid" --regid "$gid" --clear-groups --no-new-privs)
+    fi
 fi
 cd "$volume"
 "${runner[@]}" bash -euc '
@@ -25,6 +28,9 @@ cd "$volume"
     chmod 0700 "$temp"
     bash "$temp" --install
     mv -Tf -- "$temp" start.sh
-    test -x start.sh && test -x sculk && test -s version.json
+    if [[ ! -x start.sh || ! -x sculk || ! -s version.json ]]; then
+        echo "Sculk: Required deployment files are missing after installation." >&2
+        exit 1
+    fi
     echo "Sculk: Verified start.sh, sculk, and version.json."
 ' bash "$installer/start.sh"
