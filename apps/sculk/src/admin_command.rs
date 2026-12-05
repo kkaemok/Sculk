@@ -1,5 +1,6 @@
 //! Registry shared by argv and the in-process administrative consoles.
 use crate::Result;
+use std::fmt::Write as _;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Command {
@@ -165,7 +166,8 @@ fn tail<'a>(prefix: &str, args: &'a [&'a str]) -> Option<&'a [&'a str]> {
     Some(rest)
 }
 
-pub(crate) fn help(invocation: Invocation<'_>) -> Result<()> {
+pub(crate) fn help(invocation: Invocation<'_>) -> Result<String> {
+    let mut output = String::new();
     let requested = if invocation.action.is_empty() {
         if invocation.args.len() > 3 {
             return Err("use sculk help [COMMAND]".into());
@@ -184,13 +186,14 @@ pub(crate) fn help(invocation: Invocation<'_>) -> Result<()> {
                 .strip_prefix(requested)
                 .is_some_and(|suffix| suffix.starts_with(' '))
         {
-            println!(
+            writeln!(
+                &mut output,
                 "sculk {}{}{}  ({})",
                 spec.path,
                 if spec.args.is_empty() { "" } else { " " },
                 spec.args,
                 spec.availability
-            );
+            )?;
             any = true;
         }
     }
@@ -198,19 +201,19 @@ pub(crate) fn help(invocation: Invocation<'_>) -> Result<()> {
         return Err("no matching command. Use sculk help.".into());
     }
     if requested.is_empty() {
-        println!("Native CLI: --config PATH precedes the command. In a running console, begin every administrative line with sculk.");
-        println!("Legacy offline controls (:reload, :list, :room, :status, :quit) and synthetic fixture events remain available.");
+        writeln!(&mut output,"Native CLI: --config PATH precedes the command. In a running console, begin every administrative line with sculk.")?;
+        writeln!(&mut output,"Legacy offline controls (:reload, :list, :room, :status, :quit) and synthetic fixture events remain available.")?;
     }
     if requested == "password" {
-        println!("Legacy alias: sculk panel password. Never type a password in a hosting console; use the browser.");
+        writeln!(&mut output,"Legacy alias: sculk panel password. Never type a password in a hosting console; use the browser.")?;
     }
-    Ok(())
+    Ok(output)
 }
 
-pub(crate) fn version() {
+pub(crate) fn version() -> String {
     use crate::build_version;
-    println!(
-        "Sculk {} ({}/{}){}{}",
+    format!(
+        "Sculk {} ({}/{}){}{}\n",
         build_version::display(),
         std::env::consts::OS,
         std::env::consts::ARCH,
@@ -220,7 +223,40 @@ pub(crate) fn version() {
                 " build {build}.{attempt}"
             )),
         build_version::COMMIT.map_or_else(String::new, |commit| format!(" commit {commit}"))
-    );
+    )
+}
+
+#[cfg(feature = "web")]
+pub(crate) fn browser_commands() -> impl Iterator<Item = &'static str> {
+    SPECS
+        .iter()
+        .filter(|spec| browser_available(spec.command, spec.action))
+        .map(|spec| spec.path)
+}
+
+#[cfg(feature = "web")]
+pub(crate) fn browser_available(command: Command, action: &str) -> bool {
+    match command {
+        Command::Init | Command::Run | Command::Web | Command::Release => false,
+        Command::Password => action == "status",
+        Command::Account => action != "login",
+        _ => true,
+    }
+}
+
+#[cfg(feature = "web")]
+pub(crate) fn history_path(invocation: Invocation<'_>) -> Option<&'static str> {
+    if !invocation.args.is_empty() {
+        return None;
+    }
+    SPECS
+        .iter()
+        .find(|spec| {
+            spec.command == invocation.command
+                && spec.action == invocation.action
+                && browser_available(spec.command, spec.action)
+        })
+        .map(|spec| spec.path)
 }
 
 pub(crate) fn empty(args: &[&str]) -> Result<()> {

@@ -87,6 +87,24 @@ impl Monitor {
         (stats, history.entries.iter().copied().collect())
     }
 
+    /// Return the observed transport generation and most recent heartbeat outcome
+    /// from that generation without copying the protocol history.
+    pub fn heartbeat_status(&self) -> (u64, Option<Entry>) {
+        let history = self.0.history.lock().unwrap_or_else(|err| err.into_inner());
+        let generation = self.0.generations.load(Ordering::Relaxed);
+        let last = history
+            .entries
+            .iter()
+            .rev()
+            .find(|entry| {
+                entry.generation == generation
+                    && entry.command == "PING"
+                    && entry.status != Status::Request
+            })
+            .copied();
+        (generation, last)
+    }
+
     pub(crate) fn next(&self) -> Observer {
         let generation = self
             .0

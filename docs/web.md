@@ -49,6 +49,24 @@ An unconfigured web panel prints a single-use setup token to the private host
 console. Its ten-minute lifetime is process local. You can also configure the
 administrator from the CLI before the first web start.
 
+## Panel workspace
+
+Overview shows the running bot, process metrics, session health and authorized
+room scope. Console shows bounded sanitized runtime activity and protocol
+metadata. The browser and hosting consoles run the same `sculk` commands. Use
+Tab to complete a command and the arrow keys to recall commands accepted
+without arguments. Browser command history is local to the active page session.
+Clearing the view affects only that browser. Download a sanitized report using
+**Console → Export sanitized JSON**. It includes the full build commit and
+excludes command inputs, command results, credentials and message bodies.
+
+Rooms allows explicit selection from the verified listing and shows partial
+results when the server reports them. Scripts opens the shared script directory
+in the editor. Save before validating to include current edits. Settings holds
+appearance, language, administrator password, runtime policy and updates. The
+browser stores only the theme and language preferences. Staging an update leaves
+the process running and displays which version is waiting for restart.
+
 ## Account authentication status
 
 The Account page keeps the last submission, current stage, timestamps, LOGINLIST
@@ -121,7 +139,7 @@ administrative access.
 
 ### Change the administrator password while running
 
-In the browser, open **Configuration → Administrator password** and enter
+In the browser, open **Settings → Administrator password** and enter
 the current and new administrator passwords. Successful changes replace the
 verifier atomically and expire the administrator browser session and any
 outstanding setup token. Sign in with the new password. The existing verified
@@ -259,7 +277,7 @@ docker run --name sculk -p 127.0.0.1:8080:8080 \
 docker stop sculk
 ```
 
-The Overview shows the running Sculk version. Configuration → Updates exposes
+The Overview shows the running Sculk version. Settings → Updates exposes
 the release channel, pin, verified available version, and any pending restart
 on managed panel deployments. Checking is read-only. Staging uses the same
 verified updater as `sculk update apply` and takes effect after a restart.

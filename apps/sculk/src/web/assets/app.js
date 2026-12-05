@@ -3,7 +3,7 @@ const q = id => document.getElementById(id);
 const all = selector => [...document.querySelectorAll(selector)];
 const ko = {
   administration:"관리 콘솔", setupToken:"비공개 콘솔의 설정 토큰", adminPassword:"Sculk 관리자 비밀번호",
-  overview:"개요", authentication:"계정", accountStatus:"인증 상태", rooms:"채팅방", scripts:"스크립트", configuration:"설정", diagnostics:"진단", logout:"로그아웃",
+  overview:"개요", authentication:"계정", accountStatus:"인증 상태", rooms:"채팅방", scripts:"스크립트", configuration:"설정", diagnostics:"콘솔", logout:"로그아웃",
   passwordRecovery:"관리자 비밀번호 재설정 토큰 사용", changeAdminPassword:"관리자 비밀번호", currentAdminPassword:"현재 관리자 비밀번호", newAdminPassword:"새 관리자 비밀번호", changePassword:"비밀번호 변경 후 로그아웃",
   validation:"호환성 검증 단계", account:"카카오톡 계정 연결",
   advancedConnection:"고급 연결 설정", connectionSettings:"연결 설정", connectionLocation:"인증 화면에서 계정과 고급 연결 설정을 함께 관리합니다.",
@@ -15,11 +15,11 @@ const ko = {
   approveAccount:"설정한 본인 계정에 접근하도록 승인합니다.", approveRoom:"표시된 채팅방의 확인을 승인합니다.",
   connect:"인증 시작", stop:"인증 해제", registerTitle:"기기 등록",
   registerInfo:"승인한 기기인지 확인하세요. 코드가 표시되면 공식 카카오톡 앱에서 등록을 완료하세요.",
-  register:"기기 등록 승인", decline:"취소", controlledTests:"봇", receive:"메시지 수신 테스트",
+  register:"기기 등록 승인", decline:"취소", controlledTests:"호환성 테스트", receive:"메시지 수신 테스트",
   attest:"테스트 결과 기록", testMessage:"메시지 전송 테스트", review:"테스트 메시지 보내기", sendOnce:"전송",
   resolveWrite:"이전 메시지 전송 결과 확인", approveWrites:"봇의 메시지 전송 허용",
   startRuntime:"봇 시작", stopRuntime:"봇 중지", loadedScripts:"로드된 스크립트", manageScripts:"스크립트 관리", messageText:"메시지", members:"멤버 조회",
-  listRooms:"채팅방 새로고침", roomScope:"운영할 채팅방을 최대 16개 선택하고 개요에서 봇을 시작하세요. 실행 중 승인한 방은 개별적으로 켜거나 끌 수 있습니다.",
+  listRooms:"채팅방 새로고침",
   roomIds:"운영 채팅방 ID (선택, 한 줄에 하나)", saveRooms:"채팅방 저장", testTarget:"전송 대상 채팅방", roomSearch:"채팅방 검색",
   operatingRooms:"운영 채팅방", manageRooms:"채팅방 관리", listing:"채팅방 목록", files:"스크립트 파일", open:"열기", create:"새 파일", rename:"이름 변경", delete:"삭제",
   filename:"파일명", find:"다음 찾기", save:"저장", validate:"검증", reload:"실행 중인 스크립트 다시 로드",
@@ -34,10 +34,38 @@ const ko = {
   runtimePolicy:"런타임 정책",allowPolicyWrites:"실행 때 별도로 승인한 스크립트 전송을 허용합니다.",
   memberDirectory:"멘션 및 멤버 검색에 필요한 채팅방 멤버 정보 조회를 활성화합니다.",
   prefixPolicy:"선택한 방의 접두사 (줄마다 하나, 비워 두면 기존 설정 유지)",savePolicy:"런타임 정책 저장",
+  workspace:"작업 공간", administrator:"관리자", localPanel:"로컬 패널",
+  overviewDescription:"봇, 계정 세션, 운영 채팅방을 관리합니다.",
+  diagnosticsDescription:"실행 기록을 확인하고 Sculk 관리 명령을 실행합니다.",
+  roomsDescription:"승인한 채팅방을 선택하고 운영 상태를 관리합니다.",
+  scriptsDescription:"Sculk 스크립트를 편집하고 검증한 뒤 다시 로드합니다.",
+  authenticationDescription:"계정 인증과 연결은 봇 실행과 별개입니다.",
+  configurationDescription:"패널 환경과 런타임 정책을 관리합니다.",
+  recentActivity:"런타임 콘솔", openConsole:"콘솔 열기 ↗", sanitizedActivity:"정제된 활동 기록",
+  health:"세션 상태", healthDetails:"상세 정보 ↗", roomTitle:"채팅방", roomMembers:"멤버", roomState:"상태", roomEnabled:"활성",
+  activityTitle:"런타임 활동", filterEvents:"이벤트 검색", severity:"심각도", allLevels:"전체 수준", levelInfo:"정보", levelWarning:"경고", levelError:"오류",
+  clearView:"화면 지우기", autoScroll:"자동 스크롤", sculkCommand:"Sculk 명령", execute:"실행",
+  consoleHint:"↑/↓로 기록을 탐색하고 Tab으로 완성하세요. 비밀번호는 계정 또는 설정 화면에서 입력하세요.",
+  protocolTrace:"프로토콜 추적", explorer:"탐색기", scriptSource:"스크립트 소스", findSource:"스크립트에서 찾기", problems:"문제 및 출력",
+  appearance:"패널 환경", theme:"테마", dark:"어둡게", light:"밝게", language:"언어",
   export:"정제 JSON 내보내기", time:"시각", result:"결과", generation:"연결 세대",
 };
-const language = { current: navigator.language.startsWith("ko") ? "ko" : "en" };
-const original = new Map(all("[data-i]").map(element => [element.dataset.i,element.textContent]));
+function preference(key, value) {
+  try {
+    if (value !== undefined) localStorage.setItem(key,value);
+    return localStorage.getItem(key);
+  } catch { return null; }
+}
+const language = { current: preference("sculk-language") === "ko" || (!preference("sculk-language") && navigator.language.startsWith("ko")) ? "ko" : "en" };
+let theme = preference("sculk-theme") === "light" ? "light" : "dark";
+let journal = [], journalCursor = 0, consoleClear = 0, consoleOutput = [], commandHistory = [], commandIndex = 0;
+let commandCatalog = [], commandBusy = false, activityRevision = 0;
+let scriptFiles = [];
+const original = new Map([
+  ["filterEvents","Filter events"],["severity","Severity"],["sculkCommand","Sculk command"],
+  ["roomSearch","Search rooms"],["scriptSource","Script source"],["findSource","Find in script"],
+  ...all("[data-i]").map(element => [element.dataset.i,element.textContent]),
+]);
 const text = (en, korean) => language.current === "ko" ? korean : en;
 const local = key => (language.current === "ko" && ko[key]) || original.get(key) || key;
 let releaseStatus = null, releaseResult = null, releaseBusy = false;
@@ -53,6 +81,7 @@ function notify(message) {
   noticeTimer = setTimeout(() => { q("notice").textContent = ""; }, 4400);
 }
 const errors = {
+  "another-console-command-is-in-progress":["Another console command is running. Wait for it to finish.","다른 콘솔 명령이 실행 중입니다. 완료 후 다시 실행하세요."],
   "update-unavailable":["The update could not be verified or staged. Check the deployment configuration and network, or review the hosting console.","업데이트를 확인하거나 준비하지 못했습니다. 배포 설정과 네트워크 또는 호스팅 콘솔을 확인하세요."],
   "invalid-room-scope":["Choose 1–16 listed rooms. Controlled commands must use the verified room.","조회한 채팅방을 1~16개 선택하세요. 명령어 검증은 검증 대상 방만 사용합니다."],
   "room-not-approved":["Room is outside this run's approved scope.","이번 실행에서 승인되지 않은 채팅방입니다."],
@@ -108,11 +137,14 @@ function updateLanguage() {
   document.documentElement.lang = language.current;
   all("[data-i]").forEach(node => fill(node,local(node.dataset.i)));
   all("[data-language]").forEach(node => fill(node,text("한국어","English")));
+  all("[data-placeholder]").forEach(node => {node.placeholder = local(node.dataset.placeholder);});
+  all("[data-label]").forEach(node => node.setAttribute("aria-label",local(node.dataset.label)));
+  q("language-select").value = language.current;
+  applyTheme(); syncPasswordVisibility(); renderFileList(); renderActivity();
   fill(q("gate-help"),setupRequired
     ? text("Use the single-use token from your private hosting console and set a separate administrator password.","호스팅의 비공개 콘솔에 나온 일회용 토큰으로 별도 관리자 비밀번호를 설정하세요.")
     : text("Sign in with your Sculk administrator password.","Sculk 관리자 비밀번호로 로그인하세요."));
   fill(q("login-button"),setupRequired ? text("Create administrator","관리자 설정") : text("Sign in","로그인"));
-  q("find-script").placeholder = text("Find in script","스크립트에서 찾기");
   fill(q("location"),local(view));
   draw();
   if (view === "configuration") drawRelease();
@@ -142,9 +174,15 @@ async function showGate() {
   q("source").value = "";
   q("script-name").value = "";
   redrawEditor();
-  q("script-list").replaceChildren();
+  scriptFiles = [];
+  editor = {name:null,version:null,dirty:false};
+  renderFileList();
   q("script-errors").replaceChildren();
   q("trace").replaceChildren();
+  ++activityRevision;
+  journal = []; journalCursor = 0; consoleClear = 0; consoleOutput = []; commandHistory = []; commandIndex = 0; commandCatalog = [];
+  q("console-form").reset(); q("activity-search").value = ""; q("activity-level").value = "";
+  renderActivity(); showSuggestions(); syncPasswordVisibility(false);
   q("shell").hidden = true;
   q("gate").hidden = false;
   const response = await api("/api/bootstrap",undefined,true);
@@ -158,26 +196,33 @@ async function showGate() {
 function drawRelease() {
   fill(q("check-update"),text("Check for update","업데이트 확인"));
   fill(q("stage-update"),text("Stage for restart","다음 시작에 적용"));
-  fill(q("release-status").previousElementSibling,text("Updates","업데이트"));
+  fill(q("release-status").previousElementSibling.querySelector("h2"),text("Updates","업데이트"));
+  const installed = releaseStatus?.installed || status?.build?.version;
+  const next = releaseStatus?.pending || releaseResult?.available;
+  fill(q("overview-release"),[installed,next && (releaseStatus?.pending ? text("Pending restart","재시작 대기") : text("Update","업데이트")) + " " + next].filter(Boolean).join(" · "));
+  if (view !== "configuration") return;
   const list = q("release-status");
+  const signature = JSON.stringify([releaseStatus,releaseResult,status?.build,language.current,releaseBusy]);
+  if (list.dataset.signature === signature) return;
+  list.dataset.signature = signature;
   list.replaceChildren();
   for (const [label,value] of [
     [text("Installed version","설치된 버전"),releaseStatus?.installed || status?.build?.version],
     [text("Running version","실행 중인 버전"),releaseStatus?.installed && releaseStatus.installed !== status?.build?.version ? status?.build?.version : null],
-    [text("Release channel","릴리스 채널"),releaseStatus?.channel],
+    [text("Release channel","릴리스 채널"),releaseStatus?.channel || status?.build?.channel],
     [text("Automatic updates","자동 업데이트"),releaseStatus?.managed
       ? (releaseStatus.auto ? text("Enabled","켜짐") : text("Paused","중지됨")) : null],
     [text("Version pin","버전 고정"),releaseStatus?.pin],
-    [text("Available version","사용 가능 버전"),releaseResult?.available],
+    [text("Available version","사용 가능 버전"),releaseStatus?.managed
+      ? (releaseResult ? releaseResult.available || text("Current","최신") : text("Not checked","확인 전")) : null],
     [text("Pending restart","재시작 대기"),releaseStatus?.pending],
-    [text("Commit","커밋"),status?.build?.commit],
   ]) {
     if (value == null) continue;
     const row = document.createElement("div");
     const term = document.createElement("dt"), info = document.createElement("dd");
     fill(term,label); fill(info,value); row.append(term,info); list.append(row);
   }
-  const blocked = releaseBusy || !releaseStatus?.managed || Boolean(releaseStatus.pin);
+  const blocked = releaseBusy || !releaseStatus?.managed;
   q("check-update").disabled = blocked;
   q("stage-update").disabled = blocked || releaseStatus?.held || !releaseResult?.available || releaseResult?.staged;
 }
@@ -191,7 +236,7 @@ async function requestUpdate(apply) {
   releaseBusy = true;
   drawRelease();
   try {
-    releaseResult = await api(apply ? "/api/update/apply" : "/api/update/check",{},false,35000);
+    releaseResult = await api(apply ? "/api/update/apply" : "/api/update/check",{},false,70000);
     await loadRelease();
     fill(q("update-result"),releaseResult.staged
       ? text("Verified update staged. Restart to activate it.","검증된 업데이트가 준비됐습니다. 활성화하려면 재시작하세요.")
@@ -227,8 +272,15 @@ async function selectView(selected) {
     else button.removeAttribute("aria-current");
   });
   fill(q("location"),local(view));
+  draw();
   if (selected === "scripts" || selected === "overview") await listScripts();
-  if (selected === "diagnostics") await loadTrace();
+  if (selected === "overview") await loadRelease();
+  if (selected === "overview" || selected === "diagnostics") await loadActivity();
+  if (selected === "diagnostics" && !commandCatalog.length) {
+    const result = await api("/api/console/commands");
+    commandCatalog = result.commands.map(command => "sculk " + command);
+    showSuggestions();
+  }
   if (selected === "configuration") {
     await loadRelease();
     await loadProfile();
@@ -240,16 +292,17 @@ async function selectView(selected) {
     drawRelease();
   }
   if (selected === "authentication") { drawAccount(); await refreshAccount(); }
-  if (selected === "rooms" || selected === "authentication") await poll();
+  if (["rooms","authentication","overview"].includes(selected)) await poll();
 }
 function row(list,label,value) {
   const div = document.createElement("div"), dt = document.createElement("dt"), dd = document.createElement("dd");
   fill(dt,label); fill(dd,value); div.append(dt,dd); list.append(div);
 }
-function metric(list,label,value) {
+function metric(list,label,value,detail) {
   const div = document.createElement("div"), cap = document.createElement("div"), strong = document.createElement("strong");
   div.className = "metric"; cap.className = "caption"; fill(cap,label); fill(strong,value);
-  div.append(cap,strong); list.append(div);
+  const small = document.createElement("small"); fill(small,detail);
+  div.append(cap,strong,small); list.append(div);
 }
 const milestones = [
   ["configuration","Configuration","설정"],["server_key","Trusted public key","공개키 검증"],
@@ -274,13 +327,43 @@ function draw() {
   const operation = status.operation, stable = operation?.runtime;
   const label = stable?.status === "reconnecting" || stable?.status === "lagged" ? stable.status : operation?.phase || "disconnected";
   fill(q("connection"),phases[label] ? text(...phases[label]) : label);
-  q("runtime").replaceChildren();
-  if (status.build) metric(q("runtime"),text("Version","버전"),status.build.version);
-  metric(q("runtime"),text("Uptime","가동 시간"),`${status.uptime_seconds} s`);
-  metric(q("runtime"),text("Resident memory","상주 메모리"),status.rss_kib == null ? "—" : `${(status.rss_kib/1024).toFixed(1)} MiB`);
-  metric(q("runtime"),text("Dispatched events","처리한 이벤트"),stable?.generation ? stable.dispatched : "—");
-  metric(q("runtime"),text("Active handlers","실행 중인 핸들러"),stable?.generation ? stable.handlers : "—");
-  metric(q("runtime"),text("Connection generation","연결 세대"),stable?.generation || "—");
+  const running = Boolean(operation?.running);
+  const connected = Boolean(operation?.milestones?.loginlist && operation.pending && !["connecting","reconnecting","lagged","failed","reauthorization-required","disconnected"].includes(label));
+  q("connection-wrap").className = "tiny " + (connected ? "good" : authReport?.recovery?.state === "blocked" ? "warn" : "muted");
+  fill(q("account-connection"),connected ? text("Authorized","승인됨") : text("Disconnected","연결 종료"));
+  q("account-connection").className = q("connection-wrap").className;
+
+  if (view === "overview") {
+    const uptime = status.uptime_seconds;
+    const duration = [Math.floor(uptime/3600),Math.floor(uptime/60)%60,uptime%60].map(part=>String(part).padStart(2,"0")).join(":");
+    q("runtime").replaceChildren();
+    metric(q("runtime"),text("Process uptime","프로세스 가동 시간"),duration,text("Elapsed time","경과 시간"));
+    metric(q("runtime"),text("Resident memory","상주 메모리"),status.rss_kib == null ? "—" : `${(status.rss_kib/1024).toFixed(1)} MiB`,text("Process RSS","프로세스 RSS"));
+    metric(q("runtime"),text("Events","이벤트"),stable?.generation ? stable.dispatched : "—",text("Dispatched","처리한 이벤트"));
+    metric(q("runtime"),text("Operating rooms","운영 채팅방"),
+      running && accountView?.runtime_rooms ? accountView.runtime_rooms.filter(room=>room.active).length : running ? "—" : 0,
+      text("Active rooms","실행 중인 채팅방"));
+    fill(q("overview-bot"),running ? text("■ Bot running","■ 봇 실행 중") : text("■ Bot stopped","■ 봇 중지됨"));
+    q("overview-bot").className = running ? "good" : "muted";
+    fill(q("overview-account"),text("KakaoTalk","카카오톡") + " / " + q("account-connection").textContent);
+    const loaded = running ? stable?.scripts?.length : 0;
+    fill(q("overview-scripts"),(loaded ?? "—") + text(" scripts loaded","개 스크립트 로드됨"));
+  }
+  if (view === "overview" || view === "authentication") {
+    const health = q(view === "overview" ? "overview-health" : "account-health");
+    health.replaceChildren();
+    row(health,text("Account","계정"),q("account-connection").textContent);
+    row(health,text("Transport","연결 상태"),q("connection").textContent);
+    row(health,text("Bot runtime","봇 런타임"),running ? text("Active","실행 중") : text("Stopped","중지됨"));
+    const heartbeat = operation?.heartbeat;
+    row(health,text("Last heartbeat","마지막 하트비트"),heartbeat
+      ? [heartbeat.elapsed_ms == null ? null : heartbeat.elapsed_ms + " ms",heartbeat.status].filter(Boolean).join(" · ") : null);
+    row(health,text("Session generation","세션 세대"),operation?.generation || stable?.generation || "—");
+    row(health,text("Recovery","복구 상태"),authReport?.recovery?.state);
+    row(health,text("Recovery attempts","복구 시도"),operation?.reconnect_attempts);
+    row(health,text("Active handlers","활성 핸들러"),stable?.generation ? stable.handlers : null);
+  }
+  drawRelease();
   q("stages").replaceChildren();
   for (const [key,en,korean] of milestones) {
     const value = key === "network_preflight" && status.preflight ? status.preflight : operation?.milestones?.[key] ? "passed" : "not-run";
@@ -302,7 +385,6 @@ function draw() {
   const ready = operation?.phase === "ready" && operation.owner && !operation.busy;
   const pending = operation && !["failed","disconnected","reauthorization-required"].includes(operation.phase);
   q("reset-room").hidden = !profile?.test_room_id || Boolean(pending);
-  const running = Boolean(operation?.running);
   q("activate").elements.writes.disabled = !ready;
   fill(q("activation-note"), running
     ? text("Bot is running.","봇이 실행 중입니다.")
@@ -311,15 +393,17 @@ function draw() {
       : ready ? text("Connected. Start the bot when ready.","카카오톡 연결 완료. 봇을 시작할 수 있습니다.")
       : pending ? text("Connecting to KakaoTalk…","카카오톡 연결 중…")
       : text("Connect your KakaoTalk account and select a room.","인증 메뉴에서 카카오톡에 로그인하고 채팅방을 선택하세요."));
+  q("start-runtime").hidden = running;
+  q("stop-runtime").hidden = !running;
   q("stop-runtime").disabled = !running || !operation?.owner;
   q("bot-reload").disabled = !running;
   fill(q("loaded-scripts"),running ? (stable.scripts?.join(", ") || text("Loading…","로드 중…")) : text("Bot stopped","봇 중지됨"));
-  if (status.unresolved_test_write) q("compatibility-tests").open = true;
+  if (status.unresolved_test_write) { q("controlled-tests").open = true; q("compatibility-tests").open = true; }
   q("receive").disabled = operation?.phase !== "ready" || operation.busy;
   q("members").disabled = operation?.phase !== "ready" || operation.busy;
-  q("list-rooms").disabled = !["ready","awaiting-room-selection","room-verification-required"].includes(operation?.phase) || operation.busy;
+  q("list-rooms").disabled = !operation?.owner || !["ready","awaiting-room-selection","room-verification-required"].includes(operation?.phase) || operation.busy;
   q("send-review").querySelector("button").disabled = !["ready","running"].includes(operation?.phase) || operation.busy || status.unresolved_test_write;
-  q("activate").querySelector('button[type="submit"]').disabled = !ready || !chosenRooms.size || roomUpdating || status.unresolved_test_write;
+  q("start-runtime").disabled = !ready || !chosenRooms.size || roomUpdating || status.unresolved_test_write;
   q("attest").disabled = !operation?.milestones?.write_acknowledged || !operation?.milestones?.controlled_message || operation.busy;
   const actionNames = {"bot-start":text("Bot start","봇 시작"),"bot-stop":text("Bot stop","봇 중지"),send:text("Test message","메시지 전송 테스트"),receive:text("Receive test","수신 테스트")};
   const outcomeNames = {passed:text("Success","성공"),acknowledged:text("Sent","전송 완료"),stopped:text("Stopped","중지됨"),"script-compilation-failed":text("Script error. Check Scripts.","스크립트 오류. 스크립트 메뉴에서 검증하세요."),"room-sync-schema-unsupported":text("Room synchronization format unsupported","채팅방 동기화 응답 형식 미지원"),"checkpoint-directory-unavailable":text("Checkpoint directory unavailable","체크포인트 폴더 접근 실패"),"bot-setup-or-runtime-failed":text("Bot failed to start or run. See diagnostics.","봇 실행 실패. 진단 메뉴를 확인하세요.")};
@@ -339,39 +423,46 @@ function draw() {
   const runtimeById = new Map(runtimeRooms.map(item => [String(item.id),item]));
   const enabledCount = running ? runtimeRooms.filter(item => item.enabled).length : chosenRooms.size;
   const activeCount = runtimeRooms.filter(item => item.active).length;
+  const limit = status.room_limit;
   const counts = running
-    ? text("Running ","실행 중 ") + activeCount + " / " + enabledCount + text(" enabled","개 활성화")
-    : text("Selected ","선택 ") + enabledCount + " / 16";
+    ? text("Running ","실행 중 ") + activeCount + " / " + enabledCount + text(" enabled","개 활성화") + (limit ? " · " + text("Limit ","한도 ") + limit : "")
+    : text("Selected ","선택 ") + enabledCount + " / " + (limit ?? "—");
+  q("nav-room-count").hidden = !listing;
+  fill(q("nav-room-count"),listing ? (listing.rooms || []).length : null);
   fill(q("overview-room-count"),counts);
   fill(q("room-selection-count"),counts);
   const selectedFor = id => running ? Boolean(runtimeById.get(id)?.enabled) : chosenRooms.has(id);
   const sorted = [...listed.values()].sort((a,b) => Number(selectedFor(String(b.id))) - Number(selectedFor(String(a.id))) || labelFor(a).localeCompare(labelFor(b),language.current) || String(a.id).localeCompare(String(b.id)));
   function renderRooms(container, items, emptyText) {
-    container.replaceChildren();
+    const signature = JSON.stringify([items, runtimeRooms, [...chosenRooms], roomUpdating, language.current, running,
+      operation?.owner, operation?.busy, operation?.phase, limit, emptyText]);
+    if (container.dataset.signature === signature) return;
+    container.dataset.signature = signature;
+    const entries = document.createDocumentFragment();
     for (const item of items) {
       const id = String(item.id), current = runtimeById.get(id);
       const discovery = operation?.phase === "awaiting-room-selection";
       const selected = selectedFor(id);
-      const entry = document.createElement("div"), info = document.createElement("div"), title = document.createElement("strong"), meta = document.createElement("div");
-      const controls = document.createElement("div"), state = document.createElement("span"), toggle = document.createElement("input");
-      entry.className = "room-row";
-      info.className = "room-info";
-      meta.className = "muted room-meta";
-      controls.className = "room-controls";
-      state.className = "room-state";
-      fill(title,labelFor(item));
-      fill(meta,[id,item.type,item.member_count == null ? null : item.member_count + text(" members","명")].filter(value => value != null).join(" · "));
-      fill(state,item.unverified ? text("Not verified","미확인") : running
-        ? (current?.active ? text("Running","실행 중") : current?.enabled ? text("Starting","시작 중") : current ? text("Off","꺼짐") : text("Next start","다음 시작 시 선택 가능"))
+      const entry = document.createElement("tr"), info = document.createElement("td"), state = document.createElement("td");
+      const icon = document.createElement("span"), title = document.createElement("span"), members = document.createElement("td");
+      const controls = document.createElement("td"), toggle = document.createElement("input");
+      icon.className = "roomicon"; icon.setAttribute("aria-hidden","true"); fill(icon,"#");
+      title.className = "room-name"; title.title = [id,item.type].filter(Boolean).join(" · "); fill(title,labelFor(item));
+      members.className = "muted"; fill(members,item.member_count);
+      state.className = current?.active ? "good" : "muted";
+      const dot = document.createElement("i"); dot.className = "dot"; dot.setAttribute("aria-hidden","true");
+      state.append(dot, current?.active ? text("Active","실행 중")
+        : item.unverified ? text("Unverified","미확인")
+        : discovery ? text("Verify","확인")
         : selected ? text("Selected","선택됨") : text("Off","꺼짐"));
-      state.dataset.active = String(Boolean(current?.active));
       toggle.type = "checkbox"; toggle.className = "room-switch"; toggle.checked = selected;
       toggle.setAttribute("role","switch"); toggle.setAttribute("aria-label",labelFor(item));
-      toggle.disabled = roomUpdating || !operation?.owner || Boolean(operation?.busy) || (running ? !current : item.unverified || !["ready","awaiting-room-selection"].includes(operation?.phase));
+      toggle.disabled = roomUpdating || !operation?.owner || Boolean(operation?.busy) ||
+        (running ? !current : item.unverified || !["ready","awaiting-room-selection"].includes(operation?.phase));
       toggle.addEventListener("change",run(async () => {
         const enabled = toggle.checked, next = new Set(chosenRooms);
         if (roomUpdating) { draw(); return; }
-        if (!running && enabled && !next.has(id) && next.size >= 16) { draw(); throw new Error(describe("invalid-room-scope")); }
+        if (!running && enabled && !next.has(id) && Number.isInteger(limit) && next.size >= limit) { draw(); throw new Error(describe("invalid-room-scope")); }
         if (enabled) next.add(id); else next.delete(id);
         roomUpdating = true;
         draw();
@@ -394,14 +485,15 @@ function draw() {
           draw();
         }
       }));
-      info.append(title,meta); controls.append(state,toggle); entry.append(info,controls); container.append(entry);
+      info.append(icon,title); controls.append(toggle); entry.append(info,members,state,controls); entries.append(entry);
     }
-    if (!container.children.length) {
-      const empty = document.createElement("p"); empty.className="muted room-empty";
-      fill(empty,emptyText); container.append(empty);
+    if (!items.length) {
+      const tr = document.createElement("tr"), td = document.createElement("td");
+      td.colSpan = 4; td.className = "room-name muted"; fill(td,emptyText); tr.append(td); entries.append(tr);
     }
+    container.replaceChildren(entries);
   }
-  renderRooms(q("operating-rooms"),sorted.filter(item => operatingIds.has(String(item.id))),text("No operating rooms selected. Open room management to select rooms.","선택한 운영 채팅방이 없습니다. 채팅방 관리에서 선택하세요."));
+  if (view === "overview") renderRooms(q("operating-rooms"),sorted.filter(item => operatingIds.has(String(item.id))),text("No operating rooms selected. Open room management to select rooms.","선택한 운영 채팅방이 없습니다. 채팅방 관리에서 선택하세요."));
   if (view === "configuration") drawKickPermissions(listed,operation);
   const target = q("send-review").elements.room;
   const previousTarget = target.value;
@@ -419,7 +511,7 @@ function draw() {
 
   target.disabled = !targets.length || Boolean(operation?.busy);
   q("send-review").querySelector("button").disabled ||= !targets.length;
-  fill(q("listing-status"),listing ? (listing.complete ? text("Complete listing","전체 목록") : text("Partial listing","부분 목록")) : text("Connect to load your rooms.","로그인하면 채팅방 목록을 불러옵니다."));
+  fill(q("listing-status"),listing ? ((listing.rooms || []).length + " · " + (listing.complete ? text("Complete listing","전체 목록") : text("Partial listing","부분 목록"))) : text("Connect to load your rooms.","로그인하면 채팅방 목록을 불러옵니다."));
   if (view === "rooms") {
     const query = q("room-search").value.trim().toLowerCase();
     renderRooms(q("room-list"),sorted.filter(item => !query || [item.name,item.id,item.type].some(value => String(value || "").toLowerCase().includes(query))),query ? text("No matching rooms.","검색 결과 없음") : text("No rooms loaded.","불러온 채팅방 없음"));
@@ -476,6 +568,11 @@ function drawAccount() {
   const form = q("account");
   const cooldown = authReport?.start_cooldown_seconds;
   form.querySelector('button[type="submit"]').disabled = Boolean(authSubmitting || awaitedAttempt || awaitingReview || blocked || pending || cooldown || preflight?.state === "in-progress");
+  const locked = Boolean(authSubmitting || awaitedAttempt || awaitingReview || pending);
+  form.elements.email.disabled = locked;
+  form.elements.password.disabled = locked;
+  form.elements.account_approved.disabled = locked;
+  q("show-password").disabled = locked;
   q("cancel").disabled = !pending;
   q("account-status-rooms").hidden = !(operation?.owner && ["ready","awaiting-room-selection","room-verification-required","running"].includes(operation.phase));
   q("account-status").dataset.state = blocked ? "blocked" : failed || deniedStart || authNotice ? "failed" : pending ? "pending" : "idle";
@@ -509,7 +606,10 @@ function drawAccount() {
   add("Failure category","실패 범주",failed ? operation.outcome : null);
   add("Authentication result","인증 결과",failed && blocked ? accountCopy(reason, null) : null);
   add("Provider HTTP / LOCO code","제공자 HTTP / LOCO 코드",
-    operation?.http_status != null ? "HTTP " + operation.http_status : operation?.server_status);
+    operation?.http_status != null ? "HTTP " + operation.http_status : operation?.server_status ?? (failed ? text("Unknown","알 수 없음") : null));
+  add("Failure source","실패 출처",blocked || deniedStart
+    ? text("Local Sculk policy","Sculk 로컬 정책")
+    : failed ? (operation?.server_status != null || operation?.http_status != null ? text("Provider response","제공자 응답") : text("Unknown","알 수 없음")) : null);
   add("Local start cooldown","로컬 시작 대기 시간",cooldown ? cooldown + " s" : null);
   add("Network preflight","네트워크 사전 확인",preflight?.state);
   add("Preflight last started","사전 확인 시작 시각",dateText(preflight?.started_at));
@@ -559,7 +659,9 @@ async function poll() {
   try {
     status = await api("/api/status");
     const operation = status.operation;
-    if (view === "authentication" || awaitedAttempt || awaitingReview) await refreshAccount();
+    if (view === "authentication" || (view === "overview" && (!authReport || authReport.operation?.updated_at !== operation?.updated_at)) || awaitedAttempt || awaitingReview) await refreshAccount();
+    if (!document.hidden && (view === "overview" || view === "diagnostics")) await loadActivity();
+    if (!document.hidden && view === "diagnostics" && q("protocol-panel").open) await loadTrace();
     if (operation?.owner && (["rooms","overview","configuration"].includes(view) || operation.challenge_available)) {
       try { accountView = await api("/api/private"); }
       catch { if (operation.challenge_available && view === "authentication") authStale = true; accountView = null; }
@@ -628,13 +730,29 @@ function configResult(value) {
     output.append(list);
   }
 }
+function renderFileList() {
+  const list = q("script-list");
+  const signature = JSON.stringify([scriptFiles,editor.name,language.current]);
+  if (list.dataset.signature === signature) return;
+  list.dataset.signature = signature;
+  list.replaceChildren(...scriptFiles.map(name => {
+    const button = document.createElement("button");
+    button.type = "button"; button.className = "file";
+    button.dataset.filename = name;
+    if (name === editor.name) button.setAttribute("aria-current","true");
+    fill(button,"◇ " + name);
+    button.addEventListener("click",run(() => openScript(name)));
+    return button;
+  }));
+}
 async function listScripts() {
   const {scripts} = await api("/api/scripts");
-  const select = q("script-list");
-  select.replaceChildren(...scripts.map(name => { const option = document.createElement("option"); option.value = name; fill(option,name); return option; }));
-  if (editor.name && scripts.includes(editor.name)) select.value = editor.name;
+  scriptFiles = scripts;
+  renderFileList();
   fill(q("available-scripts"),text("Available files: ","저장된 파일: ") + (scripts.join(", ") || text("None","없음")));
+  if (view === "scripts" && !editor.name && !editor.dirty && !q("script-name").value && scripts.length) await openScript(scripts[0]);
 }
+
 function redrawEditor() {
   const source = q("source"), highlighted = q("highlight");
   q("line-numbers").textContent = Array.from({length: source.value.split("\n").length},(_,i)=>i+1).join("\n");
@@ -651,6 +769,7 @@ function redrawEditor() {
   }
   highlighted.append(document.createTextNode(source.value.slice(offset) + "\n"));
   syncScroll();
+  renderFileList();
   fill(q("editor-state"),editor.dirty ? text("Unsaved edits","저장하지 않은 변경") : editor.version ? text("Saved","저장됨") : "");
 }
 function syncScroll() {
@@ -691,6 +810,7 @@ function jump(line,column) {
   syncScroll();
 }
 async function validateScripts() {
+  if (editor.dirty && !ask("Validate saved files? Your editor has unsaved changes.","저장된 파일을 검증할까요? 편집기에 저장하지 않은 변경이 있습니다.")) return;
   const data = await api("/api/scripts/validate",{confirm:true});
   q("script-errors").replaceChildren();
   if (data.ok) {
@@ -722,7 +842,144 @@ async function loadTrace() {
   return data;
 }
 
-all("[data-language]").forEach(button => button.addEventListener("click",() => { language.current = text("ko","en"); updateLanguage(); }));
+function drawEntries(container, entries) {
+  const fragment = document.createDocumentFragment();
+  const formatter = new Intl.DateTimeFormat(language.current,{timeStyle:"medium",hourCycle:"h23"});
+  for (const entry of entries) {
+    const line = document.createElement("div"), time = document.createElement("time");
+    const level = document.createElement("span"), content = document.createElement("span");
+    time.textContent = Number.isFinite(entry.time) ? formatter.format(new Date(entry.time*1000)) : "—";
+    level.className = "level " + ({info:"good",warn:"warn",error:"bad"}[entry.level] || "muted");
+    fill(level,entry.level.toUpperCase());
+    fill(content,entry.message ?? `${entry.event} · ${entry.outcome}`);
+    line.className = "entry"; line.append(time,level,content); fragment.append(line);
+  }
+  if (!entries.length) {
+    const empty = document.createElement("span");
+    empty.className = "muted";
+    fill(empty,text("No matching activity.","표시할 활동이 없습니다."));
+    fragment.append(empty);
+  }
+  container.replaceChildren(fragment);
+}
+function renderActivity() {
+  const recent = journal.slice(-8);
+  drawEntries(q("recent-activity"),recent);
+  fill(q("recent-count"),text("Recent events","최근 이벤트") + " · " + recent.length);
+  const selected = q("activity-level").value, query = q("activity-search").value.trim().toLocaleLowerCase();
+  const entries = journal.filter(entry => entry.id > consoleClear).concat(consoleOutput)
+    .sort((a,b) => a.time - b.time)
+    .filter(entry => (!selected || entry.level === selected) &&
+      (!query || [entry.level,entry.event,entry.outcome,entry.message].filter(Boolean).join(" ").toLocaleLowerCase().includes(query)));
+  const log = q("console-activity"), position = log.scrollTop;
+  drawEntries(log,entries);
+  fill(q("console-entry-count"),entries.length + text(" entries","개 항목"));
+  log.scrollTop = q("auto-scroll").checked ? log.scrollHeight : position;
+}
+async function loadActivity() {
+  const revision = activityRevision;
+  const {entries} = await api("/api/activity?after=" + journalCursor);
+  if (activityRevision !== revision || !csrf) return;
+  const fresh = entries.filter(entry => entry.id > journalCursor);
+  if (!fresh.length) return;
+  journalCursor = fresh.at(-1).id;
+  journal = journal.concat(fresh).slice(-128);
+  renderActivity();
+}
+function suggestedCommands() {
+  const input = q("console-input").value.trimStart().replace(/\s+/g," ");
+  return input ? commandCatalog.filter(command => command.startsWith(input) && command !== input).slice(0,5) : [];
+}
+function showSuggestions() {
+  const list = q("command-suggestions"), suggestions = suggestedCommands();
+  list.hidden = !suggestions.length;
+  list.replaceChildren(...suggestions.map(command => {
+    const li = document.createElement("li"), button = document.createElement("button");
+    button.type = "button"; fill(button,command);
+    button.addEventListener("click",() => {
+      q("console-input").value = command; q("console-input").focus(); showSuggestions();
+    });
+    li.append(button);
+    return li;
+  }));
+}
+q("console-input").addEventListener("input",showSuggestions);
+q("console-input").addEventListener("keydown",event => {
+  const input = event.currentTarget;
+  if (event.key === "ArrowUp" || event.key === "ArrowDown") {
+    event.preventDefault();
+    commandIndex = Math.min(commandHistory.length,Math.max(0,commandIndex + (event.key === "ArrowUp" ? -1 : 1)));
+    input.value = commandHistory[commandIndex] || "";
+  } else if (event.key === "Tab" && !event.shiftKey) {
+    const [completion] = suggestedCommands();
+    if (!completion) return;
+    event.preventDefault(); input.value = completion;
+  } else if (event.key === "Escape") {
+    q("command-suggestions").hidden = true; return;
+  } else {
+    return;
+  }
+  showSuggestions();
+});
+q("activity-search").addEventListener("input",renderActivity);
+q("activity-level").addEventListener("change",renderActivity);
+q("auto-scroll").addEventListener("change",renderActivity);
+on("clear-activity",() => { consoleClear = journalCursor; consoleOutput = []; renderActivity(); });
+on("console-form",async event => {
+  if (commandBusy) return;
+  const input = q("console-input"), line = input.value.trim();
+  input.value = ""; showSuggestions();
+  if (!line) return;
+  if (!/^sculk(?:\s|$)/u.test(line)) throw new Error(text("Begin each command with sculk.","모든 명령은 sculk로 시작합니다."));
+  commandBusy = true;
+  const runButton = event.target.querySelector("button"), revision = activityRevision;
+  runButton.disabled = true;
+  try {
+    const answer = await api("/api/console/execute",{line},false,70000);
+    if (!csrf || revision !== activityRevision) return;
+    const canonical = answer.output?.history ? "sculk " + answer.output.history : null;
+    if (canonical && commandHistory.at(-1) !== canonical) commandHistory = commandHistory.concat(canonical).slice(-32);
+    commandIndex = commandHistory.length;
+    const output = answer.ok ? answer.output.text : answer.error;
+    const bound = 24_000;
+    const excerpt = output?.length > bound ? output.slice(0,bound) + "\n" + text("Output truncated.","출력이 잘렸습니다.") : output;
+    const message = [canonical,excerpt?.trim() || text("Command completed.","명령이 완료됐습니다.")].filter(Boolean).join("\n");
+    consoleOutput = consoleOutput.concat({time:Date.now()/1000,level:answer.ok ? "info" : "error",message}).slice(-16);
+    renderActivity();
+    if (canonical?.startsWith("sculk update ")) await loadRelease();
+    await poll();
+  } finally {
+    commandBusy = false; runButton.disabled = false;
+  }
+},"submit");
+
+all("[data-language]").forEach(button => button.addEventListener("click",() => setLanguage(text("ko","en"))));
+all("[data-page-link]").forEach(button => button.addEventListener("click",run(() => selectView(button.dataset.pageLink))));
+q("theme-toggle").addEventListener("click",() => setTheme(theme === "dark" ? "light" : "dark"));
+q("theme-select").addEventListener("change",event => setTheme(event.target.value));
+q("language-select").addEventListener("change",event => setLanguage(event.target.value));
+q("show-password").addEventListener("click",() => syncPasswordVisibility(q("account").elements.password.type === "password"));
+function setLanguage(value) {
+  language.current = value; preference("sculk-language",value); updateLanguage();
+}
+function setTheme(value) {
+  theme = value; preference("sculk-theme",value); applyTheme();
+}
+function applyTheme() {
+  document.body.classList.toggle("light",theme === "light");
+  q("theme-select").value = theme;
+  fill(q("theme-toggle"),theme === "light" ? text("Dark","어둡게") : text("Light","밝게"));
+}
+function syncPasswordVisibility(show = q("account").elements.password.type === "text") {
+  const button = q("show-password");
+  q("account").elements.password.type = show ? "text" : "password";
+  button.setAttribute("aria-pressed",String(show));
+  const label = show ? text("Hide","숨기기") : text("Show","표시");
+  fill(button,label); button.setAttribute("aria-label",label + text(" password"," 비밀번호"));
+}
+window.addEventListener("beforeunload",event => { if (editor.dirty) {event.preventDefault(); event.returnValue = "";} });
+q("script-name").addEventListener("input",()=>{editor.dirty=true;redrawEditor();});
+q("protocol-panel").addEventListener("toggle",run(() => q("protocol-panel").open ? loadTrace() : undefined));
 all("[data-view]").forEach(button => button.addEventListener("click",run(() => selectView(button.dataset.view))));
 on("login",async () => {
   const form = q("login"), password = form.elements.password.value, setup = setupRequired ? form.elements.setup.value : null;
@@ -747,7 +1004,10 @@ on("change-password",async () => {
   await api("/api/password/change",body);
   await showGate();
 },"submit");
-on("logout",async () => { await api("/api/logout",{confirm:true}); await showGate(); });
+on("logout",async () => {
+  if (editor.dirty && !ask("Log out and discard unsaved edits?","저장하지 않은 변경을 버리고 로그아웃할까요?")) return;
+  await api("/api/logout",{confirm:true}); await showGate();
+});
 on("account",async () => {
   const button = q("account").querySelector('button[type="submit"]');
   if (authSubmitting || button.disabled) return;
@@ -757,6 +1017,7 @@ on("account",async () => {
   authSubmitting = true;
   authNotice = null;
   e.password.value = "";
+  syncPasswordVisibility(false);
   let submitted = false;
   drawAccount();
   try {
@@ -1029,7 +1290,6 @@ on("policy",async () => {
   await api("/api/runtime/policy",{writes:e.writes.checked,member_directory:e.member_directory.checked,prefixes:prefixes.length?prefixes:null,confirm:true});
   notify(text("Runtime policy saved.","런타임 정책을 저장했습니다.")); await poll();
 },"submit");
-on("open-script",async () => openScript(q("script-list").value));
 on("new-script",async () => {
   if (editor.dirty && !ask("Discard unsaved edits?","저장하지 않은 변경을 버릴까요?")) return;
   editor = {name:null,version:null,dirty:false}; q("script-name").value = ""; q("source").value = ""; redrawEditor(); q("script-name").focus();

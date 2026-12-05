@@ -144,6 +144,7 @@ pub struct Job {
     selected_profile_stamp: OnceLock<[u8; 32]>,
     pub attested: AtomicBool,
     active: AtomicBool,
+    reconnects: AtomicU64,
     pub done: AtomicBool,
     stop: watch::Sender<bool>,
     runtime_stop: watch::Sender<bool>,
@@ -154,6 +155,7 @@ pub struct Job {
     monitor: Monitor,
     runtime: Arc<Mutex<RuntimeStatus>>,
     room_control: Mutex<Option<multi::Rooms>>,
+    activity: Arc<super::activity::Activity>,
     restart: Mutex<Option<Vec<RoomId>>>,
 }
 
@@ -225,6 +227,7 @@ impl Coordinator {
                 room.is_some() && prepared.require_validated_profile().is_ok(),
             ),
             active: AtomicBool::new(false),
+            reconnects: AtomicU64::new(0),
             done: AtomicBool::new(false),
             stop,
             runtime_stop,
@@ -235,9 +238,13 @@ impl Coordinator {
             monitor,
             runtime: Arc::new(Mutex::new(RuntimeStatus::default())),
             room_control: Mutex::new(None),
+            activity: state.activity.clone(),
             restart: Mutex::new(None),
         });
         *slot = Some(job.clone());
+        state
+            .activity
+            .record("info", "account", "awaiting-authorization");
         tokio::spawn(async move {
             let _completion = Completion(job.clone());
             let run = job.run(state.clone(), prepared, approval, receiver, cancel);
@@ -349,6 +356,9 @@ impl Job {
 
     fn phase(&self, phase: &'static str) {
         if let Ok(mut details) = self.details.lock() {
+            if details.phase != phase {
+                self.activity.record("info", "session", phase);
+            }
             details.phase = phase;
             details.updated_at = super::timestamp();
         }
@@ -359,6 +369,7 @@ impl Job {
         if single {
             self.phase("controlled-command");
         } else if let Ok(mut details) = self.details.lock() {
+            self.activity.record("info", "bot-start", "passed");
             details.phase = "running";
             details.updated_at = super::timestamp();
             details.busy = false;
@@ -416,6 +427,7 @@ impl Job {
         }
         self.reload
             .send_modify(|sequence| *sequence = sequence.wrapping_add(1));
+        self.activity.record("info", "script-reload", "requested");
         Ok(())
     }
 
@@ -687,7 +699,14 @@ impl Job {
         } else {
             self.progress.stage.get()
         };
+        let (generation, heartbeat) = self.monitor.heartbeat_status();
         json!({
+            "generation": generation,
+            "heartbeat": heartbeat.map(|entry| json!({
+                "time_ms": entry.time_ms, "status":format!("{:?}",entry.status),
+                "elapsed_ms":entry.elapsed.map(|elapsed| elapsed.as_millis()),
+            })),
+            "reconnect_attempts":self.reconnects.load(Ordering::Relaxed),
             "attempt_id":self.id.to_string(), "pending":!self.done.load(Ordering::Acquire),
             "started_at":self.started_at,"updated_at":details.updated_at,"finished_at":details.finished_at,
             "loginlist_submission":self.progress.login_submission(),
@@ -716,9 +735,10 @@ impl Job {
 
     pub(super) fn console_rooms(
         &self,
+        controller: Controller,
         room: Option<RoomId>,
     ) -> std::result::Result<Value, ApiError> {
-        self.check_controller(Controller::Console)?;
+        self.check_controller(controller)?;
         let details = self.details.lock().map_err(|_| ApiError::internal())?;
         if let Some(room) = room {
             if Some(room) == self.room() {
@@ -769,6 +789,15 @@ impl Job {
     }
 
     fn complete_action(&self, action: &'static str, outcome: &'static str) {
+        self.activity.record(
+            match outcome {
+                "passed" | "stopped" | "acknowledged" => "info",
+                "reconnecting" | "delivery-unknown" => "warn",
+                _ => "error",
+            },
+            action,
+            outcome,
+        );
         if let Ok(mut details) = self.details.lock() {
             details.busy = false;
             details.action = action;
@@ -857,6 +886,12 @@ impl Job {
         } else {
             details.outcome = "disconnected";
         }
+        let level = match details.phase {
+            "failed" => "error",
+            "reauthorization-required" => "warn",
+            _ => "info",
+        };
+        self.activity.record(level, details.phase, details.outcome);
     }
 
     async fn run(
@@ -1074,6 +1109,7 @@ impl Job {
                         if !*cancel.borrow() {
                             self.phase("connecting");
                             self.complete_action("account", "reconnecting");
+                            self.reconnects.fetch_add(1, Ordering::Relaxed);
                             session = authorized.recover(&self.progress, cancel.clone()).await?;
                             continue;
                         }
@@ -1232,6 +1268,7 @@ impl Job {
                 }
                 self.phase("connecting");
                 self.complete_action("account", "reconnecting");
+                self.reconnects.fetch_add(1, Ordering::Relaxed);
                 session = authorized.recover(&self.progress, cancel.clone()).await?;
                 continue;
             }

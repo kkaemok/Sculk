@@ -36,6 +36,7 @@ async function main() {
     const page = await context.newPage();
     const errors = [];
     page.on("pageerror", error => errors.push(error.name));
+    await page.route("**/*",route => route.request().url().startsWith(origin + "/") ? route.continue() : route.abort());
     await page.goto(origin);
     await page.locator("#setup-row").waitFor();
     await page.locator('#login [name="setup"]').fill(setup);
@@ -110,6 +111,51 @@ async function main() {
     }
     await page.unroute("**/api/account/start");
 
+    if (!baseline) {
+      let registration = true, challenge = false, approvals = 0, selectedRoom = null;
+      const room = {id:"9007199254740993",name:"테스트 room",type:"open",member_count:12};
+      const operation = () => ({phase:registration ? "awaiting-device-approval" : challenge ? "connecting" : "awaiting-room-selection",
+        pending:true,owner:true,busy:false,registration,challenge_available:challenge,milestones:{},runtime:{}});
+      const statusStub = route => route.fulfill({json:{operation:operation(),uptime_seconds:1,rss_kib:null,room_limit:9}});
+      const accountStub = route => route.fulfill({json:{operation:operation(),recovery:{state:"available"}}});
+      const privateStub = route => route.fulfill({json:{challenge:challenge ? "042001" : null,rooms:{rooms:[room],complete:false}}});
+      await page.route("**/api/status",statusStub);
+      await page.route("**/api/account/status",accountStub);
+      await page.route("**/api/private",privateStub);
+      await page.route("**/api/account/register",route => {
+        assert.equal(route.request().postDataJSON().confirm,true);
+        approvals++; registration = false; challenge = true;
+        return route.fulfill({json:{ok:true}});
+      });
+      await page.route("**/api/rooms/select",route => {
+        const data = route.request().postDataJSON();
+        assert.equal(data.confirm,true);
+        selectedRoom = data.room;
+        return route.fulfill({json:{started:true}});
+      });
+      await page.reload();
+      await page.locator('[data-view="authentication"]').click();
+      await page.locator("#register-yes").click();
+      await page.locator("#challenge").getByText("042001",{exact:true}).waitFor();
+      assert.equal(approvals,1);
+      challenge = false;
+      await page.locator('[data-view="rooms"]').click();
+      await page.locator("#room-selection-count").getByText("Selected 0 / 9",{exact:true}).waitFor();
+      await page.locator("#room-search").fill("테스트");
+      const toggle = page.locator("#room-list").getByRole("switch",{name:"테스트 room"});
+      await toggle.waitFor();
+      page.once("dialog",dialog => dialog.accept());
+      await toggle.check();
+      await page.waitForFunction(() => document.querySelector("#room-selection-count").textContent === "Selected 1 / 9");
+      assert.equal(selectedRoom,room.id);
+      assert.deepEqual(JSON.parse(await fs.readFile(path.join(root,"private","web-rooms.json"))),[room.id]);
+      await page.unroute("**/api/status",statusStub);
+      await page.unroute("**/api/account/status",accountStub);
+      await page.unroute("**/api/private",privateStub);
+      await page.unroute("**/api/account/register");
+      await page.unroute("**/api/rooms/select");
+    }
+
     const now = Math.floor(Date.now()/1000);
     const ledger = JSON.stringify({passwords:[now-60],connections:[now-45],intervention:"rejected",
       origin:{stage:"loginlist",recorded_at:now-40,budget:null,server_status:-329,http_status:null}});
@@ -147,18 +193,14 @@ async function main() {
       assert.ok(await page.evaluate(async () => {
         await document.fonts.ready;
         const panel = getComputedStyle(document.querySelector(".account-status"));
-        const logo = [...document.querySelectorAll(".rail .brand-mark > span")];
-        const monochrome = color => {
-          const channels = (color.match(/\d+/g) || []).slice(0,3);
-          return channels.length === 3 && channels.every(channel => channel === channels[0]);
-        };
-        return document.fonts.check('14px "JetBrains Mono"')
+        const logo = document.querySelector(".rail .logo");
+        const blocks = [...logo.querySelectorAll("rect")].map(rect =>
+          ["x","y","width","height"].map(attr => Number(rect.getAttribute(attr) || 0)));
+        return document.fonts.check('13px "JetBrains Mono"')
           && panel.fontFamily.startsWith('"JetBrains Mono"')
           && panel.borderRadius === "0px"
-          && monochrome(panel.borderLeftColor)
-          && logo.length === 5
-          && logo.every(block => block.offsetWidth > 0 && block.offsetWidth === block.offsetHeight
-            && monochrome(getComputedStyle(block).backgroundColor));
+          && logo.getAttribute("viewBox") === "0 0 25 25"
+          && JSON.stringify(blocks) === JSON.stringify([[0,0,7,7],[9,0,7,7],[0,9,7,7],[9,18,7,7],[18,18,7,7]]);
       }));
       const license = await page.request.get(origin + "/fonts/OFL.txt");
       assert.equal(license.status(),200);

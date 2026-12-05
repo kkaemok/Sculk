@@ -12,3 +12,12 @@ pub(crate) fn display() -> String {
         _ => format!("v{VERSION}+local"),
     }
 }
+
+#[cfg(feature = "web")]
+pub(crate) fn channel() -> &'static str {
+    match option_env!("SCULK_RELEASE_KIND") {
+        Some("stable") => "stable",
+        Some("development") => "development",
+        _ => "local",
+    }
+}

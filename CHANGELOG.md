@@ -1,6 +1,17 @@
 # Changelog
 
-## Unreleased
+## v0.3.0
+
+- Redesign the embedded web panel around Overview, Console, Rooms, Scripts,
+  Account and Settings. Include square light and dark themes, local JetBrains
+  Mono fonts, responsive navigation and English and Korean preferences.
+- Use one administrative dispatcher for the browser and hosting consoles. Add
+  a bounded sanitized activity view, command completion, session-only history,
+  protocol filtering and diagnostic export.
+- Present real session health, authorized rooms, compiler output, recovery
+  diagnostics and verified update staging in the redesigned workspace.
+
+## v0.2.0
 
 ### Account session stabilization
 
@@ -31,7 +42,7 @@ future improvements. [Account recovery and upgrade notes](docs/recovery.md)
 - Install and update the Hydrodactyl/Pterodactyl Egg from GitHub Releases using
   a shared startup script, atomic binary replacement, and console rollback.
 - Install the Hydrodactyl/Pterodactyl Egg from verified GitHub release binaries
-  on x86-64 and AArch64. Preserve panel volumes, commit pins and rollback while
+  on x86-64 and AArch64. Preserve panel volumes, semantic version pins and rollback while
   removing source compilation from panel installation.
 - Share the CLI command registry with terminal and hosting-panel stdin.
   Support read-only bot lifecycle controls, script reload, authenticated

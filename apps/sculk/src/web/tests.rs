@@ -39,7 +39,9 @@ impl Fixture {
             files,
             admin,
             coordinator: Coordinator::default(),
+            activity: Arc::default(),
             changes: tokio::sync::Mutex::new(()),
+            browser_command: tokio::sync::Mutex::new(()),
             preflight: Mutex::default(),
             account_request: Mutex::default(),
             started: Instant::now(),
@@ -323,14 +325,22 @@ async fn console_recovery_is_single_use_and_serialized_against_browser_mutations
     let (cookie, _, origin) = fixture.setup().await;
     let lock = fixture.state.changes.lock().await;
     let handle = tokio::runtime::Handle::current();
-    assert!(
-        console::execute(&fixture.state, "sculk password reset", &handle)
-            .await
-            .is_err()
-    );
-    assert!(console::execute(&fixture.state, "sculk bot start", &handle)
-        .await
-        .is_err());
+    assert!(console::execute(
+        &fixture.state,
+        "sculk password reset",
+        Controller::Console,
+        &handle
+    )
+    .await
+    .is_err());
+    assert!(console::execute(
+        &fixture.state,
+        "sculk bot start",
+        Controller::Console,
+        &handle
+    )
+    .await
+    .is_err());
     drop(lock);
     let token = fixture.state.admin.issue_setup().unwrap();
     tokio::time::sleep(Duration::from_secs(1)).await;
@@ -364,9 +374,11 @@ async fn console_recovery_is_single_use_and_serialized_against_browser_mutations
         "sculk script reload",
         "sculk auth login account.json",
     ] {
-        assert!(console::execute(&fixture.state, command, &handle)
-            .await
-            .is_err());
+        assert!(
+            console::execute(&fixture.state, command, Controller::Console, &handle)
+                .await
+                .is_err()
+        );
     }
     assert!(!fixture.state.coordinator.pending());
     fixture.finish().await;
@@ -834,5 +846,84 @@ async fn reference_preset_requires_explicit_consent_and_does_not_replace_profile
     let viewed = fixture.http("/api/profile", None, &headers).await;
     assert_eq!(viewed.value["profile"]["email"], "fixture@example.invalid");
     assert_eq!(viewed.value["profile"]["server_key_sha256"], REFERENCE_PIN);
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn browser_console_uses_shared_commands_without_capturing_private_input() {
+    let fixture = Fixture::open().await;
+    let (cookie, csrf, origin) = fixture.setup().await;
+    let headers = [
+        ("Origin", origin.as_str()),
+        ("Cookie", cookie.as_str()),
+        ("X-Sculk-Csrf", csrf.as_str()),
+    ];
+    assert_eq!(fixture.http("/api/activity", None, &[]).await.code, 401);
+    let command = |line| Some(json!({"line":line}));
+    assert_eq!(
+        fixture
+            .http(
+                "/api/console/execute",
+                command("sculk status"),
+                &headers[..2]
+            )
+            .await
+            .code,
+        403,
+    );
+    let catalog = fixture.http("/api/console/commands", None, &headers).await;
+    let names = catalog.value["commands"].as_array().unwrap();
+    assert!(names.contains(&json!("account recovery status")));
+    assert!(!names.contains(&json!("password reset")));
+    let version = fixture
+        .http("/api/console/execute", command("sculk version"), &headers)
+        .await;
+    assert_eq!(version.value["ok"], true);
+    assert_eq!(version.value["output"]["history"], "version");
+    assert!(version.value["output"]["text"]
+        .as_str()
+        .unwrap()
+        .contains(crate::build_version::VERSION));
+    let search = fixture
+        .http(
+            "/api/console/execute",
+            command("sculk syntax search \"message\""),
+            &headers,
+        )
+        .await;
+    assert_eq!(search.value["ok"], true);
+    assert!(search.value["output"]["history"].is_null());
+    let room_check = fixture
+        .http(
+            "/api/console/execute",
+            command("sculk rooms list"),
+            &headers,
+        )
+        .await;
+    assert_eq!(room_check.value["error"], "no-account-operation");
+    let forbidden = fixture
+        .http(
+            "/api/console/execute",
+            command("sculk password reset never-record-this"),
+            &headers,
+        )
+        .await;
+    assert_eq!(forbidden.value["ok"], false);
+    assert!(!forbidden.value.to_string().contains("never-record-this"));
+    assert!(!fixture.state.admin.recovery_available());
+    let malformed = fixture
+        .http("/api/console/execute", command("echo hello"), &headers)
+        .await;
+    assert_eq!(malformed.value["ok"], false);
+    assert!(fixture.state.coordinator.get().is_none());
+
+    fixture.state.activity.record("info", "test", "passed");
+    let activity = fixture.http("/api/activity?after=0", None, &headers).await;
+    assert_eq!(activity.value["entries"][0]["event"], "test");
+    let cleared = fixture.http("/api/activity?after=1", None, &headers).await;
+    assert_eq!(cleared.value["entries"], json!([]));
+    let export = fixture.http("/api/diagnostics", None, &headers).await;
+    assert_eq!(export.value["activity"][0]["outcome"], "passed");
+    assert!(!export.value.to_string().contains("never-record-this"));
     fixture.finish().await;
 }

@@ -200,16 +200,24 @@ fn cli(args: Vec<String>) -> Result<ExitCode> {
 }
 
 fn common(invocation: Invocation<'_>) -> Result<bool> {
-    match invocation.command {
+    let Some(output) = common_output(invocation)? else {
+        return Ok(false);
+    };
+    print!("{output}");
+    Ok(true)
+}
+
+fn common_output(invocation: Invocation<'_>) -> Result<Option<String>> {
+    let output = match invocation.command {
         AdminCommand::Help => admin_command::help(invocation)?,
         AdminCommand::Version => {
             admin_command::empty(invocation.args)?;
-            admin_command::version();
+            admin_command::version()
         }
         AdminCommand::Syntax => syntax(invocation.action, invocation.args)?,
-        _ => return Ok(false),
-    }
-    Ok(true)
+        _ => return Ok(None),
+    };
+    Ok(Some(output))
 }
 
 fn doctor(host: &Host<'_>) -> Result<()> {
@@ -251,24 +259,38 @@ fn local_scripts(path: &Path, action: &str, args: &[&str]) -> Result<ExitCode> {
 }
 
 fn script_commands(program: &CompiledScripts, hidden: bool) {
+    print!("{}", script_command_output(program, hidden));
+}
+
+fn script_command_output(program: &CompiledScripts, hidden: bool) -> String {
+    use std::fmt::Write as _;
+    let mut output = String::new();
     for command in program
         .commands()
         .filter(|command| !command.hidden || hidden)
     {
-        println!(
+        let _ = writeln!(
+            &mut output,
             "{} prefixes={:?} aliases={:?} cooldown-ms={:?}",
             command.name, command.prefixes, command.aliases, command.cooldown_ms
         );
         if let Some(description) = &command.description {
-            println!("  {}", description.escape_debug());
+            let _ = writeln!(&mut output, "  {}", description.escape_debug());
         }
         if let Some(usage) = &command.usage {
-            println!("  Usage {}", usage.escape_debug());
+            let _ = writeln!(&mut output, "  Usage {}", usage.escape_debug());
         }
         for arg in command.arguments {
-            println!("  {} {:?} optional={}", arg.name, arg.kind, arg.optional());
+            let _ = writeln!(
+                &mut output,
+                "  {} {:?} optional={}",
+                arg.name,
+                arg.kind,
+                arg.optional()
+            );
         }
     }
+    output
 }
 
 fn local_update(action: &str, args: &[&str]) -> Result<ExitCode> {
@@ -288,7 +310,9 @@ fn local_update(action: &str, args: &[&str]) -> Result<ExitCode> {
     }
 }
 
-fn syntax(action: &str, options: &[&str]) -> Result<()> {
+fn syntax(action: &str, options: &[&str]) -> Result<String> {
+    use std::fmt::Write as _;
+    let mut output = String::new();
     use sculk_script::{syntax_catalog, SyntaxCategory};
     let catalog = syntax_catalog();
     if let ("export", ["--format", "json"]) = (action, options) {
@@ -313,11 +337,12 @@ fn syntax(action: &str, options: &[&str]) -> Result<()> {
             "capability": entry.capability, "availability": entry.availability,
             "runtime_cost": entry.cost, "description": entry.description, "aliases": entry.aliases,
         })).collect();
-        println!(
+        writeln!(
+            &mut output,
             "{}",
             serde_json::json!({"schema_version": 1, "counts": counts, "entries": entries})
-        );
-        return Ok(());
+        )?;
+        return Ok(output);
     }
     let (mode, filter) = match (action, options) {
         ("list", []) => ("all", ""),
@@ -341,28 +366,30 @@ fn syntax(action: &str, options: &[&str]) -> Result<()> {
             continue;
         }
         found = true;
-        println!(
+        writeln!(
+            &mut output,
             "{} / {} / {}",
             entry.category.name(),
             entry.group,
             entry.name
-        );
+        )?;
         if action == "info" {
-            println!("  {}", entry.signature);
-            println!("  {}", entry.description);
-            println!(
+            writeln!(&mut output, "  {}", entry.signature)?;
+            writeln!(&mut output, "  {}", entry.description)?;
+            writeln!(
+                &mut output,
                 "  Context {} | Capability {} | Status {} | Base cost {}",
                 entry.context, entry.capability, entry.availability, entry.cost
-            );
+            )?;
             if !entry.aliases.is_empty() {
-                println!("  Aliases {}", entry.aliases.join(", "));
+                writeln!(&mut output, "  Aliases {}", entry.aliases.join(", "))?;
             }
         }
     }
     if !found {
         return Err("no matching implemented syntax".into());
     }
-    Ok(())
+    Ok(output)
 }
 
 fn script_diagnostics(path: &Path) -> Result<ExitCode> {

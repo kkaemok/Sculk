@@ -1,14 +1,22 @@
-//! The hosting console is a local operator interface. It never reads passwords.
+//! The hosting and browser consoles use the same command parser and services.
 use super::{
     activate_runtime, job, parse_room_id, script_diagnostics, session::Controller, Activate, State,
 };
 use crate::{
     admin_command::{self, Command, Invocation},
-    common, script_commands, Host, Result,
+    common_output, script_command_output, Host, Result,
 };
+use serde::Serialize;
 use serde_json::json;
 use std::sync::Arc;
 use tokio::sync::mpsc;
+use zeroize::Zeroizing;
+
+#[derive(Serialize)]
+pub(super) struct Output {
+    text: String,
+    history: Option<&'static str>,
+}
 
 pub(super) async fn run(
     state: Arc<State>,
@@ -21,12 +29,13 @@ pub(super) async fn run(
             if line.is_empty() {
                 continue;
             }
-            execute(&state, line, &server).await
+            execute(&state, line, Controller::Console, &server).await
         } else {
             Err("invalid or oversized console line".into())
         };
-        if let Err(error) = result {
-            eprintln!("sculk: {error}");
+        match result {
+            Ok(output) => print!("{}", output.text),
+            Err(error) => eprintln!("sculk: {error}"),
         }
     }
 }
@@ -34,32 +43,51 @@ pub(super) async fn run(
 pub(super) async fn execute(
     state: &Arc<State>,
     line: &str,
+    controller: Controller,
     server: &tokio::runtime::Handle,
-) -> Result<()> {
-    let words = admin_command::tokenize(line)?;
+) -> Result<Output> {
+    let words = Zeroizing::new(admin_command::tokenize(line)?);
     let args = words.iter().map(String::as_str).collect::<Vec<_>>();
     let invocation = admin_command::resolve(&args)?;
-    if common(invocation)? {
-        return Ok(());
+    if matches!(controller, Controller::Browser(_))
+        && !admin_command::browser_available(invocation.command, invocation.action)
+    {
+        return Err("Use the Account or Settings page for authentication and passwords. Startup commands require the host.".into());
+    }
+    let text = command(state, invocation, controller, server).await?;
+    let history = admin_command::history_path(invocation);
+    Ok(Output { text, history })
+}
+
+async fn command(
+    state: &Arc<State>,
+    invocation: Invocation<'_>,
+    controller: Controller,
+    server: &tokio::runtime::Handle,
+) -> Result<String> {
+    if let Some(output) = common_output(invocation)? {
+        return Ok(output);
     }
     let Invocation {
         command,
         action,
         args,
     } = invocation;
-    match (command, action, args) {
+    let epoch = match controller {
+        Controller::Browser(epoch) => epoch,
+        Controller::Console => 0,
+    };
+    let output = match (command, action, args) {
         (Command::Status, "", []) => {
             let state = state.clone();
-            let status = tokio::task::spawn_blocking(move || super::status(&state, 0)).await?;
-            println!("{status}");
+            tokio::task::spawn_blocking(move || super::status(&state, epoch)).await?.to_string()
         }
         (Command::Account, "status" | "recovery", []) => {
             let state = state.clone();
-            let report = tokio::task::spawn_blocking(move || {
+            tokio::task::spawn_blocking(move || {
                 if action == "recovery" { super::account_recovery(&state) }
-                else { super::account_report(&state, 0) }
-            }).await?;
-            println!("{report}");
+                else { super::account_report(&state, epoch) }
+            }).await?.to_string()
         }
         (Command::Protocol, "status" | "monitor" | "stats", []) => {
             let mut report = state.coordinator.get().map_or_else(
@@ -69,57 +97,53 @@ pub(super) async fn execute(
             if action != "monitor" {
                 report.as_object_mut().expect("diagnostic object").remove("entries");
             }
-            println!("{report}");
+            report.to_string()
         }
         (Command::Rooms, "list" | "info", [] | [_]) => {
+            let job = job(state).map_err(|error| error.1)?;
             let room = match (action, args) {
                 ("list", []) => None,
                 ("info", [id]) => Some(parse_room_id(id).map_err(|error| error.1)?),
-                ("info", []) => Some(job(state).map_err(|error| error.1)?.room().ok_or("no verified room selected")?),
+                ("info", []) => Some(job.room().ok_or("no verified room selected")?),
                 _ => return Err("use sculk rooms list or sculk rooms info [ROOM_ID]".into()),
             };
-            let job = job(state).map_err(|error| error.1)?;
-            println!("{}", job.console_rooms(room).map_err(|error| error.1)?);
+            job.console_rooms(controller, room).map_err(|error| error.1)?.to_string()
         }
         (Command::Doctor | Command::Script, "check" | "", [] | ["--json"]) => {
             if command == Command::Doctor {
                 admin_command::empty(args)?;
             }
             let state = state.clone();
-            let result = tokio::task::spawn_blocking(move || script_diagnostics(&state)).await?;
-            println!("{result}");
+            tokio::task::spawn_blocking(move || script_diagnostics(&state)).await?.to_string()
         }
         (Command::Script, "list", []) => {
             let state = state.clone();
             let names = tokio::task::spawn_blocking(move || state.files.scripts.scripts()).await??;
-            for name in names {
-                println!("{}", name.escape_debug());
-            }
+            names.iter().map(|name| name.escape_debug().to_string()).collect::<Vec<_>>().join("\n")
         }
         (Command::Script, "commands", [] | ["--all"]) => {
             let hidden = !args.is_empty();
             let state = state.clone();
-            tokio::task::spawn_blocking(move || -> Result<()> {
+            tokio::task::spawn_blocking(move || -> Result<String> {
                 let host = Host {config: state.runtime_config()?, directory: &state.root};
                 let (_, program) = super::installed_snapshot(&host, &state.files.scripts, Arc::default())?;
-                script_commands(&program, hidden);
-                Ok(())
-            }).await??;
+                Ok(script_command_output(&program, hidden))
+            }).await??
         }
         (Command::Account, "check", []) => {
             let state = state.clone();
-            println!("{}", tokio::task::spawn_blocking(move || super::validate_profile(&state)).await?);
+            tokio::task::spawn_blocking(move || super::validate_profile(&state)).await?.to_string()
         }
         (Command::Account, "login", _) => return Err("authorize KakaoTalk in the browser. The running console never accepts account credentials.".into()),
-        (Command::Password, "status", []) => super::password::print_status(!state.admin.bootstrap_required()),
-        (Command::Password, "set", []) => {
-            if state.admin.bootstrap_required() {
-                issue_token(state)?;
-            } else {
-                println!("Use Configuration → Administrator password in the browser. If locked out, use sculk password reset in this private console.");
-            }
+        (Command::Password, "status", []) => super::password::status_text(!state.admin.bootstrap_required()).into(),
+        (Command::Password, "set", []) if !state.admin.bootstrap_required() => {
+            "Use Settings → Administrator password in the browser. If locked out, use sculk password reset in this private console.".into()
         }
-        (Command::Password, "reset", []) => issue_token(state)?,
+        (Command::Password, "set" | "reset", []) => {
+            // The token is written only to the hosting terminal. It never enters an Output.
+            issue_token(state)?;
+            String::new()
+        }
         (Command::Password, _, _) => return Err("the running console accepts no password arguments or stdin secrets. Use the browser.".into()),
         (Command::Bot, _, _) | (Command::Account, "disconnect" | "preflight", _) | (Command::Script, "reload", _) => {
             let _changes = state.changes.try_lock().map_err(|_| "another management change is in progress")?;
@@ -127,46 +151,63 @@ pub(super) async fn execute(
                 (Command::Account, "preflight", ["--confirm"]) => {
                     let _runtime = server.enter();
                     super::preflight(state.clone()).map_err(|error| error.1)?;
-                    println!("Network preflight started. See sculk status.");
+                    "Network preflight started. See sculk status."
                 }
                 (Command::Account, "preflight", _) => return Err("use sculk auth preflight --confirm for the saved profile".into()),
                 (Command::Account, "disconnect", []) => {
-                    job(state).map_err(|error| error.1)?.cancel();
-                    println!("Account disconnect requested.");
+                    let job = job(state).map_err(|error| error.1)?;
+                    if matches!(controller, Controller::Browser(_)) {
+                        job.check_controller(controller).map_err(|error| error.1)?;
+                    }
+                    job.cancel();
+                    "Account disconnect requested."
                 }
                 (Command::Script, "reload", []) => {
                     let job = job(state).map_err(|error| error.1)?;
-                    job.check_controller(Controller::Console).map_err(|error| error.1)?;
+                    job.check_controller(controller).map_err(|error| error.1)?;
                     job.reload().map_err(|error| error.1)?;
-                    println!("Script reload requested. See sculk status for the result.");
+                    "Script reload requested. See sculk status for the result."
                 }
                 (Command::Bot, "start", args) => {
                     let rooms = (!args.is_empty()).then(|| args.iter().map(|id| (*id).to_string()).collect());
-                    activate_runtime(state, Controller::Console, Activate {
+                    activate_runtime(state, controller, Activate {
                         writes: false, confirm: true, trigger: None, rooms,
                     }).map_err(|error| error.1)?;
-                    println!("Read-only bot start requested.");
+                    "Read-only bot start requested."
                 }
                 (Command::Bot, "stop", []) => {
-                    job(state).map_err(|error| error.1)?.stop(Controller::Console).map_err(|error| error.1)?;
-                    println!("Bot stop requested. The account remains connected if healthy.");
+                    job(state).map_err(|error| error.1)?.stop(controller).map_err(|error| error.1)?;
+                    "Bot stop requested. The account remains connected if healthy."
                 }
                 (Command::Bot, "restart", []) => {
-                    job(state).map_err(|error| error.1)?.restart_read_only().map_err(|error| error.1)?;
-                    println!("Read-only bot restart requested on the current connection.");
+                    let job = job(state).map_err(|error| error.1)?;
+                    job.check_controller(controller).map_err(|error| error.1)?;
+                    job.restart_read_only().map_err(|error| error.1)?;
+                    "Read-only bot restart requested on the current connection."
                 }
                 _ => return Err("invalid command arguments. Use sculk help.".into()),
-            }
+            }.into()
         }
         (Command::Update, _, []) => {
             #[cfg(target_os = "linux")]
-            crate::panel_release::console_update(action).await?;
+            {
+                let result = crate::panel_release::command_output(action).await;
+                if matches!(controller, Controller::Browser(_)) {
+                    result.map_err(|_| "Update failed. Check deployment and network access in Settings.")?
+                } else {
+                    result?
+                }
+            }
             #[cfg(not(target_os = "linux"))]
             return Err("startup updates require a managed Linux deployment".into());
         }
         _ => return Err(admin_command::unavailable(invocation)),
-    }
-    Ok(())
+    };
+    Ok(if output.is_empty() || output.ends_with('\n') {
+        output
+    } else {
+        output + "\n"
+    })
 }
 
 fn issue_token(state: &State) -> Result<()> {

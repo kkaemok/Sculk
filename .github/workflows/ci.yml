@@ -21,6 +21,16 @@ jobs:
       - run: cargo test --workspace --locked
       - run: cargo test --workspace --all-features --locked
       - run: cargo build --workspace --release --all-features --locked
+      - name: Verify the web workspace in Chromium
+        shell: bash
+        run: |
+          dependencies="$(mktemp -d)"
+          trap 'rm -rf -- "$dependencies"' EXIT
+          npm install --prefix "$dependencies" --ignore-scripts --no-audit --no-fund playwright@1.62.1
+          export NODE_PATH="$dependencies/node_modules"
+          export CHROMIUM_PATH="$(command -v google-chrome)"
+          node scripts/web-smoke.cjs target/release/sculk
+          node scripts/web-auth-smoke.cjs target/release/sculk
       - name: Run the offline console
         shell: bash
         run: |

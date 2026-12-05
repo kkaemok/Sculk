@@ -49,6 +49,7 @@ async function run() {
     const page = await context.newPage();
     const exceptions = [];
     page.on("pageerror", error => exceptions.push(error.name));
+    await page.route("**/*",route => route.request().url().startsWith(origin + "/") ? route.continue() : route.abort());
     await page.goto(origin);
     await page.locator("#setup-row").waitFor({ state: "visible" });
     await page.locator('[name="setup"]').fill(setup);
@@ -71,22 +72,50 @@ async function run() {
     await page.locator("#source").fill('command 시험:\n    trigger:\n        reply "안녕 😀"\n');
     const editing = performance.now();
     await page.locator("#save-script").click();
-    await page.locator("#script-list").locator('option[value="브라우저.sc"]').waitFor({ state: "attached" });
+    await page.locator('#script-list [data-filename="브라우저.sc"]').waitFor({ state: "visible" });
     await page.locator("#validate-script").click();
     await page.locator("#script-errors").getByText(/시험/).waitFor();
     const validated = performance.now() - editing;
     assert.equal(await page.locator("#highlight").getByText("command", { exact: true }).count(), 1);
     await page.screenshot({ path: path.join(root, "editor.png") });
     await page.locator('[data-view="diagnostics"]').click();
+    const command = page.locator("#console-input");
+    await command.fill("sculk ver");
+    await page.locator("#command-suggestions").getByRole("button",{name:"sculk version"}).waitFor();
+    await command.press("Tab");
+    assert.equal(await command.inputValue(),"sculk version");
+    await command.press("Enter");
+    await page.locator("#console-activity").getByText(new RegExp("Sculk " + version.replaceAll("+","\\+"))).waitFor();
+    await command.press("ArrowUp");
+    assert.equal(await command.inputValue(),"sculk version");
+    await command.press("ArrowDown");
+    assert.equal(await command.inputValue(),"");
+    await command.fill("sculk password reset no-history-secret");
+    await command.press("Enter");
+    await page.locator("#console-activity").getByText(/authentication and passwords/).waitFor();
+    await command.press("ArrowUp");
+    assert.equal(await command.inputValue(),"sculk version");
+    await command.press("ArrowDown");
+    assert.ok(!(await page.locator("#console-activity").textContent()).includes("no-history-secret"));
+    await page.locator("#activity-level").selectOption("info");
+    assert.equal(await page.locator("#console-activity").getByText(/authentication and passwords/).count(),0);
+    await page.locator("#activity-level").selectOption("");
+    await page.locator("#activity-search").fill("management");
+    await page.locator("#console-activity").getByText(/management · started/).waitFor();
+    await page.locator("#clear-activity").click();
+    assert.equal(await page.locator("#console-activity .entry").count(),0);
+    await page.locator("#activity-search").clear();
     const [download] = await Promise.all([
       page.waitForEvent("download"), page.locator("#export-diagnostics").click(),
     ]);
     const report = await fs.readFile(await download.path(), "utf8");
     assert.equal(JSON.parse(report).stage, "not-started");
-    assert.ok(!report.includes(password) && !report.includes(setup));
+    assert.ok(!report.includes(password) && !report.includes(setup) && !report.includes("no-history-secret"));
+    assert.equal(JSON.parse(report).activity[0].event,"management");
+    assert.equal(JSON.parse(report).build.version,version);
     await page.setViewportSize({ width: 390, height: 844 });
     await page.locator('[data-view="overview"]').click();
-    await page.locator("#runtime").getByText(version, { exact: true }).waitFor();
+    await page.locator("#overview-release").getByText(version, { exact: true }).waitFor();
     const horizontal = await page.evaluate(() => document.documentElement.scrollWidth);
     assert.ok(horizontal <= 391, `Mobile layout overflows at ${horizontal}px`);
     const states = await page.evaluate(async () => {
@@ -101,6 +130,61 @@ async function run() {
     await page.locator('[data-view="configuration"]').click();
     await page.locator("#release-status").getByText(version, { exact: true }).waitFor();
     assert.equal(await page.locator("#check-update").isDisabled(), true);
+    await page.locator("#language-select").selectOption("en");
+    await page.locator("#theme-select").selectOption("light");
+    await page.reload();
+    await page.locator("#authentication").waitFor();
+    assert.ok(await page.locator("body").evaluate(node => node.classList.contains("light")));
+    assert.equal(await page.locator("html").getAttribute("lang"),"en");
+
+    const screenshots = process.env.SCULK_WEB_SCREENSHOTS;
+    if (screenshots) await fs.mkdir(screenshots,{recursive:true});
+    const viewports = [["desktop",1440,1000],["tablet",800,1000],["mobile",390,844]];
+    const pages = [["overview","overview"],["console","diagnostics"],["rooms","rooms"],["scripts","scripts"],["account","authentication"],["settings","configuration"]];
+    for (const [size,width,height] of viewports) {
+      await page.setViewportSize({width,height});
+      for (const theme of ["dark","light"]) {
+        await page.locator('[data-view="configuration"]').click();
+        await page.locator("#theme-select").selectOption(theme);
+        for (const [name,id] of pages) {
+          const nav = page.locator(`[data-view="${id}"]`);
+          await nav.click();
+          await page.locator(`#${id}`).waitFor();
+          assert.equal(await nav.getAttribute("aria-current"),"page");
+          if (name === "overview") await page.locator("#runtime .metric").last().waitFor();
+          if (name === "scripts") await page.locator("#script-list .file").first().waitFor();
+          if (name === "settings") await page.locator("#release-status").getByText(version,{exact:true}).waitFor();
+
+          assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), `${size} ${theme} ${name} overflows`);
+          if (screenshots) {
+            await page.evaluate(() => document.fonts.ready);
+            await page.screenshot({path:path.join(screenshots,`${size}-${theme}-${name}.png`),fullPage:true});
+          }
+        }
+      }
+    }
+
+    // Exercise the real update HTTP handlers against a bounded local launcher fixture.
+    const installed = version.split("+")[0], available = "v990.0.0";
+    await fs.mkdir(path.join(root,".sculk-update"));
+    await fs.writeFile(path.join(root,"version.json"),JSON.stringify({tag:installed}));
+    await fs.writeFile(path.join(root,"start.sh"),`#!/bin/bash
+case "$1" in
+  --check) echo '${JSON.stringify({installed,available,staged:false})}';;
+  --apply)
+    echo '${JSON.stringify({tag:available})}' > .sculk-update/staged.json
+    echo '${JSON.stringify({installed,available,staged:true})}';;
+  *) exit 1;;
+esac
+`);
+    await page.locator('[data-view="configuration"]').click();
+    await page.locator("#check-update").click();
+    await page.locator("#release-status").getByText(available,{exact:true}).waitFor();
+    await page.locator("#stage-update").click();
+    await page.locator("#update-result").getByText(/Restart to activate/).waitFor();
+    assert.equal(JSON.parse(await fs.readFile(path.join(root,".sculk-update/staged.json"))).tag,available);
+    assert.equal(server.exitCode,null);
+
     await page.locator('details:has(#change-password) summary').click();
     const replacement = crypto.randomBytes(24).toString("hex");
     const changePassword = page.locator("#change-password");

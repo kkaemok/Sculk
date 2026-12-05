@@ -72,14 +72,15 @@ pub(crate) fn run(path: &Path, args: &[&str]) -> Result<()> {
 }
 
 pub(super) fn print_status(configured: bool) {
-    println!(
-        "Administrator password is {}.",
-        if configured {
-            "configured"
-        } else {
-            "not configured"
-        }
-    );
+    println!("{}", status_text(configured));
+}
+
+pub(super) fn status_text(configured: bool) -> &'static str {
+    if configured {
+        "Administrator password is configured."
+    } else {
+        "Administrator password is not configured."
+    }
 }
 
 struct HiddenInput {

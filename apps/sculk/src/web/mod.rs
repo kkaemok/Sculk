@@ -1,4 +1,5 @@
 //! Same-origin, optional native administration. No bot work is driven by HTTP polling.
+mod activity;
 mod console;
 mod files;
 pub(crate) use files::Folder;
@@ -53,6 +54,7 @@ const FONT_BOLD: &[u8] = include_bytes!("assets/JetBrainsMono-Bold.woff2");
 const FONT_LICENSE: &str = include_str!("assets/JetBrainsMono-OFL.txt");
 const BODY_LIMIT: usize = 96 * 1024;
 const RAW_SCRIPT_LIMIT: usize = 65_536;
+const OPERATING_ROOM_LIMIT: usize = 16;
 
 struct State {
     root: PathBuf,
@@ -62,7 +64,9 @@ struct State {
     origin: Origin,
     admin: Admin,
     coordinator: Coordinator,
+    activity: Arc<activity::Activity>,
     changes: tokio::sync::Mutex<()>,
+    browser_command: tokio::sync::Mutex<()>,
     preflight: Mutex<Preflight>,
     account_request: Mutex<Option<AccountRequest>>,
     started: Instant,
@@ -152,12 +156,15 @@ pub(super) fn launch(path: &Path) -> Result<ExitCode> {
                 origin,
                 admin,
                 coordinator: Coordinator::default(),
+                activity: Arc::default(),
                 changes: tokio::sync::Mutex::new(()),
+                browser_command: tokio::sync::Mutex::new(()),
                 preflight: Mutex::new(Preflight::default()),
                 account_request: Mutex::default(),
                 started: Instant::now(),
                 shutdown: cancel.clone(),
             });
+            state.activity.record("info", "management", "started");
             println!(
                 "Sculk Web listening on {bind} ({}).",
                 crate::build_version::display()
@@ -205,7 +212,7 @@ async fn serve(
                         .max_headers(32)
                         .max_buf_size(32 * 1024)
                         .serve_connection(TokioIo::new(socket), svc);
-                    let _ = tokio::time::timeout(Duration::from_secs(20),connection).await;
+                    let _ = tokio::time::timeout(Duration::from_secs(75),connection).await;
                 });
             }
         }
@@ -477,6 +484,18 @@ async fn route(state: Arc<State>, request: Request) -> Api<Response> {
     if is_get {
         let value = match path.as_str() {
             "/api/session" => json!({"csrf":&*user.csrf}),
+            "/api/console/commands" => json!({
+                "commands": crate::admin_command::browser_commands().collect::<Vec<_>>(),
+            }),
+            "/api/activity" => {
+                let after = request
+                    .uri()
+                    .query()
+                    .and_then(|value| value.strip_prefix("after="))
+                    .and_then(|after| after.parse().ok())
+                    .unwrap_or(0);
+                json!({"entries": state.activity.since(after)})
+            }
             "/api/status" => status(&state, user.epoch),
             "/api/update" => {
                 #[cfg(target_os = "linux")]
@@ -517,20 +536,62 @@ async fn route(state: Arc<State>, request: Request) -> Api<Response> {
                     .filter(|command| {
                         command.len() <= 12 && command.bytes().all(|b| b.is_ascii_uppercase())
                     });
-                state.coordinator.get().map_or_else(
+                let mut report = state.coordinator.get().map_or_else(
                     || json!({"stage":"not-started","entries":[]}),
                     |job| job.diagnostics(filter),
-                )
+                );
+                report["activity"] = json!(state.activity.since(0));
+                report["build"] = json!({
+                    "version": crate::build_version::display(),
+                    "commit": crate::build_version::COMMIT,
+                });
+                report
             }
             _ => return Err(ApiError(StatusCode::NOT_FOUND, "not-found")),
         };
         return Ok(Json(value).into_response());
+    }
+    if path == "/api/console/execute" {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Line {
+            line: Zeroizing<String>,
+        }
+        let input: Line = parse(request).await?;
+        if input.line.len() > 1024 {
+            return Err(ApiError::bad("invalid-console-line"));
+        }
+        let _command = state
+            .browser_command
+            .try_lock()
+            .map_err(|_| ApiError::conflict("another-console-command-is-in-progress"))?;
+        let output = console::execute(
+            &state,
+            &input.line,
+            Controller::Browser(user.epoch),
+            &tokio::runtime::Handle::current(),
+        )
+        .await;
+        return Ok(Json(match output {
+            Ok(result) => json!({"ok":true,"output":result}),
+            Err(error) => json!({"ok":false,"error":error.to_string()}),
+        })
+        .into_response());
     }
     #[cfg(target_os = "linux")]
     if matches!(path.as_str(), "/api/update/check" | "/api/update/apply") {
         let outcome = crate::panel_release::update_status(path == "/api/update/apply")
             .await
             .map_err(|_| ApiError::unavailable("update-unavailable"))?;
+        state.activity.record(
+            "info",
+            "update",
+            if path == "/api/update/apply" {
+                "stage-request-finished"
+            } else {
+                "checked"
+            },
+        );
         return Ok(Json(outcome).into_response());
     }
     let _changes = match state.changes.try_lock() {
@@ -898,7 +959,7 @@ fn activate_runtime(state: &State, controller: Controller, input: Activate) -> A
         return Err(ApiError::conflict("operator-write-policy-denied"));
     }
     let rooms = match input.rooms {
-        Some(rooms) if (1..=16).contains(&rooms.len()) => rooms
+        Some(rooms) if (1..=OPERATING_ROOM_LIMIT).contains(&rooms.len()) => rooms
             .iter()
             .map(|id| {
                 id.parse::<i64>()
@@ -1002,6 +1063,15 @@ fn timestamp() -> Option<u64> {
 }
 
 fn note_account_request(state: &State, outcome: &'static str) {
+    state.activity.record(
+        if outcome == "accepted" {
+            "info"
+        } else {
+            "warn"
+        },
+        "account-request",
+        outcome,
+    );
     if let Ok(mut request) = state.account_request.lock() {
         *request = Some(AccountRequest {
             outcome,
@@ -1072,7 +1142,11 @@ fn status(state: &State, epoch: u64) -> Value {
         });
     json!({
         "uptime_seconds":state.started.elapsed().as_secs(),"rss_kib":rss,
-        "build":{"version":crate::build_version::display(),"commit":crate::build_version::COMMIT},
+        "room_limit":OPERATING_ROOM_LIMIT,
+        "build":{
+            "version":crate::build_version::display(),"commit":crate::build_version::COMMIT,
+            "channel":crate::build_version::channel(),
+        },
         "profile_configured":state.files.private.exists(PROFILE).unwrap_or(false),
         "write_policy":state.runtime_config().is_ok_and(|config|config.live.enable_write),
         "member_directory":state.runtime_config().is_ok_and(|config|config.live.member_directory),
@@ -1317,7 +1391,7 @@ fn parse_room_id(id: &str) -> Api<RoomId> {
         .ok_or_else(|| ApiError::bad("invalid-room-id"))
 }
 fn parse_room_ids(ids: &[String]) -> Api<Vec<RoomId>> {
-    if ids.len() > 16 {
+    if ids.len() > OPERATING_ROOM_LIMIT {
         return Err(ApiError::bad("invalid-room-scope"));
     }
     let mut rooms = Vec::new();

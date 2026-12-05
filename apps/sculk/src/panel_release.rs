@@ -108,6 +108,11 @@ pub(super) async fn update_status(apply: bool) -> Result<UpdateStatus> {
 }
 
 pub(super) async fn console_update(action: &str) -> Result<()> {
+    print!("{}", command_output(action).await?);
+    Ok(())
+}
+
+pub(super) async fn command_output(action: &str) -> Result<String> {
     match action {
         "rollback" | "resume" => {
             let output = updater(if action == "rollback" {
@@ -116,22 +121,21 @@ pub(super) async fn console_update(action: &str) -> Result<()> {
                 "--resume"
             })
             .await?;
-            print!("{}", String::from_utf8_lossy(&output.stdout));
+            Ok(String::from_utf8(output.stdout)?)
         }
         "check" | "apply" => {
             let result = update_status(action == "apply").await?;
-            match result.available {
+            Ok(match result.available {
                 Some(version) if result.staged => {
-                    println!("Verified {version} staged for restart.")
+                    format!("Verified {version} staged for restart.\n")
                 }
-                Some(version) => println!(
-                    "Verified update available: {version} (installed {}).",
+                Some(version) => format!(
+                    "Verified update available: {version} (installed {}).\n",
                     result.installed
                 ),
-                None => println!("Sculk is current at {}.", result.installed),
-            }
+                None => format!("Sculk is current at {}.\n", result.installed),
+            })
         }
-        _ => return Err("Unknown update command.".into()),
+        _ => Err("Unknown update command.".into()),
     }
-    Ok(())
 }

@@ -36,6 +36,9 @@ synthetic score example:
 cargo run -p sculk-addon-bot --locked
 ```
 
+The embedded web panel provides a bilingual workspace and shares administrative
+commands with the hosting console. [Web panel guide](docs/web.md)
+
 ## Optional web management
 
 Build with `cargo build -p sculk --release --locked --features web` to use
