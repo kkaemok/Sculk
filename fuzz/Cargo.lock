@@ -507,7 +507,7 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "sculk-bot"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "sculk-client",
  "serde",
@@ -518,7 +518,7 @@ dependencies = [
 
 [[package]]
 name = "sculk-client"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bson",
  "futures-util",
@@ -549,7 +549,7 @@ dependencies = [
 
 [[package]]
 name = "sculk-protocol"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bson",
  "bytes",
@@ -559,7 +559,7 @@ dependencies = [
 
 [[package]]
 name = "sculk-script"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "rand 0.8.8",
  "regex",

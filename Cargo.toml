@@ -11,7 +11,7 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/kkaemok/Sculk"
@@ -23,8 +23,8 @@ thiserror = "2"
 tokio = { version = "1.47", features = ["rt", "rt-multi-thread", "macros", "net", "io-util", "sync", "time"] }
 tokio-util = { version = "0.7", features = ["codec"] }
 futures-util = { version = "0.3", features = ["sink"] }
-sculk-protocol = { version = "0.2.0", path = "crates/sculk-protocol" }
-sculk-client = { version = "0.2.0", path = "crates/sculk-client" }
-sculk-bot = { version = "0.2.0", path = "crates/sculk-bot" }
-sculk-script = { version = "0.2.0", path = "crates/sculk-script" }
-sculk-auth-client = { version = "0.2.0", path = "examples/auth-client" }
+sculk-protocol = { version = "0.3.0", path = "crates/sculk-protocol" }
+sculk-client = { version = "0.3.0", path = "crates/sculk-client" }
+sculk-bot = { version = "0.3.0", path = "crates/sculk-bot" }
+sculk-script = { version = "0.3.0", path = "crates/sculk-script" }
+sculk-auth-client = { version = "0.3.0", path = "examples/auth-client" }
