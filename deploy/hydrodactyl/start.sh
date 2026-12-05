@@ -12,7 +12,7 @@ case "$action:$#" in
     start:0|--install:1|--check:1|--apply:1|--rollback:1|--resume:1) ;;
     *) die 'Use bash start.sh [--install|--check|--apply|--rollback|--resume].' ;;
 esac
-(( EUID != 0 )) || die 'Run Sculk using the non-root UID that owns the server volume.'
+[[ $action == --install ]] || (( EUID != 0 )) || die 'Run Sculk using the non-root UID that owns the server volume.'
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
 root=$PWD
 state=.sculk-update
@@ -127,10 +127,26 @@ verified() {
     printf '%s  %s\n' "${release[6]}" "$file" | sha256sum --check --status
 }
 
-probe() {
-    timeout --kill-after=1s 5s "$1" panel-release probe \
+probe() (
+    local binary=$1 temporary
+    local -a runner=()
+    # A Wings installer can start on a root-only volume before Wings assigns
+    # ownership. Verify the executable from an isolated accessible location
+    # under Debian's unprivileged account. Never execute it as installer root.
+    if (( EUID == 0 )); then
+        temporary=$(mktemp -d /tmp/sculk-probe.XXXXXX) || return 1
+        trap 'rm -rf -- "$temporary"' EXIT
+        chmod 0711 "$temporary" || return 1
+        install -m 0555 -- "$binary" "$temporary/sculk" || return 1
+        binary="$temporary/sculk"
+        verified "$binary" || return 1
+        cd -- "$temporary" || return 1
+        runner=(setpriv --reuid nobody --regid "$(id -g nobody)" --clear-groups
+            --no-new-privs env -i PATH=/usr/bin:/bin)
+    fi
+    timeout --kill-after=1s 5s "${runner[@]}" "$binary" panel-release probe \
         "${release[1]}" "${release[0]}" "${release[2]}" "${release[3]}" </dev/null >&2
-}
+)
 
 # Keep a verified manifest on disk before switching the binary. If a process
 # dies between the two renames, recover metadata against the installed bytes.

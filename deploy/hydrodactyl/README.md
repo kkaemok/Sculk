@@ -5,7 +5,7 @@
 ## 패널 관리자 준비
 
 1. 관리자 화면의 **Nests / Eggs**에서 [egg-sculk.json](egg-sculk.json)을 가져옵니다. 패널 버전에 따라 메뉴 이름이 다를 수 있습니다.
-2. 이 Egg로 서버를 만들고 관리용 TCP 포트를 할당합니다. 패널의 비루트 런타임 UID/GID가 서버 볼륨을 소유해야 합니다. 설치와 시작에는 GitHub와 릴리스 파일 호스트로 나가는 HTTPS만 필요합니다. 필요한 도구는 Debian 이미지에 포함되어 있습니다. 다운로드와 검증이 끝나기까지 새 바이너리 한 개를 저장할 공간을 확보하세요. 바이너리 상한은 64 MiB입니다.
+2. 이 Egg로 서버를 만들고 관리용 TCP 포트를 할당합니다. 설치 시 볼륨이 root 소유여도 됩니다. Wings는 기본값인 `system.check_permissions_on_boot=true`에서 시작 전에 노드의 런타임 UID/GID를 적용합니다. Sculk은 시작 시 비루트 UID로 실행됩니다. 설치와 시작에는 GitHub와 릴리스 파일 호스트로 나가는 HTTPS만 필요합니다. 필요한 도구는 Debian 이미지에 포함되어 있습니다. 다운로드와 검증이 끝나기까지 새 바이너리 한 개를 저장할 공간을 확보하세요. 바이너리 상한은 64 MiB입니다.
 3. 관리 전용 서브도메인과 TLS 인증서를 패널 관리자 또는 호스팅 제공업체가 준비합니다. HTTPS 프록시는 컨테이너 할당 포트에 접근할 수 있어야 합니다. 방화벽에서 해당 포트를 프록시만 접근할 수 있게 제한합니다.
 4. Startup 변수에서 `SCULK_PUBLIC_ORIGIN`에 `https://sculk.example.com`, `SCULK_TRUSTED_PROXY`에 **컨테이너에서 보이는 프록시의 실제 연결 IP**를 넣습니다. `SERVER_PORT`는 할당값을 사용합니다. 변수는 첫 `sculk.toml` 생성에 사용됩니다. 기존 설정 변경은 파일 관리자로 적용한 뒤 서버를 재시작합니다.
 5. `SCULK_MODE=web`으로 시작합니다. 관리자 비밀번호가 없으면 시작할 때 비공개 콘솔에 10분짜리 일회용 설정 토큰이 표시됩니다. 패널 관리자, 이 서버의 콘솔이나 로그를 볼 권한이 있는 사용자, 호스팅 운영자가 해당 토큰을 볼 수 있습니다. 설정 전에 콘솔 권한을 확인하고 토큰이 노출됐다면 서버를 재시작해 새 토큰을 받으세요.
@@ -121,7 +121,7 @@ cd /home/container
 
 1. 서버를 중지하고 `sculk.toml`, `scripts/`, `private/`, `data/`를 권한과 함께 백업합니다. 새 Egg를 가져온 뒤 **기존 서버 볼륨을 보존**하는 옵션으로 한 번 재설치하세요. 이전 설치가 실패했거나 `.sculk/launcher`가 없던 서버도 같은 방법을 사용합니다.
 2. 기존 서버에 이미지나 시작 명령을 별도로 지정했다면 새 Egg의 **Debian** 이미지와 `bash start.sh`를 적용하세요. 이전에 저장한 커밋 및 저장소 설정은 설치와 시작에 영향을 주지 않습니다.
-3. `SCULK_AUTO_UPDATE=true`와 빈 `SCULK_VERSION`으로 시작하면 최신 정식 릴리스를 확인합니다. 특정 정식 릴리스에는 `SCULK_VERSION=v0.2.0`처럼 버전만 입력하세요. 같은 고정 버전이 설치되어 있으면 네트워크 확인을 생략합니다.
+3. `SCULK_AUTO_UPDATE=true`와 빈 `SCULK_VERSION`으로 시작하면 최신 정식 릴리스를 확인합니다. 특정 정식 릴리스에는 `SCULK_VERSION=v0.2.1`처럼 버전만 입력하세요. 같은 고정 버전이 설치되어 있으면 네트워크 확인을 생략합니다.
 4. 실행 중 `sculk version` 또는 웹 패널 **설정 → 업데이트**에서 버전을 확인합니다. `sculk update check`는 설치 가능한 버전을 확인하고 `sculk update apply`는 다음 시작에 적용할 바이너리를 준비합니다. 직전 버전으로 돌아가려면 콘솔에서 `sculk update rollback`을 실행한 뒤 재시작하세요. `sculk update resume`으로 자동 갱신 보류를 해제합니다.
 
 설치와 업데이트는 `start.sh`에서 같은 검증을 거칩니다. 최신 매니페스트는
@@ -147,7 +147,10 @@ GitHub Actions는 네이티브 x86-64 및 AArch64 Debian에서 바이너리, Egg
 
 Docker가 있는 개발 환경에서 `python3 scripts/hydrodactyl-install-smoke.py /path/to/sculk`를
 실행하면 내보낸 Egg를 임시 볼륨과 릴리스 응답을 재현한 테스트 환경에서
-검증합니다. 별도로 빌드 증명을 확인할 수 있습니다.
+검증합니다. CI는 Wings v1.12.3의 실제 파일 시스템 권한 설정 코드를 실행해 root 소유 볼륨에서 비루트 런타임으로 전환하는 과정도 확인합니다. 설치 스크립트는 UID/GID를 추측하거나 기존 데이터의 소유권을 바꾸지 않습니다. 호스팅 업체가 Wings의 부팅 시 권한 확인을 비활성화한 경우에는 업체의 권한 정책이 적용됩니다.
+[Wings 설치 훅](https://github.com/pterodactyl/wings/blob/v1.12.3/server/install.go) · [Wings 시작 전 권한 설정](https://github.com/pterodactyl/wings/blob/v1.12.3/server/power.go)
+
+별도로 빌드 증명을 확인할 수 있습니다.
 
 ```sh
 gh attestation verify sculk-linux-x86_64 --repo kkaemok/Sculk \

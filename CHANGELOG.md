@@ -1,6 +1,12 @@
 # Changelog
 
-## Unreleased
+## v0.2.1
+
+- Install from GitHub Releases in root-owned Wings volumes and defer the
+  ownership handoff to Wings. The compatibility probe and server runtime
+  run as unprivileged users.
+
+## v0.2.0
 
 ### Account session stabilization
 
