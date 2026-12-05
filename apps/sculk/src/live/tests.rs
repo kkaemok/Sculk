@@ -529,6 +529,10 @@ async fn failed_handler_and_member_command_leave_the_next_command_live() {
                     .await
                     .unwrap();
                 wait_boundary(&path, 1).await;
+                // The dashboard updates after the durable checkpoint is written.
+                while observer.lock().unwrap().dispatched == 0 {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
                 {
                     let report = observer.lock().unwrap();
                     let failure = report.last_invocation_failure.as_ref().unwrap();
