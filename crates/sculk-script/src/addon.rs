@@ -26,6 +26,9 @@ pub(crate) use context::{CallGuard, Meter};
 use sculk_bot::{BoxFuture, EventKind, PermissionId};
 use std::{collections::HashSet, future::Future, ops::Range, sync::Arc};
 
+/// Version of the declarative addon manifest contract implemented by the host.
+pub const MANIFEST_API: u16 = 1;
+
 /// A facility or explicit host-defined application grant. None are granted by
 /// default. Application grants are separate from per-sender bot permissions.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -33,6 +36,8 @@ pub enum Capability {
     ReadMessage,
     ReadIdentity,
     Reply,
+    Moderate,
+    ReadNativeBans,
     Http,
     Application(PermissionId),
 }

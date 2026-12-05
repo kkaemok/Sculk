@@ -23,6 +23,7 @@ path = "../../benches/transport.rs"
 default = []
 read-only = ["secure-session"]
 messaging = ["read-only", "dep:serde", "dep:serde_json"]
+historical-voice = ["messaging"]
 media = ["messaging", "dep:rustix", "rustix/fs"]
 synchronization = ["messaging"]
 session-recovery = ["synchronization", "protocol-connect"]

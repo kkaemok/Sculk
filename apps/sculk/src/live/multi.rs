@@ -204,6 +204,8 @@ pub(crate) async fn run(
         runner.health.commands = setup.commands;
         runner.health.scripts = setup.scripts;
         runner.best_effort_live = group.control.best_effort_live;
+        runner.observe = group.control.observe.clone();
+        observe_invocations(&mut runner.bot, &runner.observe);
         group.runners.push(runner);
     }
     loop {
@@ -224,7 +226,7 @@ pub(crate) async fn run(
         let (_, final_loss) = close_session(&mut session, group.control.progress).await;
         let reason = final_loss.unwrap_or(reason);
         let retry = authorized.record_loss(&reason)?;
-        if result.as_ref().err().is_some_and(uncertain_write) {
+        if result.as_ref().err().is_some_and(recovery_unsafe) {
             return result;
         }
         if !retry {
@@ -272,6 +274,10 @@ impl Group<'_> {
                     history_checked: self.runners.iter().map(|room| room.health.reconciled).sum(),
                     suppressed: self.runners.iter().map(|room| room.health.suppressed).sum(),
                     acknowledged_writes: self.runners.iter().map(|room| room.health.writes).sum(),
+                    failed_invocations: self.runners.iter().map(|room| room.health.failures).sum(),
+                    uncertain_writes: self.runners.iter().map(|room| room.health.uncertain).sum(),
+                    last_invocation_failure: observer.last_invocation_failure.take(),
+                    last_outbound_issue: observer.last_outbound_issue,
                     handlers: self.runners.first().map_or(0, |room| room.health.handlers),
                     commands: self.runners.first().map_or(0, |room| room.health.commands),
                     reload_result,
@@ -456,12 +462,15 @@ impl Group<'_> {
                     }
                 }
                 Ok(event) => {
-                    if let Some(change) = event.membership().ok().flatten() {
-                        for runner in &mut self.runners {
-                            if runner.room.room_id() == change.room {
-                                if let Some(directory) = &runner.directory {
-                                    directory.invalidate_members(change.room);
-                                }
+                    if let Some(notice) = Notice::parse(&event) {
+                        let room = notice.room();
+                        if active.contains(&room) {
+                            if let Some(runner) = self
+                                .runners
+                                .iter_mut()
+                                .find(|runner| runner.room.room_id() == room)
+                            {
+                                runner.observe_notice(notice).await?;
                             }
                         }
                     }
@@ -507,6 +516,7 @@ impl Group<'_> {
                 if let Some(directory) = &runner.directory {
                     bot.directory(directory.clone());
                 }
+                observe_invocations(&mut bot, &runner.observe);
                 runner.bot = bot;
                 runner.health.handlers = handlers;
                 runner.health.commands = commands;

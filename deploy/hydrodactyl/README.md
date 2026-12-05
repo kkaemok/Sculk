@@ -134,7 +134,7 @@ cd /home/container
 
 1. 서버를 중지하고 `sculk.toml`, `scripts/`, `private/`, `data/`를 권한과 함께 백업합니다. 새 Egg를 가져온 뒤 **기존 서버 볼륨을 보존**하는 옵션으로 한 번 재설치하세요. 이전 설치가 실패했거나 `.sculk/launcher`가 없던 서버도 같은 방법을 사용합니다.
 2. 기존 서버에 이미지나 시작 명령을 별도로 지정했다면 새 Egg의 **Debian** 이미지와 `bash start.sh`를 적용하세요. 이전에 저장한 커밋 및 저장소 설정은 설치와 시작에 영향을 주지 않습니다.
-3. `SCULK_AUTO_UPDATE=true`와 빈 `SCULK_VERSION`으로 시작하면 최신 정식 릴리스를 확인합니다. 특정 정식 릴리스에는 `SCULK_VERSION=v0.3.1`처럼 버전만 입력하세요. 같은 고정 버전이 설치되어 있으면 네트워크 확인을 생략합니다.
+3. `SCULK_AUTO_UPDATE=true`와 빈 `SCULK_VERSION`으로 시작하면 최신 정식 릴리스를 확인합니다. 특정 정식 릴리스에는 `SCULK_VERSION=v0.4.0`처럼 버전만 입력하세요. 같은 고정 버전이 설치되어 있으면 네트워크 확인을 생략합니다.
 4. 실행 중 `sculk version` 또는 웹 패널 **설정 → 업데이트**에서 버전을 확인합니다. `sculk update check`는 설치 가능한 버전을 확인하고 `sculk update apply`는 다음 시작에 적용할 바이너리를 준비합니다. 직전 버전으로 돌아가려면 콘솔에서 `sculk update rollback`을 실행한 뒤 재시작하세요. `sculk update resume`으로 자동 갱신 보류를 해제합니다.
 
 설치와 업데이트는 `start.sh`에서 같은 검증을 거칩니다. 최신 매니페스트는
@@ -204,3 +204,19 @@ Android Tablet + Direct TCP에서는 **인증된 서버의 동적 주소 사용*
 한 번 승인한 세션당 최대 다섯 번입니다. 서버를 다시 시작하면 계정 인증을
 다시 승인해야 합니다. 기존 기기 파일, 복구 기록 두 개, 데이터베이스와 방
 체크포인트를 함께 백업하세요. [복구 절차](../../docs/recovery.md)
+
+
+### 스크립트·전송 오류 확인
+
+웹 패널의 **개요** 또는 **계정**에서 최근 호출 실패와 전송 결과를 확인할
+수 있습니다. 호스팅 콘솔의 `script/invocation-failed` 로그에는 스크립트
+파일명, 줄, 열, 핸들러, 오류 유형과 제한 시간이 표시됩니다. 닉네임 조회나
+스크립트 호출이 실패해도 다음 메시지는 계속 처리합니다. `live/outbound`에
+전송 결과가 불명확하다고 표시되면 공식 앱에서 실제 상태를 확인하세요.
+Sculk은 해당 요청을 자동으로 재전송하지 않습니다.
+[스크립트 문서](../../docs/scripting.md) · [체크포인트 복구](../../docs/recovery.md)
+
+별도 HTTP 애드온은 파일 관리자에서 `addons/<이름>.toml`을 추가하고,
+`sculk.toml`의 `[http.addons]`에서 사용할 HTTPS 프로필을 지정하면 됩니다.
+API 키 값은 호스트 환경에서 관리하고 설정에는 환경 변수 이름만 적으세요.
+[HTTP 애드온 설정](../../docs/addons.md#separately-installed-http-addons)

@@ -1,7 +1,11 @@
 use super::{
-    body, fields, integer, value, InvalidMessage, MessageId, MessageType, OutgoingMessage,
+    body, fields, integer, value, BanEntry, InvalidMessage, MessageId, MessageReference,
+    MessageType, OutgoingMessage, SenderId,
 };
-use crate::{read_only::RoomId, session::State};
+use crate::{
+    read_only::{OpenLinkId, RoomId, RoomMemberId},
+    session::{AccountId, State},
+};
 use sculk_protocol::{Command, Packet};
 use tokio::{sync::watch, time::Instant};
 
@@ -31,6 +35,15 @@ pub enum SendError {
     /// Deadline exceeded after submission. Never automatically resend.
     #[error("text request timed out; delivery unknown; do not automatically resend")]
     TimeoutUnknown,
+    /// A matching request had no structurally valid acknowledgment.
+    #[error("invalid outbound acknowledgment; delivery unknown")]
+    InvalidAcknowledgment,
+    /// The connection ended after the request entered the transport queue.
+    #[error("outbound transport disconnected; delivery unknown")]
+    TransportInterrupted,
+    /// Cancellation was observed after local transport admission.
+    #[error("outbound cancelled after admission; delivery unknown")]
+    CancelledUnknown,
     /// Connection loss, expiry or malformed/mismatched acknowledgment after
     /// submission; absence of evidence is not evidence that nothing was sent.
     #[error("text delivery unknown; do not automatically resend")]
@@ -45,6 +58,9 @@ pub enum Operation {
     Quote,
     Upload,
     Delete,
+    Hide,
+    ReadBanList,
+    RemoveBan,
     Edit,
     React,
     Typing,
@@ -65,8 +81,8 @@ impl TextRequest {
         write_packet(self.room, &self.text, MessageType::Text, None, None)
     }
     /// Interpret one caller-submitted request's result. Acknowledgment is not proof
-    /// of recipient delivery/read. Never retries. Node's flat WRITE acknowledgment
-    /// is supported; the optional chatLog variant needs further fixture evidence.
+    /// of recipient delivery/read. Never retries. The correlated flat WRITE
+    /// acknowledgment must assign a positive log ID. Echoes, when present, are validated.
     pub fn outcome(
         &self,
         result: Result<Packet, crate::session::RequestError>,
@@ -80,60 +96,59 @@ fn write_outcome(
     client_message_id: Option<i64>,
     result: Result<Packet, crate::session::RequestError>,
 ) -> Result<TextReceipt, SendError> {
-    use crate::{session::RequestError, Error};
+    use crate::session::RequestError;
     let packet = result.map_err(|e| match e {
-        RequestError::Unauthenticated
-        | RequestError::Transport(
-            Error::Overloaded | Error::Config | Error::AuthenticationUnavailable,
-        ) => SendError::NotSent,
-        RequestError::Transport(Error::Rejected(n)) => SendError::Rejected(i64::from(n as i16)),
-        RequestError::Transport(Error::Timeout) => SendError::TimeoutUnknown,
+        RequestError::Unauthenticated => SendError::NotSent,
+        RequestError::Transport(error) => transport_outcome(error),
         _ => SendError::DeliveryUnknown,
     })?;
     let parse = |doc| -> Result<TextReceipt, InvalidMessage> {
-        let room = RoomId::new(integer(doc, "chatId")?).map_err(|_| InvalidMessage)?;
-        if room != expected_room {
+        if optional_integer(doc, "chatId")?.is_some_and(|room| room != expected_room.get()) {
             return Err(InvalidMessage);
         }
         let id = MessageId::new(integer(doc, "logId")?)?;
-        let sent_at_seconds = integer(doc, "sendAt")?;
-        if sent_at_seconds < 0 {
+        let sent_at_seconds = optional_integer(doc, "sendAt")?;
+        if sent_at_seconds.is_some_and(|seconds| seconds < 0) {
             return Err(InvalidMessage);
         }
-        // Additional node-kakao fields are optional across source profiles.
-        if value(doc, "msgId")?.is_some() {
-            let received = integer(doc, "msgId")?;
+        if let Some(received) = optional_integer(doc, "msgId")? {
             if client_message_id.is_some_and(|expected| expected != received) {
                 return Err(InvalidMessage);
             }
         }
-        if value(doc, "prevId")?.is_some() {
-            integer(doc, "prevId")?;
-        }
         Ok(TextReceipt {
-            room,
+            room: expected_room,
             id,
             sent_at_seconds,
+            reference: MessageReference {
+                room: expected_room,
+                id,
+                author: None,
+                kind: None,
+                link: None,
+            },
         })
     };
-    if packet.command.as_str() != "WRITE" {
-        return Err(SendError::DeliveryUnknown);
+    let doc = acknowledgement("WRITE", &packet)?;
+    parse(doc).map_err(|_| SendError::InvalidAcknowledgment)
+}
+
+fn transport_outcome(error: crate::Error) -> SendError {
+    use crate::Error;
+    match error {
+        Error::Overloaded | Error::Config | Error::AuthenticationUnavailable => SendError::NotSent,
+        Error::Rejected(status) => SendError::Rejected(i64::from(status as i16)),
+        Error::Timeout => SendError::TimeoutUnknown,
+        Error::Mismatch => SendError::InvalidAcknowledgment,
+        Error::Closed => SendError::TransportInterrupted,
     }
-    if packet.status != 0 {
-        return Err(SendError::Rejected(i64::from(packet.status as i16)));
-    }
-    let doc = body(&packet).map_err(|_| SendError::DeliveryUnknown)?;
-    fields(doc).map_err(|_| SendError::DeliveryUnknown)?;
-    if value(doc, "status")
-        .map_err(|_| SendError::DeliveryUnknown)?
-        .is_some()
-    {
-        let status = integer(doc, "status").map_err(|_| SendError::DeliveryUnknown)?;
-        if status != 0 {
-            return Err(SendError::Rejected(status));
-        }
-    }
-    parse(doc).map_err(|_| SendError::DeliveryUnknown)
+}
+
+fn optional_integer(
+    doc: &bson::raw::RawDocument,
+    key: &str,
+) -> Result<Option<i64>, InvalidMessage> {
+    value(doc, key)?.map(|_| integer(doc, key)).transpose()
 }
 impl std::fmt::Debug for TextRequest {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -147,6 +162,7 @@ pub struct MessageSender {
     state: watch::Receiver<State>,
     deadline: Option<Instant>,
     mode: WriteMode,
+    account: AccountId,
 }
 
 /// Compatibility name for the original text-sending handle.
@@ -238,7 +254,15 @@ impl MessageSender {
     /// Check availability before issuing a mutation, without touching the network.
     pub fn require(&self, operation: Operation) -> Result<(), SendError> {
         match operation {
-            Operation::Text | Operation::Mention | Operation::Quote | Operation::Kick => Ok(()),
+            Operation::Text
+            | Operation::Mention
+            | Operation::Quote
+            | Operation::Kick
+            | Operation::Delete
+            | Operation::Edit
+            | Operation::Hide
+            | Operation::ReadBanList
+            | Operation::RemoveBan => Ok(()),
             other => Err(SendError::Unsupported(other)),
         }
     }
@@ -263,12 +287,14 @@ impl MessageSender {
         state: watch::Receiver<State>,
         deadline: Option<Instant>,
         mode: WriteMode,
+        account: AccountId,
     ) -> Self {
         Self {
             client,
             state,
             deadline,
             mode,
+            account,
         }
     }
 
@@ -296,14 +322,163 @@ impl MessageSender {
         self.send(room, text, kind, extra, cancel).await
     }
 
-    /// One explicitly authorized open-chat kick. Resolve the room/link binding
-    /// from CHATINFO, never from caller-supplied link IDs. No automatic retry.
+    /// One explicitly authorized OpenChat kick. The server validates moderator
+    /// authority. The target ID does not have to appear in a member snapshot.
     pub async fn kick_member(
         &self,
         room: RoomId,
-        member: crate::read_only::RoomMemberId,
-        mut cancel: watch::Receiver<bool>,
+        member: RoomMemberId,
+        cancel: watch::Receiver<bool>,
     ) -> Result<(), SendError> {
+        let link = self.open_link(room, cancel.clone()).await?;
+        self.mutation(
+            "KICKMEM",
+            bson::doc! {"c":room.get(),"li":link.get(),"mid":member.get()},
+            cancel,
+        )
+        .await
+    }
+
+    /// Hide a room-bound message through OpenChat REWRITE. The caller authorizes
+    /// the action; the server still decides whether the account may hide it.
+    pub async fn hide_message(
+        &self,
+        target: MessageReference,
+        cancel: watch::Receiver<bool>,
+    ) -> Result<(), SendError> {
+        let kind = target
+            .kind
+            .filter(|kind| kind.wire_type() > 0)
+            .ok_or(SendError::InvalidRequest)?;
+        let link = self.open_link(target.room, cancel.clone()).await?;
+        if target.link.is_some_and(|declared| declared != link) {
+            return Err(SendError::InvalidRequest);
+        }
+        self.mutation(
+            "REWRITE",
+            bson::doc! {"li":link.get(),"c":target.room.get(),
+            "logId":target.id.get(),"t":kind.wire_type()},
+            cancel,
+        )
+        .await
+    }
+
+    /// Request deletion of a message authored by the session account. The
+    /// server enforces room and deletion-window policy.
+    pub async fn delete_message(
+        &self,
+        target: MessageReference,
+        cancel: watch::Receiver<bool>,
+    ) -> Result<(), SendError> {
+        if !self.owns(target) {
+            return Err(SendError::InvalidRequest);
+        }
+        self.confirm_optional_link(target, cancel.clone()).await?;
+        self.mutation(
+            "DELETEMSG",
+            bson::doc! {"chatId":target.room.get(),"logId":target.id.get()},
+            cancel,
+        )
+        .await
+    }
+
+    /// Modify the session account's own plain-text message once. Return the
+    /// new revision only after a correlated acknowledgment identifying the target.
+    pub async fn edit_text(
+        &self,
+        target: MessageReference,
+        text: &str,
+        cancel: watch::Receiver<bool>,
+    ) -> Result<i64, SendError> {
+        validate_text(text)?;
+        if !self.owns(target) || target.kind != Some(MessageType::Text) {
+            return Err(SendError::InvalidRequest);
+        }
+        self.confirm_optional_link(target, cancel.clone()).await?;
+        let response = self
+            .submit_mutation(
+                "MODIFYMSG",
+                bson::doc! {"chatId":target.room.get(),
+                "logId":target.id.get(),"type":1,"msg":text,"extra":"{}"},
+                cancel,
+            )
+            .await?;
+        let doc = acknowledgement("MODIFYMSG", &response)?;
+        let modified = super::moderation::modified_log(doc, target.room, target.id)
+            .map_err(|_| SendError::InvalidAcknowledgment)?;
+        let revision =
+            integer(modified, "revision").map_err(|_| SendError::InvalidAcknowledgment)?;
+        if revision <= 0 {
+            return Err(SendError::InvalidAcknowledgment);
+        }
+        Ok(revision)
+    }
+
+    fn owns(&self, target: MessageReference) -> bool {
+        target
+            .author
+            .is_some_and(|author| u64::try_from(author.get()) == Ok(self.account.get()))
+    }
+
+    async fn confirm_optional_link(
+        &self,
+        target: MessageReference,
+        cancel: watch::Receiver<bool>,
+    ) -> Result<(), SendError> {
+        if let Some(link) = target.link {
+            if self.open_link(target.room, cancel).await? != link {
+                return Err(SendError::InvalidRequest);
+            }
+        }
+        Ok(())
+    }
+
+    /// Retrieve a bounded room-scoped subset of the native link kick list.
+    /// An absent or invalid list is an error, never an empty successful list.
+    pub async fn ban_list(
+        &self,
+        room: RoomId,
+        cancel: watch::Receiver<bool>,
+    ) -> Result<Vec<BanEntry>, SendError> {
+        let link = self.open_link(room, cancel.clone()).await?;
+        let response = self
+            .query("KLSYNC", bson::doc! {"li":link.get()}, cancel)
+            .await?;
+        ban_entries(&response, room, link)
+    }
+
+    /// Remove an existing native ban-list entry without joining the room or
+    /// looking the target up in the active member snapshot.
+    pub async fn remove_ban(
+        &self,
+        entry: BanEntry,
+        cancel: watch::Receiver<bool>,
+    ) -> Result<(), SendError> {
+        let link = self.open_link(entry.room, cancel.clone()).await?;
+        if entry.link != link {
+            return Err(SendError::InvalidRequest);
+        }
+        self.mutation(
+            "KLDELITEM",
+            bson::doc! {"li":link.get(),"c":entry.room.get(),
+            "kid":entry.member.get()},
+            cancel,
+        )
+        .await
+    }
+
+    async fn open_link(
+        &self,
+        room: RoomId,
+        cancel: watch::Receiver<bool>,
+    ) -> Result<OpenLinkId, SendError> {
+        let packet = self
+            .query("CHATINFO", bson::doc! {"chatId":room.get()}, cancel)
+            .await?;
+        kick_link(room, &packet)
+    }
+
+    fn check(&self, cancel: &watch::Receiver<bool>) -> Result<(), SendError> {
         if *cancel.borrow() || cancel.has_changed().is_err() {
             return Err(SendError::Cancelled);
         }
@@ -315,45 +490,52 @@ impl MessageSender {
         {
             return Err(SendError::NotSent);
         }
-        let query = Packet::from_document(
-            0,
-            Command::new("CHATINFO").expect("constant command"),
-            &bson::doc! {"chatId": room.get()},
-        )
-        .map_err(|_| SendError::InvalidRequest)?;
-        let response = tokio::select! {
+        Ok(())
+    }
+
+    async fn query(
+        &self,
+        command: &str,
+        doc: bson::Document,
+        mut cancel: watch::Receiver<bool>,
+    ) -> Result<Packet, SendError> {
+        self.check(&cancel)?;
+        let packet = request(command, &doc)?;
+        tokio::select! {
             biased;
-            _ = crate::recovery::cancelled(&mut cancel) => return Err(SendError::Cancelled),
-            result = crate::session::within_deadline(self.deadline, self.client.request(query)) => result.map_err(|_| SendError::NotSent)?.map_err(|_| SendError::NotSent)?,
-        };
-        let link = kick_link(room, &response)?;
-        let packet = Packet::from_document(
-            0,
-            Command::new("KICKMEM").expect("constant command"),
-            &bson::doc! {"c":room.get(),"li":link,"mid":member.get()},
-        )
-        .map_err(|_| SendError::InvalidRequest)?;
-        if *cancel.borrow() || cancel.has_changed().is_err() {
-            return Err(SendError::Cancelled);
+            _ = crate::recovery::cancelled(&mut cancel) => Err(SendError::Cancelled),
+            result = crate::session::within_deadline(self.deadline, self.client.request(packet)) => match result {
+                Ok(Ok(packet)) => Ok(packet),
+                Ok(Err(crate::Error::Rejected(status))) => Err(SendError::Rejected(i64::from(status as i16))),
+                _ => Err(SendError::NotSent),
+            },
         }
-        if *self.state.borrow() != State::Authenticated
-            || self
-                .deadline
-                .is_some_and(|deadline| deadline <= Instant::now())
-        {
-            return Err(SendError::NotSent);
-        }
+    }
+
+    async fn mutation(
+        &self,
+        command: &str,
+        doc: bson::Document,
+        cancel: watch::Receiver<bool>,
+    ) -> Result<(), SendError> {
+        let packet = self.submit_mutation(command, doc, cancel).await?;
+        acknowledgement(command, &packet).map(|_| ())
+    }
+
+    async fn submit_mutation(
+        &self,
+        command: &str,
+        doc: bson::Document,
+        mut cancel: watch::Receiver<bool>,
+    ) -> Result<Packet, SendError> {
+        self.check(&cancel)?;
+        let packet = request(command, &doc)?;
         let response = self.client.submit(packet).map_err(|_| SendError::NotSent)?;
         tokio::select! {
             biased;
-            _ = crate::recovery::cancelled(&mut cancel) => Err(SendError::DeliveryUnknown),
+            _ = crate::recovery::cancelled(&mut cancel) => Err(SendError::CancelledUnknown),
             result = crate::session::within_deadline(self.deadline, response) => {
-                let packet = result.map_err(|_| SendError::TimeoutUnknown)?.map_err(|error| match error {
-                    crate::Error::Rejected(n) => SendError::Rejected(i64::from(n as i16)),
-                    crate::Error::Timeout => SendError::TimeoutUnknown,
-                    _ => SendError::DeliveryUnknown,
-                })?;
-                kick_status(&packet)
+                result.map_err(|_| SendError::TimeoutUnknown)?.map_err(transport_outcome)
             }
         }
     }
@@ -366,17 +548,7 @@ impl MessageSender {
         extra: Option<&str>,
         mut cancel: watch::Receiver<bool>,
     ) -> Result<TextReceipt, SendError> {
-        if *cancel.borrow() || cancel.has_changed().is_err() {
-            return Err(SendError::Cancelled);
-        }
-        if *self.state.borrow() != State::Authenticated
-            || self
-                .deadline
-                .is_some_and(|deadline| deadline <= Instant::now())
-            || self.client.state() != crate::ConnectionState::Connected
-        {
-            return Err(SendError::NotSent);
-        }
+        self.check(&cancel)?;
         let client_message_id = self.mode.next_message_id()?;
         let packet = write_packet(room, text, kind, extra, client_message_id)?;
         if *cancel.borrow() || cancel.has_changed().is_err() {
@@ -384,19 +556,22 @@ impl MessageSender {
         }
         let response = self.client.submit(packet).map_err(|_| SendError::NotSent)?;
         tokio::select! { biased;
-            _ = crate::recovery::cancelled(&mut cancel) => Err(SendError::DeliveryUnknown),
+            _ = crate::recovery::cancelled(&mut cancel) => Err(SendError::CancelledUnknown),
             result = crate::session::within_deadline(self.deadline, response) => {
-                write_outcome(room, client_message_id,
+                let mut receipt = write_outcome(room, client_message_id,
                     result.unwrap_or(Err(crate::Error::Timeout))
                         .map_err(crate::session::RequestError::Transport),
-                )
+                )?;
+                receipt.reference.author = i64::try_from(self.account.get()).ok().and_then(|id| SenderId::new(id).ok());
+                receipt.reference.kind = Some(kind);
+                Ok(receipt)
             }
         }
     }
 }
 
 // KICKMEM fields are corroborated by node-kakao stable and Agent Messenger.
-fn kick_link(room: RoomId, packet: &Packet) -> Result<i64, SendError> {
+fn kick_link(room: RoomId, packet: &Packet) -> Result<OpenLinkId, SendError> {
     if packet.command.as_str() != "CHATINFO" || packet.status != 0 {
         return Err(SendError::NotSent);
     }
@@ -417,31 +592,78 @@ fn kick_link(room: RoomId, packet: &Packet) -> Result<i64, SendError> {
         return Err(SendError::NotSent);
     }
     let link = integer(info, "li").map_err(|_| SendError::NotSent)?;
-    if link <= 0 {
-        return Err(SendError::NotSent);
-    }
-    Ok(link)
+    OpenLinkId::new(link).map_err(|_| SendError::NotSent)
 }
 
-fn kick_status(packet: &Packet) -> Result<(), SendError> {
-    if packet.command.as_str() != "KICKMEM" {
-        return Err(SendError::DeliveryUnknown);
+fn request(command: &str, body: &bson::Document) -> Result<Packet, SendError> {
+    let name = Command::new(command).expect("constant command");
+    Packet::from_document(0, name, body).map_err(|_| SendError::InvalidRequest)
+}
+
+fn acknowledgement<'a>(
+    expected: &str,
+    packet: &'a Packet,
+) -> Result<&'a bson::raw::RawDocument, SendError> {
+    if packet.command.as_str() != expected {
+        return Err(SendError::InvalidAcknowledgment);
     }
     if packet.status != 0 {
         return Err(SendError::Rejected(i64::from(packet.status as i16)));
     }
-    let doc = body(packet).map_err(|_| SendError::DeliveryUnknown)?;
-    fields(doc).map_err(|_| SendError::DeliveryUnknown)?;
-    if value(doc, "status")
-        .map_err(|_| SendError::DeliveryUnknown)?
-        .is_some()
-    {
-        let status = integer(doc, "status").map_err(|_| SendError::DeliveryUnknown)?;
+    let invalid = |_| SendError::InvalidAcknowledgment;
+    let doc = body(packet).map_err(invalid)?;
+    fields(doc).map_err(invalid)?;
+    if let Some(status) = optional_integer(doc, "status").map_err(invalid)? {
         if status != 0 {
             return Err(SendError::Rejected(status));
         }
     }
-    Ok(())
+    Ok(doc)
+}
+
+fn ban_entries(
+    packet: &Packet,
+    room: RoomId,
+    link: OpenLinkId,
+) -> Result<Vec<BanEntry>, SendError> {
+    use bson::raw::RawBsonRef;
+    let doc = acknowledgement("KLSYNC", packet)?;
+    let parse = || -> Result<_, InvalidMessage> {
+        if optional_integer(doc, "li")?.is_some_and(|echo| echo != link.get()) {
+            return Err(InvalidMessage);
+        }
+        let Some(RawBsonRef::Array(entries)) = value(doc, "kickMembers")? else {
+            return Err(InvalidMessage);
+        };
+        let pair = |doc, first, second| {
+            let first = optional_integer(doc, first)?;
+            let second = optional_integer(doc, second)?;
+            match (first, second) {
+                (Some(a), Some(b)) if a != b => Err(InvalidMessage),
+                _ => first.or(second).ok_or(InvalidMessage),
+            }
+        };
+        let mut seen = std::collections::HashSet::new();
+        let mut result = Vec::new();
+        for (index, entry) in entries.into_iter().enumerate() {
+            let Ok(RawBsonRef::Document(entry)) = entry else {
+                return Err(InvalidMessage);
+            };
+            if index == 256 {
+                return Err(InvalidMessage);
+            }
+            fields(entry)?;
+            let origin =
+                RoomId::new(pair(entry, "c", "kickedChannelId")?).map_err(|_| InvalidMessage)?;
+            let member =
+                RoomMemberId::new(pair(entry, "userId", "kid")?).map_err(|_| InvalidMessage)?;
+            if origin == room && seen.insert(member) {
+                result.push(BanEntry { room, member, link });
+            }
+        }
+        Ok(result)
+    };
+    parse().map_err(|_| SendError::InvalidAcknowledgment)
 }
 
 pub(super) fn validate_text(text: &str) -> Result<(), SendError> {
@@ -454,12 +676,13 @@ pub(super) fn validate_text(text: &str) -> Result<(), SendError> {
 /// Server acknowledgment subset; no end-to-end receipt or exactly-once guarantee.
 #[derive(Debug, PartialEq, Eq)]
 pub struct TextReceipt {
-    /// Requested room, validated against the response.
+    /// Room of the correlated request. A room echoed by the peer must match.
     pub room: RoomId,
     /// Assigned server log ID.
     pub id: MessageId,
-    /// Server timestamp in Unix seconds.
-    pub sent_at_seconds: i64,
+    /// Optional server timestamp in Unix seconds. Some acknowledgments omit it.
+    pub sent_at_seconds: Option<i64>,
+    pub(super) reference: MessageReference,
 }
 
 #[cfg(all(test, feature = "protocol-connect"))]
@@ -480,7 +703,7 @@ mod tests {
                     bson::doc! {"chatInfo":{"chatId":42_i64,"li":99_i64}}
                 )
             ),
-            Ok(99)
+            OpenLinkId::new(99).map_err(|_| SendError::NotSent)
         );
         assert!(kick_link(
             room,
@@ -495,14 +718,14 @@ mod tests {
             &packet("CHATINFO", bson::doc! {"chatInfo":{"chatId":42_i64}})
         )
         .is_err());
-        assert_eq!(kick_status(&packet("KICKMEM", bson::doc! {})), Ok(()));
+        assert!(acknowledgement("KICKMEM", &packet("KICKMEM", bson::doc! {})).is_ok());
         assert_eq!(
-            kick_status(&packet("KICKMEM", bson::doc! {"status":-1_i32})),
+            acknowledgement("KICKMEM", &packet("KICKMEM", bson::doc! {"status":-1_i32})),
             Err(SendError::Rejected(-1))
         );
         assert_eq!(
-            kick_status(&packet("WRITE", bson::doc! {})),
-            Err(SendError::DeliveryUnknown)
+            acknowledgement("KICKMEM", &packet("WRITE", bson::doc! {})),
+            Err(SendError::InvalidAcknowledgment)
         );
     }
 

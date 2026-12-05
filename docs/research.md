@@ -501,3 +501,44 @@ operations supplies evidence for adding a departed member to the native list.
 Its listener's `NEWMEM` and `DELMEM` handling reads `chatLog.authorId`;
 there is insufficient corroboration to distinguish voluntary leave from a
 kick or verify OpenChat room identity with those fields.
+
+
+## Native moderation wire refresh
+
+- Node-kakao models the OpenChat REWRITE request with `li`, `c`, `logId`
+  and original type `t`. Its receiver requires a feed-13 chat log for SYNCREWR.
+  KiwiTalk also models the OpenChat hide push. Treat older descriptions of
+  editing via REWRITE as a separate interpretation. [node-kakao OpenChat request](https://github.com/storycraft/node-kakao/blob/8512e4699e2cd4c26516b80d38b57b2f85a6cc8a/src/talk/openlink/talk-open-channel-session.ts) · [KiwiTalk push schemas](https://github.com/KiwiTalk/KiwiTalk/blob/4e565ca6bfff72f6085f1b0a4a767558c78ff450/backend/crates/talk-loco-client/src/talk/stream/command.rs)
+- KakaoForge and NodeKakao agree on the two DELETEMSG keys. OpenKakao reports
+  a flat deletion notice. Mooo's observed group fixture corroborates the
+  nested feed-14 notice, and its edit fixture reports a real SYNCMODMSG push
+  with feed 25 and a matching modified log. Iris's Android database uses
+  `SYNCMODMSG` for a local deletion-marker classification. Sculk requires
+  wire evidence and only attributes a deletion to a host when the deletion
+  marker explicitly includes `byHost=true`. A verified native request for
+  administrator deletion has not been established. [KakaoForge](https://github.com/play2fly/KakaoForge/blob/4b774ea40b1347280fadb685415436584093118b/src/net/carriage-client.ts) · [OpenKakao protocol notes](https://github.com/JungHoonGhae/openkakao-cli/blob/2e206f4412fe6d16f393964c9ccce8456b6f4c71/website/content/docs/protocol/commands.mdx) · [Mooo wire research](https://github.com/frrad/mooo/blob/a638e2447677510ba31766cfae35863b57487550/research/bridge/GROUP-EDITS-DELETIONS.md) · [Iris database classification](https://github.com/dolidolih/Iris/blob/a0b29d8a8301337daf903483ba008fe18f35e096/app/src/main/java/party/qwer/iris/KakaoMessageType.kt)
+- NodeKakao and Agent Messenger document matching KLSYNC, KLDELITEM and
+  KICKMEM request shapes. Agent Messenger explicitly marks KLSYNC and KLDELITEM
+  live compatibility untested. No current-membership lookup was added to
+  KICKMEM, preserving the operator-reported departed-member behavior.
+  [NodeKakao link session](https://github.com/storycraft/node-kakao/blob/8512e4699e2cd4c26516b80d38b57b2f85a6cc8a/src/talk/openlink/talk-open-link-session.ts) · [Agent Messenger scope](https://github.com/agent-messenger/agent-messenger/blob/c2e5368a0b3396aa4e29774d9c01f927f7aadc92/skills/agent-kakaotalk/references/common-patterns.md)
+- KakaoForge accepts a correlated WRITE with a server `logId` and reports a
+  missing log ID as failure. NodeKakao shows `chatId` and `sendAt` in its
+  fuller receipt. Sculk validates all echoed context it relies on and leaves
+  a missing timestamp empty. [KakaoForge WRITE](https://github.com/play2fly/KakaoForge/blob/4b774ea40b1347280fadb685415436584093118b/src/net/carriage-client.ts) · [NodeKakao WRITE fields](https://github.com/storycraft/node-kakao/blob/8512e4699e2cd4c26516b80d38b57b2f85a6cc8a/src/packet/chat/write.ts)
+
+## Modern OpenChat Voice Rooms
+
+| Source | Evidence and implementation status |
+| --- | --- |
+| Kakao's service and developer docs | Describe host, speaker, listener and ending conditions in the app. The official bot API documents OpenChat message interactions and gateway events. The reviewed bot API exposes no Voice Room lifecycle or media endpoint. [Voice Room](https://www.kakaocorp.com/page/service/service/voiceroom) · [Official Bot API](https://developers.kakao.com/docs/ko/bot/common) |
+| NodeKakao and Storycraft VOX | Historical `VOIP=51`, `LIVETALK=52`, `linvite` message attachment and old call-server metadata. Historical VOX describes a separate voice control protocol. The optional SDK decoder reads the old invitation metadata only. [NodeKakao attachment](https://github.com/storycraft/node-kakao/blob/8512e4699e2cd4c26516b80d38b57b2f85a6cc8a/src/chat/attachment/voip.ts) · [VOX note](https://gist.github.com/storycraft/ffdd727dbd45d9ae047a3ee93a83839f/61be0c1ccf8e2bba20a4ea1074ab26e6d1eff77d) |
+| Iris, DBot and notification-based bots | Android observers can distinguish selected database markers, and DBot documents that combining polling with app notifications can duplicate events. The researched chat observers provide no authenticated modern Voice Room signaling contract. [Iris](https://github.com/dolidolih/Iris/tree/a0b29d8a8301337daf903483ba008fe18f35e096) · [DBot](https://github.com/hehee9/DBot/tree/3b9c9268ac3880a836fedaa2eeae92616ee6bc06) · [Notification example](https://github.com/RGB-0414/kakaotalk-openchat-entrance-and-walkout) |
+| UI automation, independent clients and commercial service | Accessibility automation controls an installed app UI. The reviewed KakaoForge and Agent Messenger public interfaces provided chat protocol evidence. Lapt publicly offers hosted room retention and playback. Its documentation describes the product rather than the signaling or audio wire schema. [Accessibility client](https://github.com/sunnibi/kakao-talk-auto-bot-mac) · [Agent Messenger](https://github.com/agent-messenger/agent-messenger/tree/c2e5368a0b3396aa4e29774d9c01f927f7aadc92) · [Lapt public features](https://lapt.kr/) |
+
+Modern Voice Room lifecycle events and metadata, room creation and controls,
+and audio transport remain research-only. Verification would require a legitimate
+room-scoped signaling contract with independently corroborated room IDs, roles,
+authentication, revision/termination semantics, and cryptographic transport
+negotiation. The SDK historical decoder is opt-in, starts no tasks and reads
+no sockets. No modern voice command or event is registered for live dispatch.

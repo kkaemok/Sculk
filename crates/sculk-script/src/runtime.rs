@@ -43,6 +43,10 @@ pub enum RuntimeError {
     Unavailable,
     #[error("multiple members have that display name")]
     AmbiguousMember,
+    #[error("member lookup requires a fresh complete snapshot ({0:?})")]
+    MemberSnapshot(sculk_bot::SnapshotStatus),
+    #[error("the authorized room has no member matching that argument")]
+    MemberNotFound,
     #[error("required command argument is missing")]
     Argument,
     #[error("invalid value for command argument {0}")]
@@ -55,6 +59,38 @@ pub enum RuntimeError {
     Outbound(#[from] OutboundError),
     #[error(transparent)]
     Addon(AddonError),
+}
+impl RuntimeError {
+    pub(crate) fn category(self) -> &'static str {
+        match self {
+            Self::Cancelled => "cancelled",
+            Self::Deadline => "deadline",
+            Self::Permission => "permission",
+            Self::AmbiguousMember => "ambiguous-member",
+            Self::MemberSnapshot(_) => "member-snapshot",
+            Self::MemberNotFound => "member-not-found",
+            Self::Argument | Self::ArgumentValue(_) => "argument",
+            Self::Unavailable | Self::Context | Self::StateUnset | Self::CollectionIndex => {
+                "unavailable-value"
+            }
+            Self::Outbound(_) => "outbound",
+            Self::Addon(
+                AddonError::HttpRequest
+                | AddonError::HttpResponse
+                | AddonError::HttpTransport
+                | AddonError::HttpTimeout,
+            ) => "http",
+            Self::Addon(_) => "addon",
+            Self::State => "script-state",
+            Self::Steps
+            | Self::CallDepth
+            | Self::RepeatCount
+            | Self::CollectionLimit
+            | Self::StringLimit => "resource-limit",
+            Self::Arithmetic | Self::WaitDuration | Self::InvalidJson => "invalid-value",
+            Self::Invalid => "compiled-state",
+        }
+    }
 }
 impl From<AddonError> for RuntimeError {
     fn from(error: AddonError) -> Self {
@@ -138,10 +174,15 @@ fn bind_arguments(
             ArgumentKind::Message => {
                 scoped_argument(first, ctx.message().map(|message| message.id.get()))
             }
-            ArgumentKind::ScopedMember => Some(
-                crate::standard::resolve_argument(first, ctx)?
-                    .ok_or(RuntimeError::ArgumentValue(index + 1))?,
-            ),
+            ArgumentKind::ScopedMember => {
+                let remaining = (index + 1 == specs.len())
+                    .then(|| ctx.remaining_arguments(index))
+                    .flatten();
+                Some(crate::standard::resolve_argument(
+                    remaining.as_deref().unwrap_or(first),
+                    ctx,
+                )?)
+            }
             ArgumentKind::RoomId => scoped_argument(first, ctx.room().map(|room| room.get()))
                 .zip(ctx.room())
                 .map(|(_, room)| crate::standard::domain(crate::DomainValue::RoomId(room))),
@@ -687,6 +728,8 @@ enum Action<'a> {
     Reply(&'a Expression),
     Quote(&'a Expression, &'a Expression),
     Kick(&'a Expression),
+    Moderate(crate::ast::ModerationKind, &'a Expression),
+    ReadBans(usize),
     Send(&'a Expression, &'a Expression),
     Wait(Duration),
     Log(&'static str, &'a str),
@@ -738,6 +781,8 @@ impl Frame {
             Operation::Reply(expr) => return Ok(Action::Reply(expr)),
             Operation::Quote(target, text) => return Ok(Action::Quote(target, text)),
             Operation::Kick(target) => return Ok(Action::Kick(target)),
+            Operation::Moderate(mode, target) => return Ok(Action::Moderate(*mode, target)),
+            Operation::ReadBans(slot) => return Ok(Action::ReadBans(*slot)),
             Operation::Send(value, room) => return Ok(Action::Send(value, room)),
             Operation::Addon(entry, args) => return Ok(Action::Addon(entry, args)),
             Operation::Stop => return Ok(Action::Stop),
@@ -1024,6 +1069,59 @@ impl CompiledScripts {
                         ctx.kick_member(room, member)
                             .await
                             .map_err(|error| failure(RuntimeError::Outbound(error)))?;
+                    }
+                    Action::Moderate(mode, target) => {
+                        use crate::{ast::ModerationKind, DomainValue};
+                        use sculk_bot::Moderation;
+                        let value =
+                            eval(target, ctx, &frame.locals, &mut budget).map_err(failure)?;
+                        let action = match mode {
+                            ModerationKind::Unban => {
+                                let room =
+                                    ctx.room().ok_or_else(|| failure(RuntimeError::Context))?;
+                                let member =
+                                    sculk_bot::RoomMemberId::new(value.integer().map_err(failure)?)
+                                        .map_err(|_| failure(RuntimeError::Argument))?;
+                                Moderation::Unban(room, member)
+                            }
+                            _ => {
+                                let ResultValue::Domain(target) = value else {
+                                    return Err(failure(RuntimeError::Invalid));
+                                };
+                                let target = match &*target {
+                                    DomainValue::Optional(_, Some(Value::Domain(target))) => {
+                                        &**target
+                                    }
+                                    DomainValue::Optional(_, None) => {
+                                        return Err(failure(RuntimeError::Unavailable))
+                                    }
+                                    other => other,
+                                };
+                                let reference = match target {
+                                    DomainValue::Message(message) => {
+                                        sculk_bot::MessageReference::observed(message)
+                                    }
+                                    DomainValue::MessageReference(reference) => *reference,
+                                    _ => return Err(failure(RuntimeError::Invalid)),
+                                };
+                                if mode == ModerationKind::Hide {
+                                    Moderation::Hide(reference)
+                                } else {
+                                    Moderation::Delete(reference)
+                                }
+                            }
+                        };
+                        ctx.moderate(action)
+                            .await
+                            .map_err(|error| failure(error.into()))?;
+                    }
+                    Action::ReadBans(slot) => {
+                        let ids = ctx
+                            .native_bans()
+                            .await
+                            .map_err(|error| failure(error.into()))?;
+                        budget.charge(ids.len()).map_err(failure)?;
+                        frame.locals[slot] = Some(Collection::member_ids(ids).map_err(failure)?);
                     }
                     Action::Quote(target, e) => {
                         let target =

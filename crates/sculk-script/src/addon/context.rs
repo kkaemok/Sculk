@@ -12,6 +12,14 @@ use tokio::{sync::watch, time::Instant};
 pub enum AddonError {
     #[error("addon failed")]
     Failed,
+    #[error("HTTP profile or request input is invalid")]
+    HttpRequest,
+    #[error("HTTP connection or TLS verification failed")]
+    HttpTransport,
+    #[error("HTTP request timed out")]
+    HttpTimeout,
+    #[error("HTTP response body could not be read as UTF-8")]
+    HttpResponse,
     #[error("addon parameter or result type mismatch")]
     Type,
     #[error("addon capability was not declared and granted")]
@@ -210,6 +218,38 @@ impl AddonContext {
             _=tokio::time::sleep_until(self.meter.deadline)=>Err(AddonError::Outbound(OutboundError::DeliveryUnknown)),
             result=self.ctx.reply(text)=>{if result.is_ok(){self.meter.replies.fetch_add(1,Ordering::Relaxed);}result.map_err(AddonError::from)},
         }
+    }
+    /// Moderate within the invocation's room and the actor's existing permission grants.
+    pub async fn moderate(
+        &self,
+        action: sculk_bot::Moderation,
+    ) -> Result<OutboundReceipt, AddonError> {
+        self.require(Capability::Moderate)?;
+        tokio::task::consume_budget().await;
+        self.charge(0)?;
+        let mut lease = self.lease.clone();
+        tokio::select! { biased;
+            _ = closed(&mut lease) => Err(AddonError::Outbound(OutboundError::DeliveryUnknown)),
+            _ = self.ctx.cancelled() => Err(AddonError::Outbound(OutboundError::DeliveryUnknown)),
+            _ = tokio::time::sleep_until(self.meter.deadline) => Err(AddonError::Outbound(OutboundError::DeliveryUnknown)),
+            result = self.ctx.moderate(action) => result.map_err(AddonError::from),
+        }
+    }
+
+    /// Read bounded exact IDs from the authorized room's native ban list.
+    pub async fn native_bans(&self) -> Result<Vec<sculk_bot::RoomMemberId>, AddonError> {
+        self.require(Capability::ReadNativeBans)?;
+        tokio::task::consume_budget().await;
+        self.charge(0)?;
+        let mut lease = self.lease.clone();
+        let values = tokio::select! { biased;
+            _ = closed(&mut lease) => return Err(AddonError::Cancelled),
+            _ = self.ctx.cancelled() => return Err(AddonError::Cancelled),
+            _ = tokio::time::sleep_until(self.meter.deadline) => return Err(AddonError::Deadline),
+            result = self.ctx.native_bans() => result.map_err(AddonError::from)?,
+        };
+        self.charge(values.len())?;
+        Ok(values)
     }
     pub async fn cancelled(&self) {
         let mut lease = self.lease.clone();

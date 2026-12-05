@@ -10,13 +10,13 @@ use crate::{Host, Result};
 use outbound::{EventWrites, Outcome, ReadOnly};
 use sculk_auth_client::{permit_service, signal_channel, Authorized, Prepared, Progress, Stage};
 use sculk_bot::{
-    Bot, Connection, Event, Failure, Gap, HandlerError, Message, MessageId, OutboundError,
-    SessionOutbound, SessionState, StopReason, Synchronization,
+    Bot, Connection, Event, Gap, InvocationDiagnostic, Message, MessageId, SessionOutbound,
+    SessionState, StopReason, Synchronization,
 };
 use sculk_client::{
     auth, connect,
     managed::{self, Room},
-    messaging::{Event as Incoming, ReceiveError},
+    messaging::{Event as Incoming, MessageChange, MessageReference, ReceiveError, RoleChange},
     session::{AuthError, RequestError, Session, State as TransportSessionState},
     synchronization::{self, Cursor, Observation},
 };
@@ -390,6 +390,7 @@ impl RunSetup {
         runner.activity = self.activity;
         runner.directory = self.directory;
         runner.observe = observe;
+        observe_invocations(&mut runner.bot, &runner.observe);
         runner.best_effort_live = best_effort_live;
         runner.health.handlers = self.handlers;
         runner.health.commands = self.commands;
@@ -522,12 +523,40 @@ enum Next {
     Message(Message),
 }
 
+enum Notice {
+    Members(sculk_bot::RoomId),
+    Message(MessageChange),
+    Roles(Vec<RoleChange>),
+}
+
+impl Notice {
+    fn parse(event: &Incoming) -> Option<Self> {
+        if let Some(change) = event.membership().ok().flatten() {
+            return Some(Self::Members(change.room));
+        }
+        if let Some(change) = event.message_change().ok().flatten() {
+            return Some(Self::Message(change));
+        }
+        event.role_changes().ok().flatten().map(Self::Roles)
+    }
+
+    fn room(&self) -> sculk_bot::RoomId {
+        match self {
+            Self::Members(room) => *room,
+            Self::Message(change) => change.room,
+            Self::Roles(changes) => changes[0].room,
+        }
+    }
+}
+
 #[derive(Default)]
 struct Health {
     dispatched: u64,
     reconciled: u64,
     suppressed: u64,
     writes: u64,
+    failures: u64,
+    uncertain: u64,
     handlers: usize,
     commands: usize,
     scripts: Vec<String>,
@@ -541,10 +570,33 @@ pub(super) struct RuntimeStatus {
     history_checked: u64,
     suppressed: u64,
     acknowledged_writes: u64,
+    failed_invocations: u64,
+    uncertain_writes: u64,
+    last_invocation_failure: Option<InvocationDiagnostic>,
+    last_outbound_issue: Option<OutboundIssue>,
     handlers: usize,
     commands: usize,
     reload_result: Option<&'static str>,
     scripts: Vec<String>,
+}
+
+#[derive(Clone, Copy, serde::Serialize)]
+struct OutboundIssue {
+    stage: &'static str,
+    reason: &'static str,
+    server_status: Option<i64>,
+}
+
+fn observe_invocations(bot: &mut Bot, observe: &Option<Arc<Mutex<RuntimeStatus>>>) {
+    let observe = observe.clone();
+    bot.invocation_diagnostics(move |failure| {
+        crate::print_invocation_failure(failure.clone());
+        if let Some(observer) = &observe {
+            if let Ok(mut observer) = observer.lock() {
+                observer.last_invocation_failure = Some(failure);
+            }
+        }
+    });
 }
 
 struct Runner<'a> {
@@ -557,6 +609,9 @@ struct Runner<'a> {
     interval: Option<Duration>,
     echoes: VecDeque<MessageId>,
     previous_message: Option<Message>,
+    last_sent: Option<MessageReference>,
+    message_changes: VecDeque<MessageChange>,
+    role_changes: VecDeque<RoleChange>,
     health: Health,
     reload: Option<Reload>,
     activity: Option<Arc<sculk_bot::Activity>>,
@@ -615,6 +670,9 @@ impl<'a> Runner<'a> {
             interval,
             echoes: VecDeque::new(),
             previous_message: None,
+            last_sent: None,
+            message_changes: VecDeque::new(),
+            role_changes: VecDeque::new(),
             health: Health::default(),
             reload: None,
             activity: None,
@@ -643,6 +701,10 @@ impl<'a> Runner<'a> {
                     history_checked: self.health.reconciled,
                     suppressed: self.health.suppressed,
                     acknowledged_writes: self.health.writes,
+                    failed_invocations: self.health.failures,
+                    uncertain_writes: self.health.uncertain,
+                    last_invocation_failure: observer.last_invocation_failure.take(),
+                    last_outbound_issue: observer.last_outbound_issue,
                     handlers: self.health.handlers,
                     commands: self.health.commands,
                     reload_result,
@@ -699,7 +761,7 @@ impl<'a> Runner<'a> {
             let retry = loss.as_ref().map(&record_loss).transpose()?;
             if let Some(reason) = loss {
                 // A failed WRITE still reports its actual result and never replays.
-                if result.as_ref().err().is_some_and(uncertain_write) {
+                if result.as_ref().err().is_some_and(recovery_unsafe) {
                     return result;
                 }
                 if retry == Some(false) {
@@ -711,6 +773,10 @@ impl<'a> Runner<'a> {
                 }
                 if !self.stopping() {
                     if self.trigger.is_some() {
+                        if result.is_err() {
+                            self.progress.stage.set(failed_stage);
+                            return result;
+                        }
                         return Err(if reason == AuthError::Expired {
                             RuntimeError::Intervention
                         } else {
@@ -945,15 +1011,8 @@ impl<'a> Runner<'a> {
                     continue;
                 }
                 Ok(event) => {
-                    if let Some(directory) = &self.directory {
-                        if event
-                            .membership()
-                            .ok()
-                            .flatten()
-                            .is_some_and(|change| change.room == self.room.room_id())
-                        {
-                            directory.invalidate_members(self.room.room_id());
-                        }
+                    if let Some(notice) = Notice::parse(&event) {
+                        self.observe_notice(notice).await?;
                     }
                     continue;
                 }
@@ -1051,6 +1110,7 @@ impl<'a> Runner<'a> {
             if let Some(directory) = &self.directory {
                 bot.directory(directory.clone());
             }
+            observe_invocations(&mut bot, &self.observe);
             self.bot = bot;
             self.health("scripts-reloaded");
         } else {
@@ -1081,6 +1141,7 @@ impl<'a> Runner<'a> {
             self.progress.completed(Stage::MessageReception);
         }
         self.progress.stage.set(Stage::BotDispatch);
+        self.bot.last_sent_message(self.last_sent);
         let report = self.dispatch_event(Event::Message(message.clone())).await?;
         if report.commands == 1 {
             self.progress.completed(Stage::BotDispatch);
@@ -1090,26 +1151,31 @@ impl<'a> Runner<'a> {
             .map_or_else(Vec::new, |outbound| outbound.outcomes());
         self.bot.outbound(Arc::new(ReadOnly));
         let mut acknowledged = 0;
+        let mut validation_error = None;
         for outcome in &outcomes {
             match *outcome {
-                Outcome::Pending | Outcome::Unknown => {
-                    self.progress.stage.set(Stage::MessageSend);
-                    self.health("write-unknown");
-                    return Err(RuntimeError::UnknownDelivery.into());
+                Outcome::Pending | Outcome::Unknown(_) => {
+                    self.health.uncertain = self.health.uncertain.saturating_add(1);
+                    let reason = match outcome {
+                        Outcome::Unknown(reason) => reason,
+                        _ => "unresolved-at-handler-end",
+                    };
+                    self.outbound_issue("possibly-submitted", reason, None);
+                    validation_error = Some(RuntimeError::UnknownDelivery);
                 }
                 Outcome::Rejected(status) => {
-                    self.progress.stage.set(Stage::MessageSend);
-                    self.health("write-rejected");
-                    return Err(RuntimeError::Rejected(status).into());
+                    self.outbound_issue("peer-response", "peer-rejected", Some(status));
+                    validation_error = Some(RuntimeError::Rejected(status));
                 }
-                Outcome::Acknowledged(id) => {
+                Outcome::Acknowledged(reference) => {
                     acknowledged += 1;
                     self.progress.completed(Stage::MessageSend);
                     self.health.writes = self.health.writes.saturating_add(1);
                     if self.echoes.len() == 512 {
                         self.echoes.pop_front();
                     }
-                    self.echoes.push_back(id);
+                    self.echoes.push_back(reference.id());
+                    self.last_sent = Some(reference);
                 }
                 Outcome::ModerationAcknowledged => {
                     acknowledged += 1;
@@ -1120,40 +1186,31 @@ impl<'a> Runner<'a> {
                     self.health("write-fence-failed");
                     return Err(RuntimeError::Storage.into());
                 }
-                Outcome::NotSubmitted => {}
+                Outcome::NotSubmitted(reason) => self.outbound_issue("not-submitted", reason, None),
             }
         }
-        if acknowledged != 0 && report.failures != 0 {
-            self.health("write-partial");
+        if matches!(validation_error, Some(RuntimeError::UnknownDelivery)) {
+            self.state
+                .record_uncertainty()
+                .await
+                .map_err(|_| RuntimeError::Storage)?;
         }
         if report.stop == StopReason::Cancelled && self.stopping() {
+            // Leave the pre-dispatch fence in place if dispatch was interrupted.
             return Ok(true);
         }
-        let no_effect = matches!(
-            report.first_failure,
-            Some(
-                Failure::UnknownCommand
-                    | Failure::PermissionDenied
-                    | Failure::Cooldown
-                    | Failure::Parse(_)
-            ) | Some(Failure::Handler(HandlerError::Outbound(
-                OutboundError::Unavailable | OutboundError::NotSent
-            ))) | Some(Failure::Command(HandlerError::Outbound(
-                OutboundError::Unavailable | OutboundError::NotSent
-            )))
-        );
-        if report.stop != StopReason::Exhausted
-            || report.shutdown.is_err()
-            || report.completed != 1
-            || (report.failures != 0 && !(report.failures == 1 && no_effect))
+        if report.shutdown.is_err()
+            || !matches!(
+                report.stop,
+                StopReason::Exhausted | StopReason::EventTooLarge
+            )
+            || (report.stop == StopReason::Exhausted && report.completed != 1)
         {
             return Err(RuntimeError::Dispatch.into());
         }
-        if self.trigger.is_some()
-            && (report.commands != 1 || acknowledged != 1 || report.failures != 0)
-        {
-            return Err(RuntimeError::ValidationCommand.into());
-        }
+        self.health.failures = self.health.failures.saturating_add(report.failures);
+        // Dispatch was consumed. Acknowledging its cursor records observation,
+        // never receipt of an effect, and prevents replay after transport loss.
         self.acknowledge(message, true).await?;
         self.health.dispatched = self.health.dispatched.saturating_add(1);
         if let Some(observer) = &self.observe {
@@ -1161,14 +1218,105 @@ impl<'a> Runner<'a> {
                 observer.dispatched = self.health.dispatched;
                 observer.suppressed = self.health.suppressed;
                 observer.acknowledged_writes = self.health.writes;
+                observer.failed_invocations = self.health.failures;
+                observer.uncertain_writes = self.health.uncertain;
+            }
+        }
+        if self.trigger.is_some() {
+            if let Some(error) = validation_error {
+                self.progress.stage.set(Stage::MessageSend);
+                return Err(error.into());
+            }
+            if report.commands != 1 || acknowledged != 1 || report.failures != 0 {
+                return Err(RuntimeError::ValidationCommand.into());
             }
         }
         Ok(self.trigger.is_some())
     }
 
+    fn outbound_issue(
+        &self,
+        stage: &'static str,
+        reason: &'static str,
+        server_status: Option<i64>,
+    ) {
+        eprintln!("live/outbound stage={stage} outcome={reason} server-status={server_status:?}");
+        if let Some(observer) = &self.observe {
+            if let Ok(mut observer) = observer.lock() {
+                observer.last_outbound_issue = Some(OutboundIssue {
+                    stage,
+                    reason,
+                    server_status,
+                });
+            }
+        }
+    }
+
     async fn notify(&mut self, event: Event) -> Result<()> {
         self.bot.outbound(Arc::new(ReadOnly));
-        self.dispatch_event(event).await?;
+        let report = self.dispatch_event(event).await?;
+        self.health.failures = self.health.failures.saturating_add(report.failures);
+        Ok(())
+    }
+
+    async fn observe_notice(&mut self, notice: Notice) -> Result<()> {
+        let room = self.room.room_id();
+        if notice.room() != room {
+            return Ok(());
+        }
+        match notice {
+            Notice::Members(_) => {
+                if let Some(directory) = &self.directory {
+                    directory.invalidate_members(room);
+                }
+            }
+            Notice::Message(change) => {
+                if !self.message_changes.iter().any(|prior| {
+                    prior.id == change.id
+                        && prior.kind == change.kind
+                        && prior.revision == change.revision
+                }) {
+                    if self.message_changes.len() == 512 {
+                        self.message_changes.pop_front();
+                    }
+                    self.message_changes.push_back(change);
+                    self.notify(Event::MessageChange(change)).await?;
+                }
+            }
+            Notice::Roles(changes) => {
+                if let Some(directory) = &self.directory {
+                    if directory
+                        .room(room, std::time::Instant::now())
+                        .and_then(|info| info.open_link)
+                        .is_some_and(|link| link != changes[0].link)
+                    {
+                        return Ok(());
+                    }
+                    directory.invalidate_members(room);
+                }
+                for change in changes {
+                    if let Some(prior) = self
+                        .role_changes
+                        .iter()
+                        .position(|prior| prior.member == change.member)
+                    {
+                        let prior = self
+                            .role_changes
+                            .remove(prior)
+                            .expect("observed role index");
+                        if prior == change {
+                            self.role_changes.push_back(prior);
+                            continue;
+                        }
+                    }
+                    if self.role_changes.len() == 512 {
+                        self.role_changes.pop_front();
+                    }
+                    self.role_changes.push_back(change);
+                    self.notify(Event::RoleChange(change)).await?;
+                }
+            }
+        }
         Ok(())
     }
 
@@ -1237,12 +1385,10 @@ pub(super) fn session_loss(session: &Session) -> Option<AuthError> {
     }
 }
 
-pub(super) fn uncertain_write(error: &sculk_auth_client::Failure) -> bool {
+pub(super) fn recovery_unsafe(error: &sculk_auth_client::Failure) -> bool {
     matches!(
         error.downcast_ref::<RuntimeError>(),
-        Some(
-            RuntimeError::UnknownDelivery | RuntimeError::UnreconciledWrite | RuntimeError::Storage
-        )
+        Some(RuntimeError::UnreconciledWrite | RuntimeError::Storage)
     )
 }
 

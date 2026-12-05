@@ -724,7 +724,10 @@ impl Parser<'_, '_, '_> {
                 expression(&t[1..t.len() - 2], self.d, 1, span, self.registry)
                     .zip(global)
                     .map(|(value, name)| StatementKind::UpdateGlobal(name.clone(), value, true))
-            } else if word(&t[0], "delete") && t.len() == 2 {
+            } else if word(&t[0], "delete")
+                && t.len() == 2
+                && matches!(t[1].kind, Kind::Global(_) | Kind::State(..))
+            {
                 match &t[1].kind {
                     Kind::Global(name) => Some(StatementKind::DeleteGlobal(name.clone())),
                     Kind::State(name, ty) => Some(StatementKind::DeleteState(name.clone(), *ty)),
@@ -732,6 +735,29 @@ impl Parser<'_, '_, '_> {
                         self.d,
                         span,
                         "delete requires a global counter or a state variable",
+                    ),
+                }
+            } else if ["hide", "delete", "unban"]
+                .iter()
+                .any(|keyword| word(&t[0], keyword))
+                && self.registry.resolve(t, Group::Effect).is_none()
+            {
+                let mode = if word(&t[0], "hide") {
+                    ModerationKind::Hide
+                } else if word(&t[0], "delete") {
+                    ModerationKind::Delete
+                } else {
+                    ModerationKind::Unban
+                };
+                expression(&t[1..], self.d, 1, span, self.registry)
+                    .map(|target| StatementKind::Moderate(mode, target))
+            } else if t.len() == 6 && words(&t[..5], &["read", "native", "ban", "list", "into"]) {
+                match &t[5].kind {
+                    Kind::Local(name) => Some(StatementKind::ReadBans(name.clone())),
+                    _ => fail(
+                        self.d,
+                        span,
+                        "native ban list requires a local integer-list variable",
                     ),
                 }
             } else if word(&t[0], "wait") && self.registry.resolve(t, Group::Effect).is_none() {
@@ -1240,12 +1266,7 @@ impl Expression<'_, '_, '_> {
                 span,
             });
         }
-        for (name, op) in [
-            ("command name", Op::CommandName),
-            ("command prefix", Op::CommandPrefix),
-            ("argument count", Op::ArgumentCount),
-            ("message builder", Op::Builder),
-        ] {
+        for (name, op) in crate::standard::atomic_aliases() {
             if let Some(width) = phrase(tail, name) {
                 self.index += width;
                 return Some(Expr {

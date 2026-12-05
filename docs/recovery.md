@@ -343,3 +343,22 @@ The runner uses the shared account recovery policy above. A startup refresh
 can be explicitly requested through `--refresh`. SIGINT and SIGTERM cancel
 receives and handlers, finish any ongoing local commit and request a bounded
 clean close. The journal records if the close could not be confirmed.
+
+
+## Per-invocation failures and uncertain delivery
+
+The host consumes a handled event even when one script fails. It persists the
+processed cursor after dispatch and shares one account connection across room
+handlers. An invocation error does not reconnect the account. A real transport
+loss still goes through the existing bounded recovery policy. Storage
+and continuity failures can stop runtime processing.
+
+Every admitted outbound effect retains its pre-submission fence. A malformed
+or missing ACK, interruption or cancellation can leave delivery uncertain.
+The private room state keeps the most recent uncertain trigger in
+`write-attempts/uncertain` independently of the processed cursor. No message
+body is stored there. The current-process counters and sanitized diagnostic
+reasons appear on the panel. Neither cursor is a receipt or permission to
+replay a write. A crash before the uncertainty audit completes still leaves
+the pre-submission fence in place. Back up the room checkpoint directory
+together with the SQLite state.

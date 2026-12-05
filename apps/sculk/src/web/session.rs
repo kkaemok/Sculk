@@ -1263,7 +1263,7 @@ impl Job {
                     || result
                         .as_ref()
                         .err()
-                        .is_some_and(crate::live::uncertain_write)
+                        .is_some_and(crate::live::recovery_unsafe)
                 {
                     return result;
                 }
@@ -1477,9 +1477,13 @@ impl Job {
             }
             Err(SendError::Cancelled) => "cancelled-before-submission",
             Err(SendError::Rejected(_)) => "rejected",
-            Err(SendError::DeliveryUnknown | SendError::TimeoutUnknown) => {
-                return "delivery-unknown"
-            }
+            Err(
+                SendError::DeliveryUnknown
+                | SendError::TimeoutUnknown
+                | SendError::InvalidAcknowledgment
+                | SendError::TransportInterrupted
+                | SendError::CancelledUnknown,
+            ) => return "delivery-unknown",
         };
         if record_test(files, room, outcome).is_err() {
             return if outcome == "acknowledged" {

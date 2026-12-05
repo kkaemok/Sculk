@@ -57,6 +57,8 @@ pub(crate) enum Scope {
     Room,
     Command,
     Scheduled,
+    MessageChange,
+    RoleChange,
 }
 impl Scope {
     pub(crate) fn permits(self, kind: EventKind, command: bool) -> bool {
@@ -67,6 +69,16 @@ impl Scope {
             Self::Room => kind.has_room(),
             Self::Command => command,
             Self::Scheduled => kind == EventKind::Scheduled,
+            Self::MessageChange => {
+                matches!(
+                    kind,
+                    EventKind::MessageDelete
+                        | EventKind::MessageHide
+                        | EventKind::MessageEdit
+                        | EventKind::AdminDelete
+                )
+            }
+            Self::RoleChange => kind == EventKind::MemberRoleChange,
         }
     }
     fn name(self) -> &'static str {
@@ -77,6 +89,8 @@ impl Scope {
             Self::Room => "room",
             Self::Command => "command",
             Self::Scheduled => "scheduled",
+            Self::MessageChange => "message moderation notice",
+            Self::RoleChange => "member role notice",
         }
     }
 }
@@ -85,6 +99,13 @@ impl Scope {
 pub(crate) enum Op {
     EventMessage,
     PreviousMessage,
+    LastSentMessage,
+    ChangedMessageId,
+    ChangedMessageAuthor,
+    ChangeActor,
+    ChangeRevision,
+    ChangedMemberId,
+    NewRole,
     SenderMember,
     EventMember,
     EventTimer,
@@ -237,6 +258,83 @@ static LIBRARY: &[Spec] = &[
         "room -> optional message",
         ["previous message of", "last message of"],
         "Last observed message in the current room before this event."
+    ),
+    entry!(
+        LastSentMessage,
+        "last-sent-message",
+        "messages",
+        Expression,
+        Message,
+        1,
+        "optional message-reference",
+        ["last sent message"],
+        "Latest outbound message acknowledged in this room during the running bot."
+    ),
+    entry!(
+        ChangedMessageId,
+        "changed-message-id",
+        "moderation",
+        Expression,
+        MessageChange,
+        1,
+        "message-id",
+        ["changed message id"],
+        "Original message affected by the notice."
+    ),
+    entry!(
+        ChangedMessageAuthor,
+        "changed-message-author-id",
+        "moderation",
+        Expression,
+        MessageChange,
+        1,
+        "optional room-member-id",
+        ["changed message author id"],
+        "Original message author when supplied with an edited log."
+    ),
+    entry!(
+        ChangeActor,
+        "moderation-actor-id",
+        "moderation",
+        Expression,
+        MessageChange,
+        1,
+        "optional room-member-id",
+        ["moderation actor id"],
+        "Actor from the provider feed where the role is established."
+    ),
+    entry!(
+        ChangeRevision,
+        "changed-message-revision",
+        "moderation",
+        Expression,
+        MessageChange,
+        1,
+        "optional integer",
+        ["changed message revision"],
+        "Target revision from a matching edit notice."
+    ),
+    entry!(
+        ChangedMemberId,
+        "changed-member-id",
+        "moderation",
+        Expression,
+        RoleChange,
+        1,
+        "room-member-id",
+        ["changed member id"],
+        "Member affected by an OpenChat role notice."
+    ),
+    entry!(
+        NewRole,
+        "new-role",
+        "moderation",
+        Expression,
+        RoleChange,
+        1,
+        "text",
+        ["new role"],
+        "New role from the provider notice. Prior role and actor are unavailable."
     ),
     entry!(
         SenderMember,
@@ -1454,6 +1552,13 @@ pub(crate) fn by_op(op: Op) -> &'static Spec {
         .expect("registered standard operation")
 }
 
+pub(crate) fn atomic_aliases() -> impl Iterator<Item = (&'static str, Op)> {
+    LIBRARY
+        .iter()
+        .filter(|entry| entry.category == SyntaxCategory::Expression && entry.result(&[]).is_some())
+        .flat_map(|entry| entry.aliases.iter().map(|&alias| (alias, entry.op)))
+}
+
 pub(crate) fn unary_aliases() -> impl Iterator<Item = (&'static str, Op)> {
     LIBRARY.iter().flat_map(|spec| {
         spec.aliases.iter().filter_map(move |&alias| {
@@ -1529,6 +1634,16 @@ impl Spec {
             (SnapshotStatus, [Type::Domain(DomainType::MemberSnapshot)]) => TEXT,
             (EventMessage, []) => MESSAGE,
             (PreviousMessage, [ROOM]) => Type::Optional(OptionalType::Domain(DomainType::Message)),
+            (LastSentMessage, []) => {
+                Type::Optional(OptionalType::Domain(DomainType::MessageReference))
+            }
+            (ChangedMessageId, []) => Type::Domain(DomainType::MessageId),
+            (ChangedMessageAuthor | ChangeActor, []) => {
+                Type::Optional(OptionalType::Domain(DomainType::RoomMemberId))
+            }
+            (ChangeRevision, []) => Type::Optional(OptionalType::Integer),
+            (ChangedMemberId, []) => Type::Domain(DomainType::RoomMemberId),
+            (NewRole, []) => TEXT,
             (ParseJson, [TEXT]) => JSON,
             (JsonValue, [JSON, TEXT]) | (JsonItem, [JSON, INT]) => {
                 Type::Optional(OptionalType::Domain(DomainType::Json))
@@ -1626,34 +1741,39 @@ pub(crate) fn timestamp(ms: i64) -> Option<Value> {
         .map(|_| domain(DomainValue::Timestamp(ms)))
 }
 
-pub(crate) fn resolve_argument(text: &str, ctx: &Context) -> Result<Option<Value>, RuntimeError> {
+pub(crate) fn resolve_argument(text: &str, ctx: &Context) -> Result<Value, RuntimeError> {
     let room = ctx.room().ok_or(RuntimeError::Context)?;
     let now = std::time::Instant::now();
     let source = ctx.message().ok_or(RuntimeError::Context)?;
-    let candidate = if let Ok(number) = text.parse::<i64>() {
-        if source.sender.get() == number {
-            return current_member(ctx).map(Some);
-        }
+    let number = text.parse::<i64>().ok();
+    if number.is_some_and(|number| source.room_member().is_some_and(|id| id.get() == number)) {
+        return current_member(ctx);
+    }
+    let directory = ctx.directory().ok_or(RuntimeError::MemberSnapshot(
+        sculk_bot::SnapshotStatus::Unavailable,
+    ))?;
+    let status = directory.status(room, now);
+    if status != sculk_bot::SnapshotStatus::Complete {
+        return Err(RuntimeError::MemberSnapshot(status));
+    }
+    let candidate = if let Some(number) = number {
         sculk_bot::RoomMemberId::new(number)
             .ok()
-            .and_then(|id| ctx.directory()?.member(room, id, now))
-    } else if let Some(directory) = ctx.directory() {
+            .and_then(|id| directory.member(room, id, now))
+    } else {
         directory
             .named(room, text, now)
             .map_err(|error| match error {
                 sculk_bot::DirectoryError::Ambiguous => RuntimeError::AmbiguousMember,
                 _ => RuntimeError::Unavailable,
             })?
-    } else {
-        None
-    };
-    Ok(candidate.map(|member| {
-        domain(DomainValue::RoomMember(RoomMember {
-            room: member.room,
-            id: member.id,
-            display_name: member.name,
-        }))
-    }))
+    }
+    .ok_or(RuntimeError::MemberNotFound)?;
+    Ok(domain(DomainValue::RoomMember(RoomMember {
+        room: candidate.room,
+        id: candidate.id,
+        display_name: candidate.name,
+    })))
 }
 
 pub(crate) fn work(args: &[Value]) -> usize {
@@ -2044,7 +2164,7 @@ pub(crate) fn run(
             D::Room(id, _) => D::RoomId(*id),
             D::RoomMember(member) => D::RoomMemberId(member.room, member.id),
             D::Message(message) => D::MessageId(message.id),
-            D::MessageReference(_, id) => D::MessageId(*id),
+            D::MessageReference(reference) => D::MessageId(reference.id()),
             _ => return Err(RuntimeError::Invalid),
         }),
         Text => optional(OptionalType::Text, message(0)?.text().map(text)),
@@ -2070,7 +2190,7 @@ pub(crate) fn run(
         Room => domain(match host(0)? {
             D::Message(message) => D::Room(message.room, message.open_link()),
             D::RoomMember(member) => D::Room(member.room, None),
-            D::MessageReference(room, _) => D::Room(*room, None),
+            D::MessageReference(reference) => D::Room(reference.room(), None),
             _ => return Err(RuntimeError::Invalid),
         }),
         Kind => domain(D::MessageKind(message(0)?.kind)),
@@ -2080,17 +2200,58 @@ pub(crate) fn run(
                 .checked_mul(1000)
                 .ok_or(RuntimeError::Arithmetic)?,
         )),
-        Reference => domain(D::MessageReference(message(0)?.room, message(0)?.id)),
+        Reference => domain(D::MessageReference(sculk_bot::MessageReference::observed(
+            message(0)?,
+        ))),
+        LastSentMessage => optional(
+            OptionalType::Domain(DomainType::MessageReference),
+            ctx.last_sent_message()
+                .map(|reference| domain(D::MessageReference(reference))),
+        ),
+        ChangedMessageId | ChangedMessageAuthor | ChangeActor | ChangeRevision => {
+            let sculk_bot::Event::MessageChange(change) = ctx.event() else {
+                return Err(RuntimeError::Context);
+            };
+            match op {
+                ChangedMessageId => domain(D::MessageId(change.id)),
+                ChangeRevision => {
+                    optional(OptionalType::Integer, change.revision.map(Value::Integer))
+                }
+                _ => {
+                    let member = if op == ChangeActor {
+                        change.actor
+                    } else {
+                        change.author
+                    };
+                    optional(
+                        OptionalType::Domain(DomainType::RoomMemberId),
+                        member
+                            .and_then(|id| sculk_bot::RoomMemberId::new(id.get()).ok())
+                            .map(|id| domain(D::RoomMemberId(change.room, id))),
+                    )
+                }
+            }
+        }
+        ChangedMemberId | NewRole => match ctx.event() {
+            sculk_bot::Event::RoleChange(change) if op == ChangedMemberId => {
+                domain(D::RoomMemberId(change.room, change.member))
+            }
+            sculk_bot::Event::RoleChange(change) => text(match change.role {
+                sculk_bot::RoomRole::Host => "host",
+                sculk_bot::RoomRole::Member => "member",
+                sculk_bot::RoomRole::Manager => "manager",
+                sculk_bot::RoomRole::Bot => "bot",
+            }),
+            _ => return Err(RuntimeError::Context),
+        },
         Quoted => {
             let message = message(0)?;
             optional(
                 OptionalType::Domain(DomainType::MessageReference),
-                message
-                    .quote()
+                sculk_bot::MessageReference::quoted(message)
                     .ok()
                     .flatten()
-                    .filter(|quote| quote.link.is_none() || quote.link == message.open_link())
-                    .map(|quote| domain(D::MessageReference(message.room, quote.message))),
+                    .map(|reference| domain(D::MessageReference(reference))),
             )
         }
         OpenLink => {
@@ -2492,6 +2653,42 @@ static EVENTS: &[EventSpec] = &[
         "quoted reply"
     ),
     event!(
+        "message delete",
+        EventKind::MessageDelete,
+        "room and changed message ID",
+        "source-backed, local peer tested",
+        "A matching SYNCDLMSG deletion notice."
+    ),
+    event!(
+        "message hide",
+        EventKind::MessageHide,
+        "room and changed message ID",
+        "source-backed, local peer tested",
+        "A SYNCREWR notice carrying a type 13 OpenChat hide marker."
+    ),
+    event!(
+        "message edit",
+        EventKind::MessageEdit,
+        "room, message ID and revision",
+        "source-backed, local peer tested",
+        "SYNCMODMSG with a corroborated and consistent edited log."
+    ),
+    event!(
+        "administrator message delete",
+        EventKind::AdminDelete,
+        "room and changed message ID",
+        "source-backed, local peer tested",
+        "A deletion marker explicitly carrying byHost=true.",
+        "admin delete"
+    ),
+    event!(
+        "member role change",
+        EventKind::MemberRoleChange,
+        "room, member ID and new role",
+        "source-backed, local peer tested",
+        "A SYNCMEMT role notice without inferred prior role or initiator."
+    ),
+    event!(
         "member join",
         EventKind::MemberJoin,
         "room-member",
@@ -2716,6 +2913,46 @@ fn grammar_catalog() -> Vec<SyntaxInfo> {
             "any",
             "local state",
             "Delete a declared persistent value.",
+            []
+        ),
+        grammar!(
+            Effect,
+            "hide-message",
+            "moderation",
+            "hide <message or message-reference>",
+            "message",
+            "moderation.hide",
+            "Request native OpenChat hiding once.",
+            []
+        ),
+        grammar!(
+            Effect,
+            "delete-message",
+            "moderation",
+            "delete <message or message-reference>",
+            "message",
+            "moderation.delete-own",
+            "Request deletion of an authenticated account's own message.",
+            []
+        ),
+        grammar!(
+            Effect,
+            "native-ban-list",
+            "moderation",
+            "read native ban list into <local>",
+            "message",
+            "moderation.banlist.read",
+            "Read bounded native ban IDs scoped to the current room.",
+            []
+        ),
+        grammar!(
+            Effect,
+            "unban",
+            "moderation",
+            "unban <exact integer member ID>",
+            "message",
+            "moderation.unban",
+            "Find and remove one native ban-list entry for this room.",
             []
         ),
         grammar!(

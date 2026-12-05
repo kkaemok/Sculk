@@ -61,6 +61,15 @@ impl Collection {
             items: Items::List(values.into()),
         }))
     }
+    pub(crate) fn member_ids(ids: Vec<sculk_bot::RoomMemberId>) -> Result<Value, RuntimeError> {
+        if ids.len() > CAPACITY {
+            return Err(RuntimeError::CollectionLimit);
+        }
+        Ok(Value::Collection(Self {
+            scalar: Scalar::Integer,
+            items: Items::List(ids.into_iter().map(|id| Value::Integer(id.get())).collect()),
+        }))
+    }
     pub(crate) fn storage_size(&self) -> Option<usize> {
         if self.len() > CAPACITY {
             return None;

@@ -194,6 +194,8 @@ pub enum StatementKind {
     Reply(Expr),
     Quote(Expr, Expr),
     Kick(Expr),
+    Moderate(ModerationKind, Expr),
+    ReadBans(String),
     Send(Expr, Expr),
     Set(String, Expr),
     UpdateGlobal(String, Expr, bool),
@@ -213,6 +215,13 @@ pub enum StatementKind {
     While(Expr, Vec<Statement>),
     If(Expr, Vec<Statement>, Vec<Statement>),
     Addon(crate::addon::SyntaxId, Vec<Expr>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModerationKind {
+    Hide,
+    Delete,
+    Unban,
 }
 
 #[derive(Debug)]

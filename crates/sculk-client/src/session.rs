@@ -169,6 +169,7 @@ pub struct Session {
     monitor: Option<tokio::task::JoinHandle<()>>,
     deadline: Option<Instant>,
     heartbeat: Option<Duration>,
+    account: Option<AccountId>,
     #[cfg(feature = "protocol-connect")]
     profile: Option<crate::profile::Profile>,
     #[cfg(feature = "protocol-connect")]
@@ -218,6 +219,7 @@ impl Session {
             monitor: None,
             deadline: None,
             heartbeat: None,
+            account: None,
             #[cfg(feature = "protocol-connect")]
             profile: None,
             #[cfg(feature = "protocol-connect")]
@@ -261,6 +263,11 @@ impl Session {
     /// states; use this as a latest-state channel rather than an audit log.
     pub fn subscribe(&self) -> watch::Receiver<State> {
         self.state.subscribe()
+    }
+    /// Identity established by successful authentication on this connection.
+    pub fn account_id(&self) -> Option<AccountId> {
+        self.account
+            .filter(|_| self.state() == State::Authenticated)
     }
     /// Current lifecycle state.
     pub fn state(&self) -> State {
@@ -380,6 +387,7 @@ impl Session {
         match result {
             Ok(deadline) => {
                 self.deadline = deadline;
+                self.account = Some(AccountId(user_id));
                 self.state.send_replace(State::Authenticated);
                 let state = self.state.clone();
                 let client = self.client.clone();
@@ -474,6 +482,7 @@ impl Session {
             self.subscribe(),
             self.deadline,
             self.write_mode.clone(),
+            self.account_id().ok_or(SendError::NotSent)?,
         ))
     }
 

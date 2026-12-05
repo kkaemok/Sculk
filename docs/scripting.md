@@ -712,3 +712,70 @@ grant = true
 ```
 
 The web console also manages these grants in Settings → Kick permissions. Choose a room, search its member list by nickname, and select the administrator. IDs are handled internally; identical nicknames are distinguished by their exact room-local IDs. Stop the bot before editing; start it again to load the saved configuration. Account authentication stays separate. Existing permissions are preserved.
+
+
+## Native message and ban-list moderation
+
+A final `room-member` command argument consumes the remaining input. Quoting
+still works, and spaces between tokens are preserved. Member names are exact
+and case-sensitive. A complete, current snapshot is required for nickname
+resolution. The `member` integer form retains its previous meaning.
+
+```text
+command /정보 <대상: room-member>:
+    trigger:
+        if name of arg-1 is available:
+            reply "%name of arg-1%"
+```
+
+Configure room-scoped actor grants in `[[permissions]]`. The bot must have
+live outbound enabled, and KakaoTalk independently decides whether its account
+may perform a requested action. Each mutation uses the existing per-event
+attempt fence and rate limit. An acknowledgment means the peer accepted the
+request. It cannot confirm what another client displays.
+
+| Script syntax | Required local permission | Operation |
+| --- | --- | --- |
+| `hide event-message` | `moderation.hide` | Native OpenChat hiding through REWRITE |
+| `delete last sent message` | `moderation.delete-own` | DELETEMSG for the session account's own acknowledged message |
+| `read native ban list into {_ids}` | `moderation.banlist.read` | Read exact integer IDs in the current room from KLSYNC |
+| `unban arg-1` | `moderation.unban` | Resolve a native list entry, then send KLDELITEM once |
+
+Hide and delete accept the full incoming message, an available previous message,
+or a typed reference from a quote. A missing target fails the invocation.
+`last sent message` is optional and starts empty when the bot starts. A ban-list
+read fails on an absent or malformed list and scripts can retain up to 128 IDs
+in a collection. The existing `kick` effect continues to accept an exact
+room-scoped ID without a current-member lookup.
+
+```text
+on message:
+    if message contains "금지어":
+        hide event-message
+
+command !삭제:
+    trigger:
+        if last sent message is available:
+            delete last sent message
+
+command !차단해제 <id: integer>:
+    trigger:
+        unban arg-1
+
+on message edit:
+    if changed message revision is available:
+        log info "Message edit notice received"
+```
+
+The typed notices are `on message hide`, `on message delete`,
+`on message edit`, `on administrator message delete` and
+`on member role change`. The administrator event requires an explicit provider
+host flag. The same host-marked deletion also matches a generic deletion
+handler when both are registered. Available context includes `event-room`,
+`changed message id`, the optional `changed message revision`,
+`changed message author id`, and `moderation actor id`. Role handlers
+provide `changed member id` and `new role`. These notices have no current
+text message context and do not run ordinary chat commands or native moderation
+effects. They are dispatched from live input only, with a bounded deduplication
+window per room. All new network paths are source-backed and offline-tested.
+[Protocol details](messaging.md)

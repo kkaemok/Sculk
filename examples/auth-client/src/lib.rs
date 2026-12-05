@@ -216,6 +216,9 @@ pub fn failure_category(error: &Failure) -> &'static str {
             SendError::Unsupported(_) => "unsupported-operation",
             SendError::Rejected(_) => "write-rejected",
             SendError::TimeoutUnknown => "write-timeout-delivery-unknown",
+            SendError::InvalidAcknowledgment => "write-invalid-acknowledgment",
+            SendError::TransportInterrupted => "write-transport-interrupted",
+            SendError::CancelledUnknown => "write-cancelled-after-admission",
             SendError::DeliveryUnknown => "write-delivery-unknown",
         };
     }

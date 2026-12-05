@@ -150,6 +150,8 @@ pub struct Bot {
     blocklist: crate::Blocklist,
     directory: Option<Arc<crate::Directory>>,
     activity: Option<Arc<crate::Activity>>,
+    diagnostics: Option<crate::DiagnosticSink>,
+    last_sent: Option<sculk_client::messaging::MessageReference>,
 }
 impl Bot {
     /// Validate limits; creates no tasks, timers or connections.
@@ -183,6 +185,8 @@ impl Bot {
             blocklist: crate::Blocklist::default(),
             directory: None,
             activity: None,
+            diagnostics: None,
+            last_sent: None,
         })
     }
     /// Framework-wide command case policy. Unicode lowercase is used when false;
@@ -257,6 +261,17 @@ impl Bot {
     }
     pub fn activity(&mut self, activity: Arc<crate::Activity>) {
         self.activity = Some(activity);
+    }
+    /// Install a synchronous, nonblocking diagnostic observer for invocations.
+    pub fn invocation_diagnostics(
+        &mut self,
+        sink: impl Fn(crate::InvocationDiagnostic) + Send + Sync + 'static,
+    ) {
+        self.diagnostics = Some(Arc::new(sink));
+    }
+    /// The host may seed its latest confirmed outbound message for dispatch.
+    pub fn last_sent_message(&mut self, target: Option<sculk_client::messaging::MessageReference>) {
+        self.last_sent = target;
     }
     /// Register at most 128 permission identifiers with explicit defaults.
     pub fn permission(&mut self, id: PermissionId, default: bool) -> Result<(), RegistrationError> {
@@ -540,6 +555,7 @@ impl Bot {
             let ctx = Context {
                 event: Arc::new(event),
                 previous_message,
+                last_sent: self.last_sent,
                 invocation: None,
                 failure: None,
                 permissions: permissions.clone(),
@@ -547,6 +563,7 @@ impl Bot {
                 cancel: cancel.clone(),
                 directory: self.directory.clone(),
                 activity: self.activity.clone(),
+                diagnostics: self.diagnostics.clone(),
             };
             let dispatch = self.dispatch_one(ctx, &mut work);
             tokio::select! {biased;_=cancelled(&mut cancel)=>break,_=dispatch=>work.completed+=1}

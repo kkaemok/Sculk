@@ -3,7 +3,7 @@ use crate::tls_support;
 use super::*;
 use bson::doc;
 use futures_util::{SinkExt, StreamExt};
-use sculk_bot::{EventKind, RoomId};
+use sculk_bot::{EventKind, OutboundError, RoomId};
 use sculk_client::{
     checkpoint::FileStore,
     session::{parse_loginlist_reply, AccessToken},
@@ -399,83 +399,246 @@ async fn recovers_via_the_real_runner_reconciles_history_and_suppresses_duplicat
 }
 
 #[tokio::test]
-async fn disconnect_and_handler_deadline_leave_uncertain_writes_fenced_across_restart() {
+async fn uncertain_write_does_not_replay_and_independent_events_continue() {
     for disconnect in [true, false] {
-        let (_stop, cancel) = watch::channel(false);
-        let (session, mut peer) = connect_pair(cancel.clone(), Duration::from_secs(15)).await;
+        let (stop, cancel) = watch::channel(false);
+        let (session, mut first_peer) = connect_pair(cancel.clone(), Duration::from_secs(15)).await;
+        let mut first = Some(session);
+        let mut reconnect = if disconnect {
+            let (session, peer) = connect_pair(cancel.clone(), Duration::from_secs(15)).await;
+            Some((Some(session), peer))
+        } else {
+            None
+        };
+        let second = reconnect.as_mut().and_then(|(session, _)| session.take());
+        let mut connections = [first.take(), second].into_iter().flatten();
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("state");
         let id = RoomId::new(ROOM).unwrap();
         let state = State::open(id, &path, true, 1, None).unwrap();
         let room = Room::new(id, 32, managed::Budget::default(), &state.staged).unwrap();
-        let p = Progress::default();
-        let mut selected = Some(session);
-        let runner = Runner::new(
+        let progress = Progress::default();
+        let observer = Arc::new(Mutex::new(RuntimeStatus::default()));
+        let mut runner = Runner::new(
             program(120),
             room,
             state,
-            &p,
-            cancel.clone(),
-            None,
-            Some(Duration::from_secs(1)),
-        );
-        let (result, ()) = tokio::time::timeout(Duration::from_secs(4), async {
-            tokio::join!(
-                runner.run(|| std::future::ready(Ok(selected
-                    .take()
-                    .expect("must not reconnect after WRITE")))),
-                async {
-                    watermark(&mut peer, 200).await;
-                    push(&mut peer, 201, 200).await;
-                    receive(&mut peer, "WRITE").await;
-                    if !disconnect {
-                        assert!(peer.next().await.is_none());
-                    }
-                    drop(peer);
-                }
-            )
-        })
-        .await
-        .unwrap();
-        assert!(matches!(
-            result.unwrap_err().downcast_ref(),
-            Some(RuntimeError::UnknownDelivery)
-        ));
-        assert!(!p.milestones().write_acknowledged);
-        let state = State::open(id, &path, true, 1, None).unwrap();
-        assert_eq!(state.committed.get(), 200);
-        assert_eq!(state.attempted.get(), 201);
-        let room = Room::new(id, 32, managed::Budget::default(), &state.staged).unwrap();
-        let (session, mut peer) = connect_pair(cancel.clone(), Duration::from_secs(15)).await;
-        let mut selected = Some(session);
-        let p = Progress::default();
-        let runner = Runner::new(
-            program(500),
-            room,
-            state,
-            &p,
+            &progress,
             cancel,
             None,
-            Some(Duration::from_secs(1)),
+            Some(Duration::from_millis(20)),
         );
+        runner.observe = Some(observer.clone());
         let (result, ()) = tokio::time::timeout(Duration::from_secs(4), async {
             tokio::join!(
-                runner.run(|| std::future::ready(Ok(selected
-                    .take()
-                    .expect("only one recovery attempt")))),
+                runner
+                    .run(|| std::future::ready(Ok(connections.next().expect("bounded recovery")))),
                 async {
-                    watermark(&mut peer, 200).await;
+                    watermark(&mut first_peer, 200).await;
+                    push(&mut first_peer, 201, 200).await;
+                    receive(&mut first_peer, "WRITE").await;
+                    let mut peer = if let Some((_, mut second_peer)) = reconnect {
+                        drop(first_peer);
+                        watermark(&mut second_peer, 201).await;
+                        second_peer
+                    } else {
+                        first_peer
+                    };
+                    wait_boundary(&path, 201).await;
+                    push(&mut peer, 201, 200).await;
+                    push(&mut peer, 202, 201).await;
+                    let write = receive(&mut peer, "WRITE").await;
+                    peer.send(packet(write.id, "WRITE", doc! {"logId":203_i64}))
+                        .await
+                        .unwrap();
+                    wait_boundary(&path, 202).await;
+                    stop.send_replace(true);
                     assert!(peer.next().await.is_none());
                 }
             )
         })
         .await
         .unwrap();
-        assert!(matches!(
-            result.unwrap_err().downcast_ref(),
-            Some(RuntimeError::UnreconciledWrite)
-        ));
+        result.unwrap();
+        assert!(connections.next().is_none());
+        let state = State::open(id, &path, true, 1, None).unwrap();
+        assert_eq!(state.committed.get(), 202);
+        assert_eq!(state.attempted.get(), 202);
+        drop(state);
+        let uncertain_path = path.join("write-attempts/uncertain");
+        assert_eq!(
+            FileStore::open(&uncertain_path, id)
+                .unwrap()
+                .load(id)
+                .unwrap()
+                .get(),
+            201
+        );
+        let status = observer.lock().unwrap();
+        assert_eq!(status.uncertain_writes, 1);
+        assert_eq!(status.acknowledged_writes, 1);
+        assert_eq!(
+            status.last_outbound_issue.unwrap().reason,
+            if disconnect {
+                "transport-disconnected"
+            } else {
+                "unresolved-at-handler-end"
+            }
+        );
     }
+}
+
+#[tokio::test]
+async fn failed_handler_and_member_command_leave_the_next_command_live() {
+    let (stop, cancel) = watch::channel(false);
+    let (session, mut peer) = connect_pair(cancel.clone(), Duration::from_secs(15)).await;
+    let mut session = Some(session);
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("state");
+    let id = RoomId::new(ROOM).unwrap();
+    let state = State::open(id, &path, true, 1, None).unwrap();
+    let room = Room::new(id, 32, managed::Budget::default(), &state.staged).unwrap();
+    let program = Compiler::new(Limits { handler_time: Duration::from_millis(75), ..Limits::default() })
+        .compile(&[
+            Source { filename: "broken.sc", text: "on message:\n    if message starts with \"/정보\":\n        wait 500 milliseconds\n\ncommand /정보 <대상: room-member>:\n    trigger:\n        reply \"%name of arg-1%\"\n" },
+            Source { filename: "healthy.sculk", text: "command ping:\n    trigger:\n        reply \"Pong!\"\n" },
+        ]).unwrap();
+    let progress = Progress::default();
+    let observer = Arc::new(Mutex::new(RuntimeStatus::default()));
+    let mut runner = Runner::new(
+        program
+            .install(Bot::new(Default::default()).unwrap())
+            .unwrap(),
+        room,
+        state,
+        &progress,
+        cancel,
+        None,
+        Some(Duration::from_millis(20)),
+    );
+    runner.observe = Some(observer.clone());
+    observe_invocations(&mut runner.bot, &runner.observe);
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(4), async {
+        tokio::join!(
+            runner.run(|| std::future::ready(Ok(session.take().expect("single connection")))),
+            async {
+                watermark(&mut peer, 0).await;
+                let mut command = log(1, 0);
+                command.insert("message", "/정보 깨목 • kkaemok");
+                peer.send(packet(0, "MSG", doc! {"chatId":ROOM,"chatLog":command}))
+                    .await
+                    .unwrap();
+                wait_boundary(&path, 1).await;
+                {
+                    let report = observer.lock().unwrap();
+                    let failure = report.last_invocation_failure.as_ref().unwrap();
+                    assert_eq!(
+                        (&*failure.filename, &*failure.handler),
+                        ("broken.sc", "정보")
+                    );
+                    assert!(failure.reason.contains("Unavailable"));
+                    assert!(failure.line > 0 && failure.column > 0);
+                    assert_eq!(failure.deadline_ms, 75);
+                    assert_eq!(report.failed_invocations, 2);
+                }
+                push(&mut peer, 2, 1).await;
+                let write = receive(&mut peer, "WRITE").await;
+                assert_eq!(write.document().unwrap().get_str("msg"), Ok("Pong!"));
+                peer.send(packet(write.id, "WRITE", doc! {"logId":3_i64}))
+                    .await
+                    .unwrap();
+                wait_boundary(&path, 2).await;
+                stop.send_replace(true);
+                assert!(peer.next().await.is_none());
+            }
+        )
+    })
+    .await
+    .unwrap();
+    result.unwrap();
+    assert_eq!(observer.lock().unwrap().acknowledged_writes, 1);
+}
+
+#[tokio::test]
+async fn native_delete_uses_own_acknowledged_message_and_notices_do_not_replay() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let (stop, cancel) = watch::channel(false);
+    let (session, mut peer) = connect_pair(cancel.clone(), Duration::from_secs(15)).await;
+    let mut session = Some(session);
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("state");
+    let id = RoomId::new(ROOM).unwrap();
+    let state = State::open(id, &path, true, 1, None).unwrap();
+    let room = Room::new(id, 32, managed::Budget::default(), &state.staged).unwrap();
+    let program = Compiler::default().compile(&[Source {filename: "moderation.sc", text:
+        "command ping:\n    trigger:\n        reply \"Pong!\"\ncommand 삭제:\n    trigger:\n        delete last sent message\n" }]).unwrap();
+    let mut bot = Bot::new(Default::default()).unwrap();
+    bot.permission(
+        sculk_bot::PermissionId::new("moderation.delete-own").unwrap(),
+        true,
+    )
+    .unwrap();
+    let notices = Arc::new(AtomicUsize::new(0));
+    let observed = notices.clone();
+    bot.on(EventKind::MessageDelete, move |_| {
+        observed.fetch_add(1, Ordering::Relaxed);
+        async { Ok(()) }
+    })
+    .unwrap();
+    let progress = Progress::default();
+    let runner = Runner::new(
+        program.install(bot).unwrap(),
+        room,
+        state,
+        &progress,
+        cancel,
+        None,
+        Some(Duration::from_millis(1)),
+    );
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(4), async {
+        tokio::join!(
+            runner.run(|| std::future::ready(Ok(session.take().expect("single connection")))),
+            async {
+                watermark(&mut peer, 0).await;
+                push(&mut peer, 1, 0).await;
+                let write = receive(&mut peer, "WRITE").await;
+                peer.send(packet(write.id, "WRITE", doc! {"logId":33_i64}))
+                    .await
+                    .unwrap();
+                wait_boundary(&path, 1).await;
+                let mut command = log(2, 1);
+                command.insert("message", "!삭제");
+                peer.send(packet(0, "MSG", doc! {"chatId":ROOM,"chatLog":command}))
+                    .await
+                    .unwrap();
+                let delete = receive(&mut peer, "DELETEMSG").await;
+                assert_eq!(
+                    delete.document().unwrap(),
+                    doc! {"chatId":ROOM,"logId":33_i64}
+                );
+                peer.send(packet(delete.id, "DELETEMSG", doc! {"status":0}))
+                    .await
+                    .unwrap();
+                wait_boundary(&path, 2).await;
+                for room in [ROOM + 1, ROOM, ROOM] {
+                    peer.send(packet(0, "SYNCDLMSG", doc! {"chatId":room,"logId":33_i64}))
+                        .await
+                        .unwrap();
+                }
+                push(&mut peer, 3, 2).await;
+                let write = receive(&mut peer, "WRITE").await;
+                peer.send(packet(write.id, "WRITE", doc! {"logId":34_i64}))
+                    .await
+                    .unwrap();
+                wait_boundary(&path, 3).await;
+                stop.send_replace(true);
+            }
+        )
+    })
+    .await
+    .unwrap();
+    result.unwrap();
+    assert_eq!(notices.load(Ordering::Relaxed), 1);
 }
 
 #[tokio::test]
@@ -710,17 +873,12 @@ async fn multiple_writes_have_separate_durable_fences_and_never_replay_an_ambigu
                         assert_eq!(write.document().unwrap().get_str("msg").unwrap(), expected);
                         let ordinal = path.join(format!("write-attempts/effect-{}", index + 1));
                         wait_boundary(&ordinal, 11).await;
-                        if index == 1 && !second_ack {
-                            drop(peer);
-                            return;
-                        }
-                        peer.send(packet(
-                            write.id,
-                            "WRITE",
-                            doc! {"chatId":ROOM,"logId":20 + index as i64,"sendAt":1_i64},
-                        ))
-                        .await
-                        .unwrap();
+                        let ack = if index == 1 && !second_ack {
+                            doc! {"chatId":ROOM + 1, "logId":21_i64}
+                        } else {
+                            doc! {"chatId":ROOM,"logId":20 + index as i64,"sendAt":1_i64}
+                        };
+                        peer.send(packet(write.id, "WRITE", ack)).await.unwrap();
                     }
                     wait_boundary(&path, 11).await;
                     stop.send_replace(true);
@@ -733,17 +891,13 @@ async fn multiple_writes_have_separate_durable_fences_and_never_replay_an_ambigu
         let state = State::open(id, &path, true, 2, None).unwrap();
         assert_eq!(state.attempted.get(), 11);
         assert!(progress.milestones().write_acknowledged);
+        result.unwrap();
+        assert_eq!(state.committed.get(), 11);
         if second_ack {
-            result.unwrap();
-            assert_eq!(state.committed.get(), 11);
             continue;
         }
-        assert!(matches!(
-            result.unwrap_err().downcast_ref(),
-            Some(RuntimeError::UnknownDelivery)
-        ));
-        assert_eq!(state.committed.get(), 10);
 
+        stop.send_replace(false);
         let (session, mut peer) = connect_pair(cancel.clone(), Duration::from_secs(15)).await;
         let mut session = Some(session);
         let room = Room::new(id, 32, managed::Budget::default(), &state.staged).unwrap();
@@ -764,9 +918,13 @@ async fn multiple_writes_have_separate_durable_fences_and_never_replay_an_ambigu
                     .expect("single recovery session")))),
                 async {
                     watermark(&mut peer, 11).await;
-                    history(&mut peer, 10, 11).await;
                     push(&mut peer, 11, 10).await;
-                    wait_boundary(&path, 11).await;
+                    while !progress.milestones().synchronized {
+                        tokio::task::yield_now().await;
+                    }
+                    assert!(tokio::time::timeout(Duration::from_millis(50), peer.next())
+                        .await
+                        .is_err());
                     stop.send_replace(true);
                     assert!(peer.next().await.is_none());
                 },

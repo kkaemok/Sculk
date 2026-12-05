@@ -209,3 +209,39 @@ change the Phase 6 `message_events()` subscription boundary or make its raw stre
 lossless. See [recovery](recovery.md) for dedup windows, suspected versus confirmed
 gaps, server history truncation and conditional at-least-once processing semantics.
 The selected-room receive check is available with `--receive-one`.
+
+
+## Native moderation and delivery evidence
+
+`MessageSender` supports `hide_message`, `delete_message`, `edit_text`,
+`ban_list` and `remove_ban`. The caller authorizes a room and chooses its
+role policy before invoking these methods. OpenChat link IDs are resolved
+through a room-scoped CHATINFO response. The server independently enforces
+moderator privileges, the account's ownership of edited or deleted messages,
+and the allowed operation window. The separate existing KICKMEM path accepts
+a positive scoped member ID without querying current membership.
+
+`MessageReference` can come from an observed message, a validated reply, or
+an acknowledged WRITE. Hiding uses the original numeric message type.
+Deleting and editing require the known session author. The SDK edit path
+supports plain text, sends one MODIFYMSG, and validates the returned room,
+log ID and new revision. The library does not expose an administrator
+delete mutation without a corroborated request contract. The ban list is a
+bounded room-scoped subset of the link-level result, not a claim that no
+other entries exist. Missing or invalid entries fail decoding.
+
+`TextReceipt.sent_at_seconds` is now optional. A correlated WRITE needs a
+positive server log ID and an accepted status. If the peer echoes the room
+or client message ID, those fields must match. The SDK distinguishes admission
+failure, explicit rejection, response deadline, malformed acknowledgment,
+post-admission cancellation and transport interruption. A server receipt
+does not establish recipient delivery. The native bot never retries a
+possibly submitted mutation.
+
+Read-side notices cover the historical OpenChat hide feed, delete-for-everyone,
+recent edit pushes, explicit host-marked deletions and room role updates.
+An edit requires a matching affected log and revision in the supplied
+modified log. An ambiguous database origin, mismatched frame or unknown
+schema retains the original packet. Current production profile compatibility
+of these additions remains to be verified.
+[Wire research and evidence](research.md)

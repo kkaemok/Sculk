@@ -29,6 +29,8 @@ use the same compiler. The offline runtime can persist counters in SQLite.
 Statically linked Rust addons can register typed expressions, conditions, async
 effects and aliases/filters over existing bot events. Syntax resolves at compile
 time; costs, capabilities and invocation leases share the existing runtime.
+Operator-enabled HTTP addon manifests can be installed separately without
+rebuilding the host.
 See the [addon API and native trust boundary](docs/addons.md), or run its offline
 synthetic score example:
 
@@ -208,7 +210,7 @@ member cache, a local blocklist and a multi-room adapter. The executable adds
 typed command arguments, versioned JSON diagnostics, private typed SQLite
 state and atomic live script reload. Media preparation is available offline
 through the optional Unix feature. [Bot framework](docs/bot.md) ·
-[Runtime](docs/runtime.md) · [Script syntax](docs/scripting.md).
+[Runtime](docs/runtime.md) · [Script syntax and native moderation](docs/scripting.md) · [Voice Room research](docs/research.md#modern-openchat-voice-rooms).
 
 ```sh
 cargo test -p sculk-client --all-features --test messaging --locked

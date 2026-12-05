@@ -192,3 +192,56 @@ overloads, async expressions and a native-process sandbox. Functions, persistent
 globals and room-specific prefixes remain outside this phase. The next small
 milestone is typed source-level functions with shared budgets and source diagnostics,
 reusing this registry/executor.
+
+
+## Separately installed HTTP addons
+
+Sculk's public Rust addon SDK continues to link registered native callbacks
+into the host. The executable can also load declarative HTTP addon manifests
+without rebuilding or installing a native library. Each manifest supplies a
+fixed method and relative path. The operator selects its HTTPS profile and
+keeps API secrets in the host environment.
+
+1. Create `addons/status.toml` alongside `sculk.toml`.
+2. Add an explicit configuration mapping under `[http.addons]`.
+3. Run `sculk script check`. Restart the host to load changed HTTP profile
+   configuration. You may reload scripts against the active profile.
+
+```toml
+# addons/status.toml
+api = 1
+method = "GET"
+path = "/v1/status"
+```
+
+```toml
+# sculk.toml
+[http.profiles.status_api]
+origin = "https://api.example.com"
+bearer_key_env = "STATUS_API_KEY"
+
+[http.addons]
+status = "status_api"
+```
+
+The example origin and route need to be replaced with an API you are authorized
+to use. Set the named key in the host environment if that API needs a bearer
+token. Its value stays server-side and should never be placed in the script,
+manifest or hosting startup command. An existing per-header environment
+configuration still works. Use one source for the Authorization header.
+
+```text
+command status:
+    trigger:
+        addon status request
+        if http response status is 200:
+            reply (http json text at "/state")
+```
+
+A POST manifest uses `addon status request with <text>`. Manifests and profiles
+use the existing registry and handler budget. HTTPS verification, fixed profile
+origins, relative paths, bounded bodies and disabled redirects apply to the
+new syntax too. The manifest reader rejects symbolic links, oversized files,
+unknown fields and unsupported schema versions. Native authors can call the
+moderation and ban-list adapters with explicit `Moderate` or `ReadNativeBans`
+capabilities, in addition to the corresponding room permissions.

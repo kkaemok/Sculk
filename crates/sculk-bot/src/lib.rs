@@ -41,9 +41,13 @@ pub use schedule::{Schedule, Scheduled, ScheduledSource, TimerId};
 pub use sculk_client::{
     messaging::{
         Attachment as IncomingAttachment, Event as ClientEvent, MembershipChange, MembershipKind,
-        Message, MessageBuilder, MessageId, MessageType, OutgoingMessage, SenderId, TextReceipt,
+        Message, MessageBuilder, MessageId, MessageReference, MessageType, OutgoingMessage,
+        RoomRole, SenderId, TextReceipt,
     },
-    read_only::{Member, MemberSnapshot, Members, OpenLinkId, RoomDetails, RoomId, RoomMemberId},
+    read_only::{
+        Member, MemberSnapshot, MemberSnapshotLimit, Members, OpenLinkId, RoomDetails, RoomId,
+        RoomMemberId,
+    },
     session::{AccountId, AuthError, State as SessionState},
     synchronization::{Cursor, Gap},
 };
@@ -132,6 +136,10 @@ pub enum Event {
     BotJoin(BotJoin),
     /// Explicit application readiness in an authorized room.
     Ready(RoomId),
+    /// Source-backed notice about a previously observed or stored message.
+    MessageChange(sculk_client::messaging::MessageChange),
+    /// Source-backed OpenChat member role observation.
+    RoleChange(sculk_client::messaging::RoleChange),
 }
 impl From<sculk_client::messaging::Event> for Event {
     fn from(event: sculk_client::messaging::Event) -> Self {
@@ -163,6 +171,11 @@ pub enum EventKind {
     Disconnect,
     Reconnect,
     HistoryGap,
+    MessageDelete,
+    MessageHide,
+    MessageEdit,
+    AdminDelete,
+    MemberRoleChange,
 }
 impl EventKind {
     pub fn has_message(self) -> bool {
@@ -184,7 +197,15 @@ impl EventKind {
             || self.has_member()
             || matches!(
                 self,
-                Self::Scheduled | Self::Synchronization | Self::HistoryGap | Self::BotReady
+                Self::Scheduled
+                    | Self::Synchronization
+                    | Self::HistoryGap
+                    | Self::BotReady
+                    | Self::MessageDelete
+                    | Self::MessageHide
+                    | Self::MessageEdit
+                    | Self::AdminDelete
+                    | Self::MemberRoleChange
             )
     }
 
@@ -231,6 +252,20 @@ impl EventKind {
                 (Self::MemberRejoin, Event::Member(member)) => {
                     member.change.kind == MembershipKind::Added && member.rejoined
                 }
+                (Self::MessageDelete, Event::MessageChange(change)) => {
+                    change.kind == sculk_client::messaging::MessageChangeKind::Deleted
+                }
+                (Self::MessageHide, Event::MessageChange(change)) => {
+                    change.kind == sculk_client::messaging::MessageChangeKind::Hidden
+                }
+                (Self::MessageEdit, Event::MessageChange(change)) => {
+                    change.kind == sculk_client::messaging::MessageChangeKind::Edited
+                }
+                (Self::AdminDelete, Event::MessageChange(change)) => {
+                    change.kind == sculk_client::messaging::MessageChangeKind::Deleted
+                        && change.deleted_by_host == Some(true)
+                }
+                (Self::MemberRoleChange, Event::RoleChange(_)) => true,
                 (
                     Self::Reconnect,
                     Event::Connection(Connection::State {
@@ -253,6 +288,30 @@ pub enum OutboundReceipt {
     /// A correlated KICKMEM acknowledgment, not a message/log receipt.
     ModerationAcknowledged,
 }
+/// Explicit room-scoped native moderation action. The server independently
+/// enforces the authenticated account's permissions.
+#[derive(Clone, Copy, Debug)]
+pub enum Moderation {
+    Hide(sculk_client::messaging::MessageReference),
+    Delete(sculk_client::messaging::MessageReference),
+    Unban(RoomId, RoomMemberId),
+}
+
+impl Moderation {
+    pub fn room(self) -> RoomId {
+        match self {
+            Self::Hide(target) | Self::Delete(target) => target.room(),
+            Self::Unban(room, _) => room,
+        }
+    }
+    fn permission(self) -> &'static str {
+        match self {
+            Self::Hide(_) => "moderation.hide",
+            Self::Delete(_) => "moderation.delete-own",
+            Self::Unban(..) => "moderation.unban",
+        }
+    }
+}
 /// No raw payload/error source is included in default diagnostics.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum OutboundError {
@@ -271,6 +330,15 @@ pub enum OutboundError {
     /// Acknowledgment deadline elapsed after admission.
     #[error("outbound deadline elapsed; delivery unknown; do not automatically resend")]
     TimeoutUnknown,
+    /// The correlated packet did not contain valid acknowledgment evidence.
+    #[error("invalid outbound acknowledgment; delivery unknown")]
+    InvalidAcknowledgment,
+    /// The session transport did not survive until acknowledgment.
+    #[error("outbound transport disconnected; delivery unknown")]
+    TransportInterrupted,
+    /// Cancellation after transport admission leaves delivery unknown.
+    #[error("outbound cancelled after admission; delivery unknown")]
+    CancelledUnknown,
     /// Cancellation, connection loss or an invalid acknowledgment can leave delivery unknown.
     #[error("outbound delivery unknown; do not automatically resend")]
     DeliveryUnknown,
@@ -296,6 +364,24 @@ pub trait Outbound: Send + Sync {
         Box::pin(async { Err(OutboundError::Unavailable) })
     }
 
+    /// Submit one native moderation action through the same mutation boundary.
+    fn moderate(
+        &self,
+        _action: Moderation,
+        _cancel: watch::Receiver<bool>,
+    ) -> BoxFuture<'_, Result<OutboundReceipt, OutboundError>> {
+        Box::pin(async { Err(OutboundError::Unavailable) })
+    }
+
+    /// Read the native list restricted to the authorized room.
+    fn native_bans(
+        &self,
+        _room: RoomId,
+        _cancel: watch::Receiver<bool>,
+    ) -> BoxFuture<'_, Result<Vec<RoomMemberId>, OutboundError>> {
+        Box::pin(async { Err(OutboundError::Unavailable) })
+    }
+
     /// Submit validated structured content. Older text-only adapters refuse it.
     fn send_message<'a>(
         &'a self,
@@ -317,12 +403,29 @@ impl Outbound for DisabledOutbound {
         Box::pin(async { Err(OutboundError::Unavailable) })
     }
 }
+/// Source-level failure of one invocation. Values come from the compiled
+/// program and typed errors, never from an invocation's arguments or secrets.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct InvocationDiagnostic {
+    pub filename: String,
+    pub line: usize,
+    pub column: usize,
+    pub handler: String,
+    pub category: &'static str,
+    pub reason: String,
+    pub elapsed_ms: u64,
+    pub deadline_ms: u64,
+}
+
+type DiagnosticSink = Arc<dyn Fn(InvocationDiagnostic) + Send + Sync>;
+
 /// Shared event and application facilities. Message bytes remain in the client's
 /// reference-counted packet; handlers do not copy content to obtain a Context.
 #[derive(Clone)]
 pub struct Context {
     pub(crate) event: Arc<Event>,
     pub(crate) previous_message: Option<Message>,
+    pub(crate) last_sent: Option<sculk_client::messaging::MessageReference>,
     pub(crate) invocation: Option<Arc<Invocation>>,
     pub(crate) failure: Option<Failure>,
     pub(crate) permissions: Arc<permissions::Permissions>,
@@ -330,8 +433,16 @@ pub struct Context {
     pub(crate) cancel: watch::Receiver<bool>,
     pub(crate) directory: Option<Arc<Directory>>,
     pub(crate) activity: Option<Arc<Activity>>,
+    pub(crate) diagnostics: Option<DiagnosticSink>,
 }
 impl Context {
+    /// Publish sanitized invocation diagnostics to the host, if configured.
+    pub fn report_invocation_failure(&self, diagnostic: InvocationDiagnostic) {
+        if let Some(sink) = &self.diagnostics {
+            sink(diagnostic);
+        }
+    }
+
     pub fn directory(&self) -> Option<&Directory> {
         self.directory.as_deref()
     }
@@ -355,6 +466,11 @@ impl Context {
     pub fn previous_message(&self) -> Option<&Message> {
         self.previous_message.as_ref()
     }
+    /// Latest acknowledged outbound message this host observed in the event room.
+    pub fn last_sent_message(&self) -> Option<sculk_client::messaging::MessageReference> {
+        self.last_sent
+            .filter(|target| Some(target.room()) == self.room())
+    }
     /// Exact room when provided by the event.
     pub fn room(&self) -> Option<RoomId> {
         match self.event() {
@@ -364,6 +480,8 @@ impl Context {
             Event::Member(event) => Some(event.change.room),
             Event::BotJoin(event) => Some(event.0.change.room),
             Event::Ready(room) => Some(*room),
+            Event::MessageChange(change) => Some(change.room),
+            Event::RoleChange(change) => Some(change.room),
             _ => None,
         }
     }
@@ -388,6 +506,10 @@ impl Context {
         self.invocation
             .iter()
             .flat_map(move |i| i.arguments(self.content().unwrap_or("")))
+    }
+    /// Decode quoting and preserve the whitespace between remaining arguments.
+    pub fn remaining_arguments(&self, first: usize) -> Option<String> {
+        self.invocation.as_ref()?.remainder(self.content()?, first)
     }
     /// Name as entered, without prefix. Aliases resolve before command invocation.
     pub fn command_name(&self) -> Option<&str> {
@@ -488,6 +610,35 @@ impl Context {
             _ = runtime::cancelled(&mut cancel) => Err(OutboundError::DeliveryUnknown),
             result = self.outbound.kick_member(room, member, self.cancel.clone()) => result,
         }
+    }
+
+    /// Verify delegated permission and event room before the outbound adapter runs.
+    pub async fn moderate(&self, action: Moderation) -> Result<OutboundReceipt, OutboundError> {
+        if self.is_cancelled() {
+            return Err(OutboundError::Cancelled);
+        }
+        if self.room() != Some(action.room())
+            || !self.has_permission(
+                &PermissionId::new(action.permission()).expect("constant permission"),
+            )
+        {
+            return Err(OutboundError::NotSent);
+        }
+        self.outbound.moderate(action, self.cancel.clone()).await
+    }
+
+    /// Read native ban IDs only for the current room and an authorized actor.
+    pub async fn native_bans(&self) -> Result<Vec<RoomMemberId>, OutboundError> {
+        if self.is_cancelled() {
+            return Err(OutboundError::Cancelled);
+        }
+        let room = self.room().ok_or(OutboundError::NotSent)?;
+        if !self.has_permission(
+            &PermissionId::new("moderation.banlist.read").expect("constant permission"),
+        ) {
+            return Err(OutboundError::NotSent);
+        }
+        self.outbound.native_bans(room, self.cancel.clone()).await
     }
 
     /// Send a structured message through the same attempt fence as plain text.

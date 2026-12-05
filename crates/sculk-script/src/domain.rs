@@ -144,7 +144,7 @@ pub enum DomainValue {
     Room(RoomId, Option<OpenLinkId>),
     RoomMember(RoomMember),
     Message(Message),
-    MessageReference(RoomId, MessageId),
+    MessageReference(sculk_bot::MessageReference),
     UserId(AccountId),
     RoomMemberId(RoomId, RoomMemberId),
     RoomId(RoomId),
@@ -226,7 +226,9 @@ impl PartialEq for DomainValue {
             (Self::Room(a, _), Self::Room(b, _)) => a == b,
             (Self::RoomMember(a), Self::RoomMember(b)) => (a.room, a.id) == (b.room, b.id),
             (Self::Message(a), Self::Message(b)) => (a.room, a.id) == (b.room, b.id),
-            (Self::MessageReference(a, b), Self::MessageReference(c, d)) => (a, b) == (c, d),
+            (Self::MessageReference(a), Self::MessageReference(b)) => {
+                (a.room(), a.id()) == (b.room(), b.id())
+            }
             (Self::UserId(a), Self::UserId(b)) => a == b,
             (Self::RoomMemberId(a, b), Self::RoomMemberId(c, d)) => (a, b) == (c, d),
             (Self::RoomId(a), Self::RoomId(b)) => a == b,

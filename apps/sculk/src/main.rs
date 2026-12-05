@@ -559,7 +559,7 @@ impl<'a> Host<'a> {
             .case_sensitive(self.config.bot.case_sensitive)
             .default_prefixes(self.config.bot.default_prefixes.clone())
             .with_globals(counters)
-            .with_registry(http::registry(&self.config.http)?)
+            .with_registry(http::registry(&self.config.http, self.directory)?)
             .capabilities([sculk_script::addon::Capability::Http]))
     }
 
@@ -570,7 +570,8 @@ impl<'a> Host<'a> {
             ..sculk_bot::Config::default()
         })?;
         self.config.install_permissions(&mut bot)?;
-        let mut bot = program.install_with_errors(bot, Arc::new(|error| eprintln!("{error}")))?;
+        let mut bot = program.install(bot)?;
+        bot.invocation_diagnostics(print_invocation_failure);
         for room in &self.config.rooms {
             if !room.prefixes.is_empty() {
                 bot.room_prefixes(RoomId::new(room.id)?, &room.prefixes)?;
@@ -806,6 +807,20 @@ impl<'a> Host<'a> {
         }
         Ok(())
     }
+}
+
+fn print_invocation_failure(failure: sculk_bot::InvocationDiagnostic) {
+    eprintln!(
+        "script/invocation-failed source={}:{}:{} handler={} category={} elapsed-ms={} deadline-ms={} reason={}",
+        failure.filename.escape_debug(),
+        failure.line,
+        failure.column,
+        failure.handler,
+        failure.category,
+        failure.elapsed_ms,
+        failure.deadline_ms,
+        failure.reason,
+    );
 }
 
 fn list(paths: &[PathBuf]) {

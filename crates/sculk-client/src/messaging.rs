@@ -10,9 +10,17 @@ use tokio::time::Instant;
 
 mod builder;
 mod content;
+#[cfg(feature = "historical-voice")]
+mod historical_voice;
+mod moderation;
 mod write;
 pub use builder::{MessageBuilder, OutgoingMessage};
 pub use content::{Attachment, Media, Mention, MessageContent, ThreadMetadata};
+#[cfg(feature = "historical-voice")]
+pub use historical_voice::HistoricalLiveTalk;
+pub use moderation::{
+    BanEntry, MessageChange, MessageChangeKind, MessageReference, RoleChange, RoomRole,
+};
 pub(crate) use write::WriteMode;
 pub use write::{MessageSender, Operation, SendError, TextReceipt, TextRequest, TextSender};
 

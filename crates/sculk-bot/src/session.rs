@@ -245,11 +245,61 @@ fn outcome(error: SendError) -> OutboundError {
         SendError::Unsupported(_) => OutboundError::Unavailable,
         SendError::Rejected(status) => OutboundError::Rejected(status),
         SendError::TimeoutUnknown => OutboundError::TimeoutUnknown,
+        SendError::InvalidAcknowledgment => OutboundError::InvalidAcknowledgment,
+        SendError::TransportInterrupted => OutboundError::TransportInterrupted,
+        SendError::CancelledUnknown => OutboundError::CancelledUnknown,
         SendError::DeliveryUnknown => OutboundError::DeliveryUnknown,
     }
 }
 
 impl Outbound for SessionOutbound {
+    fn moderate(
+        &self,
+        action: crate::Moderation,
+        cancel: watch::Receiver<bool>,
+    ) -> BoxFuture<'_, Result<OutboundReceipt, OutboundError>> {
+        Box::pin(async move {
+            self.admit(action.room(), &cancel)?;
+            match action {
+                crate::Moderation::Hide(target) => self.sender.hide_message(target, cancel).await,
+                crate::Moderation::Delete(target) => {
+                    self.sender.delete_message(target, cancel).await
+                }
+                crate::Moderation::Unban(room, member) => {
+                    let entries = self
+                        .sender
+                        .ban_list(room, cancel.clone())
+                        .await
+                        .map_err(outcome)?;
+                    let entry = entries
+                        .into_iter()
+                        .find(|entry| entry.member() == member)
+                        .ok_or(OutboundError::NotSent)?;
+                    self.sender.remove_ban(entry, cancel).await
+                }
+            }
+            .map(|()| OutboundReceipt::ModerationAcknowledged)
+            .map_err(outcome)
+        })
+    }
+
+    fn native_bans(
+        &self,
+        room: RoomId,
+        cancel: watch::Receiver<bool>,
+    ) -> BoxFuture<'_, Result<Vec<crate::RoomMemberId>, OutboundError>> {
+        Box::pin(async move {
+            self.admit(room, &cancel)?;
+            Ok(self
+                .sender
+                .ban_list(room, cancel)
+                .await
+                .map_err(outcome)?
+                .into_iter()
+                .map(|entry| entry.member())
+                .collect())
+        })
+    }
     fn kick_member<'a>(
         &'a self,
         room: RoomId,
@@ -262,10 +312,7 @@ impl Outbound for SessionOutbound {
                 .kick_member(room, member, cancel)
                 .await
                 .map(|()| OutboundReceipt::ModerationAcknowledged)
-                .map_err(|error| match error {
-                    SendError::Rejected(_) => OutboundError::NotSent,
-                    other => outcome(other),
-                })
+                .map_err(outcome)
         })
     }
 

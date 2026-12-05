@@ -16,6 +16,7 @@ use std::{
 struct Disk {
     checkpoint: FileStore,
     attempts: Option<FileStore>,
+    uncertain: Option<FileStore>,
     effects: Vec<FileStore>,
     storage: Option<Arc<Mutex<Storage>>>,
 }
@@ -134,6 +135,17 @@ impl State {
             .map(|store| store.load(room))
             .transpose()?
             .unwrap_or_default();
+        let uncertainty_path = attempt_path.join("uncertain");
+        let uncertain = if writes || uncertainty_path.symlink_metadata().is_ok() {
+            create_directory(&uncertainty_path)?;
+            let store = FileStore::open(&uncertainty_path, room)?;
+            if store.load(room)?.get() > attempted.get() {
+                return Err("uncertain write is ahead of the event write fence".into());
+            }
+            Some(store)
+        } else {
+            None
+        };
 
         let mut effects = Vec::new();
         if max_writes > 1 {
@@ -167,6 +179,7 @@ impl State {
             disk: Some(Arc::new(Mutex::new(Disk {
                 checkpoint,
                 attempts,
+                uncertain,
                 effects,
                 storage,
             }))),
@@ -250,6 +263,32 @@ impl State {
             disk: self.disk.clone(),
             max_writes: self.max_writes,
         }
+    }
+
+    /// Preserve the latest uncertain trigger independently of the observation
+    /// cursor. This is an audit watermark, never a signal to replay a write.
+    pub async fn record_uncertainty(&self) -> Result<()> {
+        if let Some(disk) = self.disk.clone() {
+            let (room, event) = (self.room, self.attempted);
+            tokio::task::spawn_blocking(move || {
+                let mut disk = disk.lock().map_err(|_| "private state lock failed")?;
+                let store = disk
+                    .uncertain
+                    .as_mut()
+                    .ok_or("uncertain write store unavailable")?;
+                let prior = store
+                    .load(room)
+                    .map_err(|_| "uncertain write read failed")?;
+                if event.get() > prior.get() {
+                    store
+                        .commit(room, prior, event)
+                        .map_err(|_| "uncertain write checkpoint failed")?;
+                }
+                Ok::<(), &'static str>(())
+            })
+            .await??;
+        }
+        Ok(())
     }
 
     /// Persist script counters before publishing the processed cursor. A failed

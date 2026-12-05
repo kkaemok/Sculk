@@ -604,3 +604,23 @@ cargo build -p sculk --release --features live-validation --locked
 TMPDIR=/path/on/target/volume scripts/benchmark-storage.sh target/release/sculk
 TMPDIR=/path/on/target/volume scripts/benchmark-storage.sh target/release/sculk --trace
 ~~~
+
+## v0.4.0 offline dispatch comparison
+
+On a Linux x86-64 workspace, the published v0.3.1 binary and the locally built
+v0.4.0 candidate each handled 5,000 `!ping` commands from stdin in a fresh copy
+of the same `sculk init` fixture. Both builds included the web feature. Seven
+alternating runs per binary used a monotonic wall timer and Linux child process
+resource counters. Each run was required to print 5,000 replies.
+
+| Build | Median wall time | Median CPU time | Median peak RSS |
+| --- | ---: | ---: | ---: |
+| Published v0.3.1 | 45 ms | 45 ms | 11.88 MiB |
+| Local v0.4.0 candidate | 46 ms | 46 ms | 11.88 MiB |
+
+This short comparison covers startup and offline script dispatch. It gives no
+production-load, native AArch64 performance or voice transport measurement.
+The historical Live Talk feature starts no workers. The moderation notice
+windows are bounded to 512 message observations and 512 latest role
+observations per live room. The extra durable uncertainty write occurs only
+after a possibly submitted operation leaves an unresolved outcome.

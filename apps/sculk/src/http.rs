@@ -8,7 +8,7 @@ use sculk_script::{
     Type, Value,
 };
 use serde::Deserialize;
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, path::Path, sync::Arc, time::Duration};
 
 const MAX_BODY: usize = 16_384;
 
@@ -16,6 +16,7 @@ const MAX_BODY: usize = 16_384;
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct Settings {
     profiles: BTreeMap<String, Profile>,
+    addons: BTreeMap<String, String>,
 }
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -23,10 +24,64 @@ struct Profile {
     origin: String,
     #[serde(default)]
     headers: BTreeMap<String, String>,
+    bearer_key_env: Option<String>,
 }
 struct Endpoint {
     origin: Url,
     headers: HeaderMap,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Package {
+    api: u16,
+    method: String,
+    path: String,
+}
+
+fn label(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
+#[cfg(unix)]
+fn package(base: &Path, name: &str) -> crate::Result<Package> {
+    use rustix::fs::{open, openat, Mode, OFlags};
+    use std::{fs::File, io::Read};
+    let dir = open(
+        base.join("addons"),
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|_| "HTTP addon directory unavailable")?;
+    let file = File::from(
+        openat(
+            &dir,
+            format!("{name}.toml"),
+            OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|_| "HTTP addon manifest unavailable")?,
+    );
+    if !file.metadata()?.is_file() {
+        return Err("HTTP addon manifest must be a regular file".into());
+    }
+    let mut content = String::new();
+    file.take(8193)
+        .read_to_string(&mut content)
+        .map_err(|_| "invalid HTTP addon manifest")?;
+    if content.len() > 8192 {
+        return Err("HTTP addon manifest exceeds 8 KiB".into());
+    }
+    toml::from_str(&content).map_err(|_| "invalid HTTP addon manifest".into())
+}
+
+#[cfg(not(unix))]
+fn package(_base: &Path, _name: &str) -> crate::Result<Package> {
+    Err("HTTP addon manifests require a Unix host".into())
 }
 
 fn origin(value: &str) -> crate::Result<Url> {
@@ -50,15 +105,15 @@ fn target(origin: &Url, path: &str) -> Result<Url, AddonError> {
         || path.len() > 4096
         || path.chars().any(char::is_control)
     {
-        return Err(AddonError::Failed);
+        return Err(AddonError::HttpRequest);
     }
-    let url = origin.join(path).map_err(|_| AddonError::Failed)?;
+    let url = origin.join(path).map_err(|_| AddonError::HttpRequest)?;
     if url.origin() != origin.origin()
         || !url.username().is_empty()
         || url.password().is_some()
         || url.fragment().is_some()
     {
-        return Err(AddonError::Failed);
+        return Err(AddonError::HttpRequest);
     }
     Ok(url)
 }
@@ -68,13 +123,7 @@ fn endpoints(settings: &Settings) -> crate::Result<BTreeMap<String, Endpoint>> {
     }
     let mut endpoints = BTreeMap::new();
     for (name, profile) in &settings.profiles {
-        if name.is_empty()
-            || name.len() > 64
-            || !name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-            || profile.headers.len() > 16
-        {
+        if !label(name) || profile.headers.len() > 16 {
             return Err("invalid HTTP profile".into());
         }
         let mut headers = HeaderMap::new();
@@ -95,7 +144,7 @@ fn endpoints(settings: &Settings) -> crate::Result<BTreeMap<String, Endpoint>> {
             ) {
                 return Err("HTTP profile cannot override transport headers".into());
             }
-            if env.is_empty() || !env.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+            if !valid_env(env) {
                 return Err("invalid HTTP secret environment variable name".into());
             }
             let secret =
@@ -108,6 +157,23 @@ fn endpoints(settings: &Settings) -> crate::Result<BTreeMap<String, Endpoint>> {
             value.set_sensitive(true);
             headers.insert(header, value);
         }
+        if let Some(env) = &profile.bearer_key_env {
+            if headers.contains_key(reqwest::header::AUTHORIZATION) || !valid_env(env) {
+                return Err("invalid or conflicting HTTP bearer key configuration".into());
+            }
+            let key =
+                std::env::var(env).map_err(|_| "HTTP bearer key environment variable missing")?;
+            if key.is_empty()
+                || key.len() > 8185
+                || key.bytes().any(|byte| byte.is_ascii_whitespace())
+            {
+                return Err("invalid HTTP bearer key".into());
+            }
+            let mut value = HeaderValue::from_str(&format!("Bearer {key}"))
+                .map_err(|_| "invalid HTTP bearer key")?;
+            value.set_sensitive(true);
+            headers.insert(reqwest::header::AUTHORIZATION, value);
+        }
         endpoints.insert(
             name.clone(),
             Endpoint {
@@ -118,6 +184,12 @@ fn endpoints(settings: &Settings) -> crate::Result<BTreeMap<String, Endpoint>> {
     }
     Ok(endpoints)
 }
+fn valid_env(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+}
 fn string(args: &[Value], index: usize) -> Result<&str, AddonError> {
     args.get(index)
         .and_then(Value::as_string)
@@ -125,28 +197,19 @@ fn string(args: &[Value], index: usize) -> Result<&str, AddonError> {
 }
 async fn request(
     client: &Client,
-    endpoints: &BTreeMap<String, Endpoint>,
     ctx: AddonContext,
-    args: Vec<Value>,
+    endpoint: &Endpoint,
+    method: Method,
+    path: &str,
+    body: &str,
 ) -> Result<(), AddonError> {
     ctx.begin_http()?;
-    let method = match string(&args, 0)? {
-        "GET" => Method::GET,
-        "HEAD" => Method::HEAD,
-        "POST" => Method::POST,
-        "PUT" => Method::PUT,
-        "PATCH" => Method::PATCH,
-        "DELETE" => Method::DELETE,
-        _ => return Err(AddonError::Failed),
-    };
-    let body = string(&args, 2)?;
     if body.len() > MAX_BODY
         || ((method == Method::GET || method == Method::HEAD) && !body.is_empty())
     {
-        return Err(AddonError::Failed);
+        return Err(AddonError::HttpRequest);
     }
-    let endpoint = endpoints.get(string(&args, 3)?).ok_or(AddonError::Failed)?;
-    let url = target(&endpoint.origin, string(&args, 1)?)?;
+    let url = target(&endpoint.origin, path)?;
     let mut request = client
         .request(method, url)
         .headers(endpoint.headers.clone());
@@ -157,7 +220,13 @@ async fn request(
         request = request.body(body.to_owned());
     }
     let operation = async {
-        let mut response = request.send().await.map_err(|_| AddonError::Failed)?;
+        let mut response = request.send().await.map_err(|error| {
+            if error.is_timeout() {
+                AddonError::HttpTimeout
+            } else {
+                AddonError::HttpTransport
+            }
+        })?;
         let status = response.status().as_u16();
         if response
             .content_length()
@@ -166,13 +235,19 @@ async fn request(
             return Err(AddonError::StringLimit);
         }
         let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(|_| AddonError::Failed)? {
+        while let Some(chunk) = response.chunk().await.map_err(|error| {
+            if error.is_timeout() {
+                AddonError::HttpTimeout
+            } else {
+                AddonError::HttpResponse
+            }
+        })? {
             if bytes.len() + chunk.len() > MAX_BODY {
                 return Err(AddonError::StringLimit);
             }
             bytes.extend_from_slice(&chunk);
         }
-        let text = String::from_utf8(bytes).map_err(|_| AddonError::Failed)?;
+        let text = String::from_utf8(bytes).map_err(|_| AddonError::HttpResponse)?;
         ctx.set_http_response(status, text)
     };
     tokio::select! {
@@ -181,7 +256,19 @@ async fn request(
         result = operation => result,
     }
 }
-pub(crate) fn registry(settings: &Settings) -> crate::Result<Registry> {
+fn method(input: &str) -> Result<Method, AddonError> {
+    Ok(match input {
+        "GET" => Method::GET,
+        "HEAD" => Method::HEAD,
+        "POST" => Method::POST,
+        "PUT" => Method::PUT,
+        "PATCH" => Method::PATCH,
+        "DELETE" => Method::DELETE,
+        _ => return Err(AddonError::HttpRequest),
+    })
+}
+
+pub(crate) fn registry(settings: &Settings, base: &Path) -> crate::Result<Registry> {
     let endpoints = Arc::new(endpoints(settings)?);
     let client = Client::builder()
         .https_only(true)
@@ -192,6 +279,50 @@ pub(crate) fn registry(settings: &Settings) -> crate::Result<Registry> {
         .build()
         .map_err(|_| "HTTP client initialization failed")?;
     let mut registry = Registry::new();
+    if settings.addons.len() > 16 {
+        return Err("too many HTTP addons".into());
+    }
+    for (name, profile) in &settings.addons {
+        if !label(name) || name.bytes().any(|byte| byte.is_ascii_uppercase()) {
+            return Err("invalid HTTP addon name".into());
+        }
+        let addon = Arc::new(package(base, name)?);
+        let endpoint = endpoints
+            .get(profile)
+            .ok_or("HTTP addon profile unavailable")?;
+        let verb = method(&addon.method)?;
+        if addon.api != sculk_script::addon::MANIFEST_API
+            || !matches!(verb, Method::GET | Method::POST)
+        {
+            return Err("unsupported HTTP addon API version or method".into());
+        }
+        target(&endpoint.origin, &addon.path)?;
+        let syntax = if verb == Method::POST {
+            Syntax::new(format!("addon {name} request with %body%")).parameter("body", Type::String)
+        } else {
+            Syntax::new(format!("addon {name} request"))
+        }
+        .cost(64)
+        .requires(Capability::Http);
+        let (client, endpoints, profile) = (client.clone(), endpoints.clone(), profile.clone());
+        registry.effect(syntax, move |ctx, args| {
+            let (client, endpoints, profile, addon, verb) = (
+                client.clone(),
+                endpoints.clone(),
+                profile.clone(),
+                addon.clone(),
+                verb.clone(),
+            );
+            async move {
+                let body = if verb == Method::POST {
+                    string(&args, 0)?
+                } else {
+                    ""
+                };
+                request(&client, ctx, &endpoints[&profile], verb, &addon.path, body).await
+            }
+        })?;
+    }
     registry.effect(
         Syntax::new("http request %method% to %path% with %body% using %profile%")
             .parameter("method", Type::String)
@@ -203,7 +334,20 @@ pub(crate) fn registry(settings: &Settings) -> crate::Result<Registry> {
         move |ctx, args| {
             let client = client.clone();
             let endpoints = endpoints.clone();
-            async move { request(&client, &endpoints, ctx, args).await }
+            async move {
+                let endpoint = endpoints
+                    .get(string(&args, 3)?)
+                    .ok_or(AddonError::HttpRequest)?;
+                request(
+                    &client,
+                    ctx,
+                    endpoint,
+                    method(string(&args, 0)?)?,
+                    string(&args, 1)?,
+                    string(&args, 2)?,
+                )
+                .await
+            }
         },
     )?;
     registry.expression(
@@ -273,12 +417,79 @@ mod tests {
     #[test]
     fn http_syntax_compiles_with_existing_json_and_commands() {
         let compiler = sculk_script::Compiler::default()
-            .with_registry(registry(&Settings::default()).unwrap())
+            .with_registry(registry(&Settings::default(), Path::new(".")).unwrap())
             .capabilities([Capability::Http]);
         let result = compiler.compile(&[sculk_script::Source {
             filename: "api.sc",
             text: "command ask <question>:\n    trigger:\n        set {_q} to json quote arg-1\n        http request \"POST\" to \"/v1/chat\" with {_q} using \"api\"\n        if http response status is 200:\n            reply (http json text at \"/answer\")\n",
         }]);
         assert!(result.is_ok(), "HTTP script must compile");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn independently_installed_addon_uses_only_its_profile_and_a_tls_failure_is_isolated() {
+        use sculk_bot::{Bot, Event, Message};
+        use sculk_protocol::{Command, Packet};
+        use sculk_script::{Compiler, Source};
+        use tokio::{net::TcpListener, sync::watch};
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let addon = work.path().join("addons/status.toml");
+        std::fs::create_dir(addon.parent().unwrap()).unwrap();
+        let settings: Settings = toml::from_str(&format!(
+            "[profiles.local]\norigin = \"https://{}\"\n[addons]\nstatus = \"local\"\n",
+            listener.local_addr().unwrap()
+        ))
+        .unwrap();
+        std::fs::write(
+            &addon,
+            "api = 1\nmethod = 'GET'\npath = '//outside.invalid/status'\n",
+        )
+        .unwrap();
+        assert!(registry(&settings, work.path()).is_err());
+        std::fs::write(&addon, "api = 2\nmethod = 'GET'\npath = '/status'\n").unwrap();
+        assert!(registry(&settings, work.path()).is_err());
+        std::fs::remove_file(&addon).unwrap();
+        let absolute = work.path().join("actual.toml");
+        let manifest = "api = 1\nmethod = 'GET'\npath = '/status'\n";
+        std::fs::write(&absolute, manifest).unwrap();
+        std::os::unix::fs::symlink(&absolute, &addon).unwrap();
+        assert!(registry(&settings, work.path()).is_err());
+        std::fs::remove_file(&addon).unwrap();
+        std::fs::write(&addon, manifest).unwrap();
+        let program = Compiler::default().with_registry(registry(&settings, work.path()).unwrap())
+            .capabilities([Capability::Http]).compile(&[Source { filename: "http.sc", text: "command status:\n    trigger:\n        addon status request\ncommand healthy:\n    trigger:\n        stop\n" }]).unwrap();
+        let diagnostic = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let captured = diagnostic.clone();
+        let bot = program
+            .install_with_errors(
+                Bot::new(Default::default()).unwrap(),
+                Arc::new(move |error| captured.lock().unwrap().push(error.error)),
+            )
+            .unwrap();
+        let (tx, source) = sculk_bot::channel(2).unwrap();
+        for (id, text) in [(1_i64, "!status"), (2, "!healthy")] {
+            let packet = Packet::from_document(0, Command::new("MSG").unwrap(), &bson::doc! { "chatId":42_i64,"chatLog":{"logId":id,"authorId":43_i64,"type":1,"sendAt":1_i64,"message":text}}).unwrap();
+            tx.try_send(Event::Message(Message::from_packet(packet).unwrap()))
+                .unwrap();
+        }
+        drop(tx);
+        let (_stop, cancel) = watch::channel(false);
+        let (report, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(bot.run(source, cancel), async {
+                drop(listener.accept().await.unwrap());
+            })
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            (report.commands, report.completed, report.failures),
+            (2, 2, 1)
+        );
+        assert_eq!(
+            *diagnostic.lock().unwrap(),
+            [sculk_script::RuntimeError::Addon(AddonError::HttpTransport)]
+        );
     }
 }

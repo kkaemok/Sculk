@@ -74,7 +74,20 @@ pub enum ParseError {
 #[derive(Debug)]
 enum Argument {
     Slice(Range<usize>),
-    Decoded(String),
+    Decoded(Range<usize>, String),
+}
+impl Argument {
+    fn range(&self) -> &Range<usize> {
+        match self {
+            Self::Slice(range) | Self::Decoded(range, _) => range,
+        }
+    }
+    fn value<'a>(&'a self, text: &'a str) -> &'a str {
+        match self {
+            Self::Slice(range) => &text[range.clone()],
+            Self::Decoded(_, value) => value,
+        }
+    }
 }
 /// Parsed invocation referencing the original text by byte range. Unescaped,
 /// unquoted arguments allocate no individual strings. Debug redacts arguments.
@@ -98,10 +111,18 @@ impl Invocation {
     /// Borrow arguments using the same original text supplied to `parse`.
     /// Prefer Context::arguments, which binds the correct message automatically.
     pub fn arguments<'a>(&'a self, text: &'a str) -> impl ExactSizeIterator<Item = &'a str> {
-        self.arguments.iter().map(move |a| match a {
-            Argument::Slice(r) => &text[r.clone()],
-            Argument::Decoded(s) => s.as_str(),
-        })
+        self.arguments.iter().map(move |arg| arg.value(text))
+    }
+    pub(crate) fn remainder(&self, text: &str, index: usize) -> Option<String> {
+        let (first, rest) = self.arguments.get(index..)?.split_first()?;
+        let mut result = first.value(text).to_owned();
+        let mut end = first.range().end;
+        for arg in rest {
+            result.push_str(&text[end..arg.range().start]);
+            result.push_str(arg.value(text));
+            end = arg.range().end;
+        }
+        Some(result)
     }
 }
 /// Parse an exact prefix at the beginning of a message. Whitespace separates
@@ -163,7 +184,7 @@ pub(crate) fn parse_invocation(text: &str, prefix: &str) -> Result<Option<Invoca
             return Err(ParseError::Quoting);
         }
         arguments.push(match decoded {
-            Some(s) => Argument::Decoded(s),
+            Some(s) => Argument::Decoded(start..finish, s),
             None => Argument::Slice(start..finish),
         });
     }

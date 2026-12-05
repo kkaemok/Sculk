@@ -263,7 +263,7 @@ async fn tablet_round(
             .send_text(RoomId::new(42).unwrap(), "test", cancel)
             .await;
         if lose_write {
-            assert_eq!(result.unwrap_err(), SendError::DeliveryUnknown);
+            assert_eq!(result.unwrap_err(), SendError::TransportInterrupted);
         } else {
             assert_eq!(result.unwrap().id.get(), 54);
             session.disconnect_checked().await.unwrap();

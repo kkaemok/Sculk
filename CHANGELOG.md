@@ -1,5 +1,20 @@
 # Changelog
 
+## v0.4.0
+
+- Keep the bot running after command errors, handler deadlines, and uncertain
+  message acknowledgments. Track the latest uncertain trigger separately from
+  the processed cursor and preserve no-replay recovery.
+- Resolve final room-member arguments as exact multiword nicknames. Report
+  unavailable, partial, stale, ambiguous and missing matches without stopping
+  other handlers. Expose sanitized invocation and outbound failures in the panel.
+- Add permission-gated message hiding, deletion of own messages, native ban-list
+  reads and removal, and typed hide, delete, edit and role observations. The SDK
+  adds plain-text edit and an opt-in historical Live Talk metadata decoder.
+- Load explicitly configured HTTP addons from standalone manifests. Reuse the
+  existing bounded HTTP engine, with separate request, TLS and timeout errors
+  and an environment-backed bearer-key option.
+
 ## v0.3.1
 
 - Remove the panel’s KakaoTalk login cooldown and the rolling manual account

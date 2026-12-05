@@ -19,6 +19,219 @@ use tokio_util::codec::Framed;
 const ID: i64 = 9_007_199_254_740_993;
 
 #[test]
+fn moderation_notices_require_the_corroborated_wire_shape() {
+    use sculk_client::messaging::{MessageChangeKind, RoomRole};
+    for (command, feed, kind) in [
+        ("SYNCDLMSG", 14, MessageChangeKind::Deleted),
+        ("SYNCREWR", 13, MessageChangeKind::Hidden),
+    ] {
+        let message = format!(r#"{{"feedType":{feed},"logId":"{}"}}"#, ID + 2);
+        let event = Event::from_packet(packet(
+            command,
+            doc! {"chatLog":{"chatId":ID,"logId":ID+3,"type":0,"message":message}},
+        ));
+        let change = event.message_change().unwrap().unwrap();
+        assert_eq!(
+            (change.room.get(), change.id.get(), change.kind),
+            (ID, ID + 2, kind)
+        );
+        assert_eq!(change.marker.unwrap().get(), ID + 3);
+    }
+    for (command, feed) in [("SYNCREWR", 14), ("SYNCMODMSG", 25)] {
+        let event = Event::from_packet(packet(
+            command,
+            doc! {"chatLog":{"chatId":ID,"logId":ID+3,"type":0,"message":format!(r#"{{"feedType":{feed},"logId":123}}"#)}},
+        ));
+        assert!(event.message_change().ok().flatten().is_none());
+    }
+    let edit = |revision| {
+        Event::from_packet(packet(
+            "SYNCMODMSG",
+            doc! {"chatId":ID,"logId":ID+2,
+            "chatLog":{"chatId":ID,"logId":ID+3,"type":0,"authorId":ID+4,
+                "message":format!(r#"{{"feedType":25,"logId":{},"targetRevision":2}}"#, ID+2)},
+            "modifiedChatLog":{"chatId":ID,"logId":ID+2,"type":1,"authorId":ID+4,"revision":revision}},
+        ))
+    };
+    let change = edit(2).message_change().unwrap().unwrap();
+    assert_eq!(change.kind, MessageChangeKind::Edited);
+    assert_eq!(change.author.unwrap().get(), ID + 4);
+    assert_eq!(change.revision, Some(2));
+    assert!(edit(3).message_change().is_err());
+    let host = Event::from_packet(packet(
+        "SYNCDLMSG",
+        doc! {"chatLog":{"chatId":ID,"logId":ID+3,"type":0,
+        "authorId":ID+4,"message":format!(r#"{{"feedType":14,"logId":{},"byHost":true}}"#,ID+2)}},
+    ));
+    let host = host.message_change().unwrap().unwrap();
+    assert_eq!(host.deleted_by_host, Some(true));
+    assert_eq!(host.actor.unwrap().get(), ID + 4);
+    assert_eq!(host.author, None);
+    let roles = Event::from_packet(packet(
+        "SYNCMEMT",
+        doc! {"c":ID,"li":ID+1,"mids":[ID+2,ID+3],"mts":[1,4]},
+    ));
+    let roles = roles.role_changes().unwrap().unwrap();
+    assert_eq!(roles[0].role, RoomRole::Host);
+    assert_eq!(roles[1].role, RoomRole::Manager);
+    assert_eq!(roles[1].member.get(), ID + 3);
+    let invalid = Event::from_packet(packet(
+        "SYNCMEMT",
+        doc! {"c":ID,"li":ID+1,"mids":[ID+2],"mts":[1,4]},
+    ));
+    assert!(invalid.role_changes().is_err());
+}
+
+#[cfg(feature = "historical-voice")]
+#[test]
+fn historical_voice_attachment_is_bounded_and_has_no_lifecycle_inference() {
+    let mut body = doc! {"chatId":ID,"chatLog":{"logId":ID+2,"authorId":42_i64,"type":52,"sendAt":1_i64,
+    "attachment":r#"{"type":"linvite","callId":"local-fixture","title":"보이스룸 🎙","duration":42,"csIP":"192.0.2.1"}"#}};
+    let message = Message::from_packet(packet("MSG", body.clone())).unwrap();
+    let meta = message.historical_live_talk().unwrap().unwrap();
+    assert_eq!(meta.title.as_deref(), Some("보이스룸 🎙"));
+    assert_eq!(meta.start_time, None);
+    assert!(!format!("{meta:?}").contains("local-fixture"));
+    body.get_document_mut("chatLog")
+        .unwrap()
+        .insert("attachment", "a".repeat(4097));
+    assert!(Message::from_packet(packet("MSG", body))
+        .unwrap()
+        .historical_live_talk()
+        .is_err());
+}
+
+#[tokio::test]
+async fn native_moderation_packets_are_room_bound_and_require_correlated_acceptance() {
+    use sculk_client::messaging::MessageReference;
+    let (mut session, mut peer) = setup(4, Duration::from_secs(30)).await;
+    let room = RoomId::new(ID).unwrap();
+    let member = RoomMemberId::new(ID + 1).unwrap();
+    let (_stop, cancel) = watch::channel(false);
+    let sender = session.message_sender().unwrap();
+    let target = |author| {
+        MessageReference::observed(&Message::from_packet(packet("MSG", doc! {"chatId":ID,"chatLog":{"logId":ID+2,"authorId":author,"type":1,"sendAt":1_i64,"message":"fixture"}})).unwrap())
+    };
+    let operator = async {
+        assert_eq!(
+            sender.delete_message(target(43_i64), cancel.clone()).await,
+            Err(SendError::InvalidRequest)
+        );
+        sender
+            .delete_message(target(42_i64), cancel.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            sender
+                .edit_text(target(42_i64), "수정됨 🌱", cancel.clone())
+                .await
+                .unwrap(),
+            4
+        );
+        assert_eq!(
+            sender.hide_message(target(43_i64), cancel.clone()).await,
+            Err(SendError::Rejected(-805))
+        );
+        let quoted = Message::from_packet(packet("MSG", doc! {"chatId":ID,"chatLog":{"logId":ID+6,"authorId":43_i64,"type":26,"sendAt":1_i64,
+            "attachment":format!(r#"{{"src_logId":{},"src_userId":43,"src_type":1,"src_linkId":{},"src_message":"fixture"}}"#, ID+2, ID+3)}})).unwrap();
+        let quoted = MessageReference::quoted(&quoted).unwrap().unwrap();
+        sender.hide_message(quoted, cancel.clone()).await.unwrap();
+        sender
+            .kick_member(room, member, cancel.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            sender.ban_list(room, cancel.clone()).await,
+            Err(SendError::InvalidAcknowledgment)
+        );
+        let list = sender.ban_list(room, cancel.clone()).await.unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].member(), member);
+        sender.remove_ban(list[0], cancel).await.unwrap();
+    };
+    let server = async {
+        let cases = [
+            ("DELETEMSG", doc! {"chatId":ID,"logId":ID+2}, doc! {}),
+            (
+                "MODIFYMSG",
+                doc! {"chatId":ID,"logId":ID+2,"type":1,"msg":"수정됨 🌱","extra":"{}"},
+                doc! {"modifiedChatLog":{"chatId":ID,"logId":ID+2,"revision":4}},
+            ),
+            (
+                "CHATINFO",
+                doc! {"chatId":ID},
+                doc! {"chatInfo":{"chatId":ID,"li":ID+3}},
+            ),
+            (
+                "REWRITE",
+                doc! {"li":ID+3,"c":ID,"logId":ID+2,"t":1},
+                doc! {"status":-805},
+            ),
+            (
+                "CHATINFO",
+                doc! {"chatId":ID},
+                doc! {"chatInfo":{"chatId":ID,"li":ID+3}},
+            ),
+            (
+                "REWRITE",
+                doc! {"li":ID+3,"c":ID,"logId":ID+2,"t":1},
+                doc! {"status":0},
+            ),
+            (
+                "CHATINFO",
+                doc! {"chatId":ID},
+                doc! {"chatInfo":{"chatId":ID,"li":ID+3}},
+            ),
+            (
+                "KICKMEM",
+                doc! {"li":ID+3,"c":ID,"mid":ID+1},
+                doc! {"status":0},
+            ),
+            (
+                "CHATINFO",
+                doc! {"chatId":ID},
+                doc! {"chatInfo":{"chatId":ID,"li":ID+3}},
+            ),
+            ("KLSYNC", doc! {"li":ID+3}, doc! {"status":0}),
+            (
+                "CHATINFO",
+                doc! {"chatId":ID},
+                doc! {"chatInfo":{"chatId":ID,"li":ID+3}},
+            ),
+            (
+                "KLSYNC",
+                doc! {"li":ID+3},
+                doc! {"kickMembers":[{"userId":ID+1,"c":ID},{"kid":ID+1,"c":ID},{"userId":ID+5,"c":ID+4}]},
+            ),
+            (
+                "CHATINFO",
+                doc! {"chatId":ID},
+                doc! {"chatInfo":{"chatId":ID,"li":ID+3}},
+            ),
+            (
+                "KLDELITEM",
+                doc! {"li":ID+3,"c":ID,"kid":ID+1},
+                doc! {"status":0},
+            ),
+        ];
+        for (method, body, reply) in cases {
+            let request = peer.next().await.unwrap().unwrap();
+            assert_eq!(request.command.as_str(), method);
+            assert_eq!(request.document().unwrap(), body);
+            let mut response = packet(method, reply);
+            response.id = request.id;
+            peer.send(response).await.unwrap();
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(operator, server);
+    })
+    .await
+    .unwrap();
+    session.disconnect_checked().await.unwrap();
+}
+
+#[test]
 fn historical_reaction_keeps_exact_scoped_ids_and_the_raw_action() {
     use sculk_client::messaging::LogChange;
     let raw = packet(
@@ -425,8 +638,8 @@ fn text_builder_and_outcomes_do_not_confuse_timeout_with_rejection_or_not_sent()
     assert!(TextRequest::new(RoomId::new(ID).unwrap(), "\0".into()).is_err());
     for (input, expected) in [
         (Error::Timeout, SendError::TimeoutUnknown),
-        (Error::Closed, SendError::DeliveryUnknown),
-        (Error::Mismatch, SendError::DeliveryUnknown),
+        (Error::Closed, SendError::TransportInterrupted),
+        (Error::Mismatch, SendError::InvalidAcknowledgment),
         (Error::Overloaded, SendError::NotSent),
         (Error::Rejected(65535), SendError::Rejected(-1)),
     ] {
@@ -456,7 +669,7 @@ fn text_builder_and_outcomes_do_not_confuse_timeout_with_rejection_or_not_sent()
     ] {
         assert_eq!(
             req.outcome(Ok(packet("WRITE", d))).unwrap_err(),
-            SendError::DeliveryUnknown
+            SendError::InvalidAcknowledgment
         );
     }
     let receipt = req
@@ -466,6 +679,16 @@ fn text_builder_and_outcomes_do_not_confuse_timeout_with_rejection_or_not_sent()
         )))
         .unwrap();
     assert_eq!(receipt.id.get(), ID + 3);
+    assert_eq!(receipt.sent_at_seconds, Some(1_700_000_000));
+    let minimal = req
+        .outcome(Ok(packet(
+            "WRITE",
+            doc! {"logId":ID+4,"extraField":{"any":true}},
+        )))
+        .unwrap();
+    assert_eq!(minimal.room.get(), ID);
+    assert_eq!(minimal.id.get(), ID + 4);
+    assert_eq!(minimal.sent_at_seconds, None);
 }
 #[tokio::test]
 async fn offline_write_roundtrip_and_timeout_send_exactly_once() {
@@ -590,7 +813,7 @@ async fn authenticated_sender_correlates_room_ack_rejection_and_cancellation_wit
         );
         stop.send_replace(true);
     });
-    assert_eq!(result.unwrap_err(), SendError::DeliveryUnknown);
+    assert_eq!(result.unwrap_err(), SendError::CancelledUnknown);
     assert!(tokio::time::timeout(Duration::from_millis(20), peer.next())
         .await
         .is_err());

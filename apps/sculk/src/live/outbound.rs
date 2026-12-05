@@ -1,8 +1,9 @@
 use super::state::Admission;
 use sculk_bot::{
-    BoxFuture, MessageId, Outbound, OutboundError, OutboundReceipt, OutgoingMessage, RoomId,
-    SessionOutbound,
+    BoxFuture, Moderation, Outbound, OutboundError, OutboundReceipt, OutgoingMessage, RoomId,
+    RoomMemberId, SessionOutbound,
 };
+use sculk_client::messaging::MessageReference;
 use std::{
     sync::{Arc, Mutex},
     time::Duration,
@@ -12,11 +13,11 @@ use tokio::sync::watch;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Outcome {
     Pending,
-    Acknowledged(MessageId),
+    Acknowledged(MessageReference),
     ModerationAcknowledged,
     Rejected(i64),
-    NotSubmitted,
-    Unknown,
+    NotSubmitted(&'static str),
+    Unknown(&'static str),
     StorageFailed,
 }
 
@@ -43,7 +44,7 @@ impl EventWrites {
         self.outcomes
             .lock()
             .map(|outcomes| outcomes.clone())
-            .unwrap_or_else(|_| vec![Outcome::Unknown])
+            .unwrap_or_else(|_| vec![Outcome::Unknown("outcome-state-unavailable")])
     }
 
     async fn attempt(
@@ -64,7 +65,7 @@ impl EventWrites {
             }
             let index = outcomes.len();
             // The reservation prevents concurrent writes. It is still local.
-            outcomes.push(Outcome::NotSubmitted);
+            outcomes.push(Outcome::NotSubmitted("local-reservation"));
             index
         };
         if index != 0 {
@@ -78,13 +79,20 @@ impl EventWrites {
         self.outcomes.lock().map_err(|_| OutboundError::NotSent)?[index] = Outcome::Pending;
         let result = request.await;
         let observed = match &result {
-            Ok(OutboundReceipt::ServerAcknowledged(receipt)) => Outcome::Acknowledged(receipt.id),
+            Ok(OutboundReceipt::ServerAcknowledged(receipt)) => {
+                Outcome::Acknowledged(MessageReference::acknowledged(receipt))
+            }
             Ok(OutboundReceipt::ModerationAcknowledged) => Outcome::ModerationAcknowledged,
             Err(OutboundError::Rejected(status)) => Outcome::Rejected(*status),
-            Err(OutboundError::NotSent | OutboundError::Unavailable | OutboundError::Cancelled) => {
-                Outcome::NotSubmitted
+            Err(OutboundError::NotSent | OutboundError::Unavailable) => {
+                Outcome::NotSubmitted("local-refusal")
             }
-            _ => Outcome::Unknown,
+            Err(OutboundError::Cancelled) => Outcome::NotSubmitted("cancelled"),
+            Err(OutboundError::TimeoutUnknown) => Outcome::Unknown("acknowledgment-timeout"),
+            Err(OutboundError::InvalidAcknowledgment) => Outcome::Unknown("invalid-acknowledgment"),
+            Err(OutboundError::TransportInterrupted) => Outcome::Unknown("transport-disconnected"),
+            Err(OutboundError::CancelledUnknown) => Outcome::Unknown("cancelled-after-admission"),
+            _ => Outcome::Unknown("delivery-unknown"),
         };
         self.outcomes
             .lock()
@@ -94,6 +102,28 @@ impl EventWrites {
 }
 
 impl Outbound for EventWrites {
+    fn moderate(
+        &self,
+        action: Moderation,
+        cancel: watch::Receiver<bool>,
+    ) -> BoxFuture<'_, Result<OutboundReceipt, OutboundError>> {
+        if action.room() != self.admission.room() {
+            return Box::pin(async { Err(OutboundError::NotSent) });
+        }
+        Box::pin(self.attempt(self.adapter.moderate(action, cancel)))
+    }
+
+    fn native_bans(
+        &self,
+        room: RoomId,
+        cancel: watch::Receiver<bool>,
+    ) -> BoxFuture<'_, Result<Vec<RoomMemberId>, OutboundError>> {
+        if room != self.admission.room() {
+            return Box::pin(async { Err(OutboundError::NotSent) });
+        }
+        self.adapter.native_bans(room, cancel)
+    }
+
     fn kick_member<'a>(
         &'a self,
         room: RoomId,

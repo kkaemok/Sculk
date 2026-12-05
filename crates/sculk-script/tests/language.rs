@@ -75,6 +75,137 @@ async fn run(
 }
 
 #[tokio::test]
+async fn final_room_member_arguments_match_exact_unicode_names_and_report_ambiguity() {
+    use sculk_bot::{Directory, Member, MemberSnapshot, MemberSnapshotLimit, Members};
+    const NAME: &str = "깨목 • kkaemok";
+    const OTHER: &str = "깨목  🐈 kkaemok";
+    let room = RoomId::new(i64::MAX).unwrap();
+    let directory = Arc::new(Directory::new(&[room], 8, Duration::from_secs(5)).unwrap());
+    let snapshot = |names: &[&str], now| {
+        directory
+            .update_members(
+                MemberSnapshot::Complete(Members {
+                    room,
+                    token: 0,
+                    members: names
+                        .iter()
+                        .enumerate()
+                        .map(|(index, name)| Member {
+                            user_id: 9_007_199_254_740_993 + index as i64,
+                            nickname: Some((*name).to_owned()),
+                        })
+                        .collect(),
+                }),
+                now,
+            )
+            .unwrap();
+    };
+    let program = compile("command /정보 <target: room-member>:\n    trigger:\n        reply \"%name of arg-1%|%id of arg-1%\"\n");
+    let capture = Arc::new(Mutex::new(Vec::new()));
+    let sink = capture.clone();
+    let output = Arc::new(Mock::default());
+    let mut bot = program
+        .install_with_errors(
+            Bot::new(Config::default()).unwrap(),
+            Arc::new(move |error| sink.lock().unwrap().push(error.error)),
+        )
+        .unwrap();
+    bot.directory(directory.clone());
+    bot.outbound(output.clone());
+    let (_stop, cancel) = watch::channel(false);
+    let run = |input: &str| {
+        let (tx, source) = sculk_bot::channel(1).unwrap();
+        tx.try_send(event(1, input)).unwrap();
+        drop(tx);
+        bot.run_source(source, cancel.clone())
+    };
+    assert_eq!(run("/정보 깨목 • kkaemok").await.failures, 1);
+    snapshot(&[NAME, OTHER], std::time::Instant::now());
+    assert_eq!(run("/정보 깨목 • kkaemok").await.failures, 0);
+    assert_eq!(run("/정보 깨목  🐈 kkaemok").await.failures, 0);
+    assert_eq!(run("/정보 \"깨목 • kkaemok\"").await.failures, 0);
+    assert_eq!(run("/정보 깨목  • kkaemok").await.failures, 1);
+    snapshot(&[NAME, NAME], std::time::Instant::now());
+    assert_eq!(run("/정보 깨목 • kkaemok").await.failures, 1);
+    snapshot(&[NAME], std::time::Instant::now() - Duration::from_secs(6));
+    assert_eq!(run("/정보 깨목 • kkaemok").await.failures, 1);
+    directory
+        .update_members(
+            MemberSnapshot::Partial {
+                members: Members {
+                    room,
+                    token: 0,
+                    members: vec![Member {
+                        user_id: 9_007_199_254_740_993,
+                        nickname: Some(NAME.into()),
+                    }],
+                },
+                expected_count: Some(2),
+                reason: MemberSnapshotLimit::CountMismatch,
+            },
+            std::time::Instant::now(),
+        )
+        .unwrap();
+    assert_eq!(run("/정보 깨목 • kkaemok").await.failures, 1);
+    assert_eq!(
+        *output.sent.lock().unwrap(),
+        [
+            "깨목 • kkaemok|9007199254740993",
+            "깨목  🐈 kkaemok|9007199254740994",
+            "깨목 • kkaemok|9007199254740993",
+        ]
+    );
+    assert_eq!(
+        *capture.lock().unwrap(),
+        [
+            RuntimeError::MemberSnapshot(sculk_bot::SnapshotStatus::Unavailable),
+            RuntimeError::MemberNotFound,
+            RuntimeError::AmbiguousMember,
+            RuntimeError::MemberSnapshot(sculk_bot::SnapshotStatus::Stale),
+            RuntimeError::MemberSnapshot(sculk_bot::SnapshotStatus::Partial),
+        ]
+    );
+}
+
+#[test]
+fn native_moderation_syntax_is_typed_and_notice_context_is_read_only() {
+    compile(
+        r#"
+on message delete:
+    set {_id} to changed message id
+on message hide:
+    log info "Message hidden"
+on member role change:
+    set {_role} to new role
+    set {_member} to changed member id
+on message:
+    hide event-message
+command cleanup:
+    trigger:
+        delete last sent message
+        set {_old} to previous message of event-room
+        if {_old} is available:
+            hide {_old}
+        read native ban list into {_ids}
+        loop {_ids}:
+            unban loop-value
+"#,
+    );
+    for script in [
+        "on message:\n    set {_id} to changed message id\n",
+        "on message delete:\n    hide event-message\n",
+        "on message:\n    hide 42\n",
+    ] {
+        assert!(Compiler::default()
+            .compile(&[Source {
+                filename: "invalid.sc",
+                text: script
+            }])
+            .is_err());
+    }
+}
+
+#[tokio::test]
 async fn command_arguments_validate_integer_boolean_duration_and_room_before_effects() {
     let p = compile(
         r#"

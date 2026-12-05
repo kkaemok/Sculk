@@ -46,6 +46,8 @@ pub(crate) enum Operation {
     Reply(Expression),
     Quote(Expression, Expression),
     Kick(Expression),
+    Moderate(ast::ModerationKind, Expression),
+    ReadBans(usize),
     Send(Expression, Expression),
     Set(usize, Expression),
     UpdateGlobal(Arc<str>, Expression, bool),
@@ -197,13 +199,28 @@ impl CompiledScripts {
                 let program = program.clone();
                 let sink = sink.clone();
                 async move {
+                    let started = tokio::time::Instant::now();
                     match program.execute(index, &ctx).await {
                         Ok(_) => Ok(()),
                         Err(error) => {
                             let handler = &program.0.handlers[index];
+                            let span = error.span.unwrap_or(handler.span);
+                            ctx.report_invocation_failure(sculk_bot::InvocationDiagnostic {
+                                filename: handler.filename.to_string(),
+                                line: span.line,
+                                column: span.column,
+                                handler: handler.command.as_ref().map_or_else(
+                                    || format!("{:?}", handler.kind),
+                                    |command| command.name.clone(),
+                                ),
+                                category: error.error.category(),
+                                reason: error.error.to_string(),
+                                elapsed_ms: started.elapsed().as_millis() as u64,
+                                deadline_ms: program.0.limits.handler_time.as_millis() as u64,
+                            });
                             sink(crate::RuntimeDiagnostic {
                                 filename: handler.filename.clone(),
-                                span: error.span.unwrap_or(handler.span),
+                                span,
                                 error: error.error,
                             });
                             Err(match error.error {
@@ -927,6 +944,25 @@ impl Semantic<'_, '_> {
             self.code.push(Instruction { span, operation });
         }
     }
+    fn local_slot(&mut self, name: &str, ty: Type, span: Span) -> Option<usize> {
+        if let Some(&(slot, old)) = self.bindings.get(name) {
+            if old == ty {
+                return Some(slot);
+            }
+            self.d
+                .push(span, Category::Type, "local variable type cannot change");
+            return None;
+        }
+        if self.locals >= self.d.limits.locals {
+            self.d
+                .push(span, Category::Limit, "local variable limit exceeded");
+            return None;
+        }
+        let slot = self.locals;
+        self.locals += 1;
+        self.bindings.insert(name.into(), (slot, ty));
+        Some(slot)
+    }
     fn block(&mut self, body: &[ast::Statement], depth: usize) {
         if depth > self.d.limits.depth {
             return;
@@ -1066,6 +1102,51 @@ impl Semantic<'_, '_> {
                     }
                     self.emit(span, Operation::Kick(target));
                 }
+                StatementKind::Moderate(mode, target) => {
+                    if !self.kind.has_message() || self.return_type.is_some() {
+                        self.d.push(
+                            span,
+                            Category::Scope,
+                            "moderation requires a room message actor",
+                        );
+                        continue;
+                    }
+                    let Some((target, ty)) = self.expr(target, 1) else {
+                        continue;
+                    };
+                    let valid = if *mode == ast::ModerationKind::Unban {
+                        ty == Type::Integer
+                    } else {
+                        matches!(
+                            ty,
+                            Type::Domain(
+                                crate::DomainType::Message | crate::DomainType::MessageReference
+                            ) | Type::Optional(crate::OptionalType::Domain(
+                                crate::DomainType::Message | crate::DomainType::MessageReference
+                            ))
+                        )
+                    };
+                    if !valid {
+                        self.d.push(span, Category::Type, "expected a room-bound message reference or, for unban, an exact integer ID");
+                        continue;
+                    }
+                    self.emit(span, Operation::Moderate(*mode, target));
+                }
+                StatementKind::ReadBans(name) => {
+                    if !self.kind.has_message() || self.return_type.is_some() {
+                        self.d.push(
+                            span,
+                            Category::Scope,
+                            "native ban list requires a room message actor",
+                        );
+                        continue;
+                    }
+                    if let Some(slot) =
+                        self.local_slot(name, Type::List(crate::Scalar::Integer), span)
+                    {
+                        self.emit(span, Operation::ReadBans(slot));
+                    }
+                }
                 StatementKind::Warning(member, amount) => {
                     if !self.kind.has_message() || self.return_type.is_some() {
                         self.d.push(
@@ -1138,28 +1219,9 @@ impl Semantic<'_, '_> {
                 }
                 StatementKind::Set(name, e) => {
                     if let Some((e, ty)) = self.expr(e, 1) {
-                        let slot = if let Some((slot, old)) = self.bindings.get(name) {
-                            if old != &ty {
-                                self.d.push(
-                                    span,
-                                    Category::Type,
-                                    "local variable type cannot change",
-                                );
-                                continue;
-                            }
-                            *slot
-                        } else {
-                            if self.locals >= self.d.limits.locals {
-                                self.d
-                                    .push(span, Category::Limit, "local variable limit exceeded");
-                                continue;
-                            }
-                            let slot = self.locals;
-                            self.locals += 1;
-                            self.bindings.insert(name.clone(), (slot, ty));
-                            slot
-                        };
-                        self.emit(span, Operation::Set(slot, e));
+                        if let Some(slot) = self.local_slot(name, ty, span) {
+                            self.emit(span, Operation::Set(slot, e));
+                        }
                     }
                 }
                 StatementKind::Addon(id, args) => {

@@ -373,6 +373,18 @@ function draw() {
     row(health,text("Recovery","복구 상태"),authReport?.recovery?.state);
     row(health,text("Recovery attempts","복구 시도"),operation?.reconnect_attempts);
     row(health,text("Active handlers","활성 핸들러"),stable?.generation ? stable.handlers : null);
+    row(health,text("Failed invocations","호출 실패"),stable?.failed_invocations);
+    row(health,text("Uncertain outbound operations","결과 불명 전송"),stable?.uncertain_writes);
+    const invocation = stable?.last_invocation_failure;
+    if (invocation) {
+      row(health,text("Last invocation failure","최근 호출 실패"),
+        `${invocation.filename}:${invocation.line}:${invocation.column} · ${invocation.handler} · ${invocation.category} · ${invocation.reason} · ${invocation.elapsed_ms}/${invocation.deadline_ms} ms`);
+    }
+    const outbound = stable?.last_outbound_issue;
+    if (outbound) {
+      row(health,text("Last outbound issue","최근 전송 문제"),
+        [outbound.stage,outbound.reason,outbound.server_status].filter(value=>value != null).join(" · "));
+    }
   }
   drawRelease();
   q("stages").replaceChildren();
