@@ -1129,3 +1129,23 @@ RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps --lock
 cargo check --manifest-path fuzz/Cargo.toml --locked
 TMPDIR=/path/on/target/volume scripts/benchmark-storage.sh target/release/sculk
 ~~~
+
+## v0.4.0 runtime, moderation, and HTTP addon verification
+
+The release candidate built from the v0.3.1 line passed 182 default workspace
+tests and 325 all-feature workspace tests. Formatting, strict Clippy, the
+all-feature release build, Rustdoc with warnings as errors, and the fuzz
+workspace compile check also passed on Linux x86-64.
+
+Local encrypted peers exercised handler failure isolation, the
+`/정보 깨목 • kkaemok` regression, uncertain WRITE acknowledgment and
+disconnect recovery, checkpoint persistence, deduplicated notices, and
+native moderation request and response schemas. The HTTP addon test used a
+loopback server to reject a TLS request and verified that dispatch continued.
+The browser workspace and authentication flows passed in Chromium, and both
+account status commands passed through the Egg-compatible Debian container's
+stdin. The documented new scripting examples passed `sculk script check`.
+
+These tests used synthetic data and made no real KakaoTalk requests. The
+external evidence and unsupported voice and administrator operations are
+documented in the research notes. [Research](research.md)
